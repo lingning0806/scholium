@@ -102,6 +102,26 @@ export interface PageData {
   blocks: PageBlock[];
 }
 
+export type ReflowBlockKind = "heading" | "paragraph" | "quote" | "footnote";
+
+export interface ReflowBlock {
+  block_id: string;
+  kind: ReflowBlockKind;
+  text: string;
+  bbox: number[];
+  level: number;
+  continued_from_prev: boolean;
+}
+
+export interface ReflowPage {
+  page_num: number;
+  page_label: string;
+  chapter_title?: string | null;
+  source: "native" | "ocr_reviewed" | "ocr_machine" | "scan_only";
+  ocr_revision?: string | null;
+  blocks: ReflowBlock[];
+}
+
 export interface ChapterBrief {
   node_id: string;
   title: string;

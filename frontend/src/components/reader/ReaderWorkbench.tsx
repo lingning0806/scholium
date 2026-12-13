@@ -25,6 +25,7 @@ import { useOcrProgress } from "./OcrProgress";
 import type { StudyHandle } from "./StudyTools";
 import { PdfPane } from "./PdfPane";
 import { QaSidebar } from "./QaSidebar";
+import { ReflowPane } from "./ReflowPane";
 import { TocSidebar } from "./TocSidebar";
 
 function ReadingTool({ label, short, icon: Icon, title, onClick }: {
@@ -121,6 +122,17 @@ export function ReaderWorkbench() {
   const [showToc, setShowToc] = useState(false);
   const [original, setOriginal] = useState(() => readPreference("scholium.pdf.tone") === "original");
   const fitKey = "scholium.pdf.fit." + manifest?.book_id;
+  const modeKey = "scholium.reader.mode." + manifest?.book_id;
+  const [renderMode, setRenderMode] = useState<"pdf" | "reflow">(() =>
+    readPreference(modeKey) === "reflow" ? "reflow" : "pdf"
+  );
+  useEffect(() => {
+    setRenderMode(readPreference(modeKey) === "reflow" ? "reflow" : "pdf");
+  }, [modeKey]);
+  const switchRenderMode = (next: "pdf" | "reflow") => {
+    setRenderMode(next);
+    savePreference(modeKey, next);
+  };
   const [fit, setFit] = useState(() => {
     const saved = readPreference(fitKey);
     return saved === "auto" || (!saved && panes.primary.zoom === 1.15);
@@ -280,30 +292,68 @@ export function ReaderWorkbench() {
           </form>
 
           <div
-            className="inline-flex items-center border rounded-[2px]"
+            role="group"
+            aria-label="阅读视图"
+            className="inline-flex items-center border rounded-[2px] overflow-hidden"
             style={{ borderColor: "var(--border-hairline)" }}
           >
             <button
               type="button"
-              aria-label="缩小页面"
-              onClick={() => changeScale(-0.15)}
-              className="p-1 cursor-pointer"
+              aria-pressed={renderMode === "pdf"}
+              onClick={() => switchRenderMode("pdf")}
+              title="按原版 PDF 页面渲染"
+              className="px-2 py-0.5 cursor-pointer"
+              style={{
+                backgroundColor: renderMode === "pdf" ? "var(--border-heavy)" : "var(--bg-canvas)",
+                color: renderMode === "pdf" ? "var(--bg-canvas)" : "var(--text-secondary)",
+                fontWeight: renderMode === "pdf" ? 600 : 400,
+              }}
             >
-              <Minus size={12} />
-            </button>
-            <button type="button" className="px-1.5 cursor-pointer" aria-label="适合页宽"
-              title="恢复适读宽度，自动放大最多 150%，可用加号继续放大" aria-pressed={fit} onClick={() => changeScale(0)}>
-              {fit ? "适读 · " : ""}{Math.round(scale * 100)}%
+              原版
             </button>
             <button
               type="button"
-              aria-label="放大页面"
-              onClick={() => changeScale(0.15)}
-              className="p-1 cursor-pointer"
+              aria-pressed={renderMode === "reflow"}
+              onClick={() => switchRenderMode("reflow")}
+              title="按电子书式流式排版自动折行，支持 Aa 调节字体与版心"
+              className="px-2 py-0.5 cursor-pointer"
+              style={{
+                backgroundColor: renderMode === "reflow" ? "var(--border-heavy)" : "var(--bg-canvas)",
+                color: renderMode === "reflow" ? "var(--bg-canvas)" : "var(--text-secondary)",
+                fontWeight: renderMode === "reflow" ? 600 : 400,
+              }}
             >
-              <Plus size={12} />
+              重排
             </button>
           </div>
+
+          {renderMode === "pdf" && (
+            <div
+              className="inline-flex items-center border rounded-[2px]"
+              style={{ borderColor: "var(--border-hairline)" }}
+            >
+              <button
+                type="button"
+                aria-label="缩小页面"
+                onClick={() => changeScale(-0.15)}
+                className="p-1 cursor-pointer"
+              >
+                <Minus size={12} />
+              </button>
+              <button type="button" className="px-1.5 cursor-pointer" aria-label="适合页宽"
+                title="恢复适读宽度，自动放大最多 150%，可用加号继续放大" aria-pressed={fit} onClick={() => changeScale(0)}>
+                {fit ? "适读 · " : ""}{Math.round(scale * 100)}%
+              </button>
+              <button
+                type="button"
+                aria-label="放大页面"
+                onClick={() => changeScale(0.15)}
+                className="p-1 cursor-pointer"
+              >
+                <Plus size={12} />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 右侧工具 */}
@@ -319,21 +369,27 @@ export function ReaderWorkbench() {
           <ReadingTool label="全书检索" short="检索" icon={Search} title="搜索 PDF 文字与已识别页面"
             onClick={() => setSearchOpen(v => !v)}/>
 
-          <button type="button" aria-label="PDF 自适应底色" aria-pressed={!original}
-            className="border px-2 py-1 rounded-sm cursor-pointer"
-            style={{ borderColor: "var(--border-hairline)" }}
-            title={original ? "切换为跟随阅读主题" : "查看原始颜色，适合核对插图与照片"}
-            onClick={() => {
-              savePreference("scholium.pdf.tone", original ? "auto" : "original");
-              setOriginal(!original);
-            }}>
-            <Contrast className="inline" size={14}/><span className="tool-name tool-extra ml-1">{original ? "PDF 原色" : "随主题"}</span>
-          </button>
+          {renderMode === "pdf" && (
+            <button type="button" aria-label="PDF 自适应底色" aria-pressed={!original}
+              className="border px-2 py-1 rounded-sm cursor-pointer"
+              style={{ borderColor: "var(--border-hairline)" }}
+              title={original ? "切换为跟随阅读主题" : "查看原始颜色，适合核对插图与照片"}
+              onClick={() => {
+                savePreference("scholium.pdf.tone", original ? "auto" : "original");
+                setOriginal(!original);
+              }}>
+              <Contrast className="inline" size={14}/><span className="tool-name tool-extra ml-1">{original ? "PDF 原色" : "随主题"}</span>
+            </button>
+          )}
           <button type="button" aria-label="沉浸阅读" title="沉浸阅读 (F8)，全屏可按 F11"
             aria-keyshortcuts="F8" onClick={() => setFocus(true)} className="border p-1 rounded-sm cursor-pointer">
             <Maximize2 size={13}/>
           </button>
-          <ReadingSettings pdf={{scale, fit, change:changeScale}} rightInset={hideRight || stacked ? 0 : sidebarWidth}/>
+          <ReadingSettings
+            pdf={renderMode === "pdf" ? { scale, fit, change: changeScale } : undefined}
+            defaultSection={renderMode === "reflow" ? "reflow" : undefined}
+            rightInset={hideRight || stacked ? 0 : sidebarWidth}
+          />
           <button
             type="button"
             aria-label="切换日夜主题"
@@ -446,8 +502,20 @@ export function ReaderWorkbench() {
               </div>
             </div>
           ) : null}
-          <PdfPane study={study} captureZoom={captureZoom} bookId={manifest.book_id} slot="primary" fit={fit}
-            onShowSidebar={() => { setShowToc(false); setFocus(false); }} onScale={setScale} tone={original ? "original" : theme} />
+          {renderMode === "reflow" ? (
+            <ReflowPane
+              study={study}
+              bookId={manifest.book_id}
+              slot="primary"
+              onSwitchToPdf={(pg) => {
+                switchRenderMode("pdf");
+                jumpToPage(pg);
+              }}
+            />
+          ) : (
+            <PdfPane study={study} captureZoom={captureZoom} bookId={manifest.book_id} slot="primary" fit={fit}
+              onShowSidebar={() => { setShowToc(false); setFocus(false); }} onScale={setScale} tone={original ? "original" : theme} />
+          )}
         </main>
 
         {!stacked && !hideRight && <Divider side="right" value={sidebarWidth} limit={sidebarLimit} change={setRightWidth}/>}

@@ -127,6 +127,7 @@ class TocDocument(BaseModel):
 
 
 BlockKind = Literal["heading", "paragraph", "footnote", "header_footer"]
+ReflowBlockKind = Literal["heading", "paragraph", "quote", "footnote"]
 
 
 class PageBlock(BaseModel):
@@ -134,6 +135,24 @@ class PageBlock(BaseModel):
     kind: BlockKind = "paragraph"
     text: str
     bbox: list[float]  # 归一化 [x0, y0, x1, y1], 0..1
+
+
+class ReflowBlock(BaseModel):
+    block_id: str
+    kind: ReflowBlockKind = "paragraph"
+    text: str
+    bbox: list[float]  # 归一化 [x0, y0, x1, y1], 0..1
+    level: int = 0
+    continued_from_prev: bool = False
+
+
+class ReflowPage(BaseModel):
+    page_num: int
+    page_label: str
+    chapter_title: str | None = None
+    source: Literal["native", "ocr_reviewed", "ocr_machine", "scan_only"] = "native"
+    ocr_revision: str | None = None
+    blocks: list[ReflowBlock] = Field(default_factory=list)
 
 
 class PageData(BaseModel):

@@ -26,11 +26,15 @@ from app.pipelines.citation_index import CitationIndex
 from app.pipelines.page_repair import PageHealth, RepairConflict, check_source, inspect_pages, repair_pages
 from app.ingest.book_import import import_pdf, local_digest
 from app.ingest.pdf_extractor import extract_pdf_book
+from app.ingest.reflow import build_reflow_page
+from app.pipelines.ocr_book import transcript
+from app.pipelines.page_ocr import read_cached
 from app.schemas.bookpack import (
     BookManifest,
     LibraryBookItem,
     PageData,
     ReadingState,
+    ReflowPage,
     TocDocument,
 )
 from app.routers.prelude import is_running, visible_status
@@ -451,6 +455,93 @@ def get_page(
             status_code=404, detail=f"页码越界: {page_num}（全书共 {pages_doc.page_count} 页）"
         )
     return pages_doc.pages[page_num - 1]
+
+
+@router.get("/{book_id}/reflow", response_model=list[ReflowPage])
+def get_reflow_pages(
+    book_id: str,
+    start: int = Query(default=1, ge=1),
+    end: int = Query(default=20, ge=1),
+    slot: Literal["primary", "companion"] = "primary",
+    store: PackStore = Depends(get_store),
+) -> list[ReflowPage]:
+    """基于已提取页面块与目录做只读几何语义重排，绝不改写原始书包。"""
+    try:
+        manifest = store.get_manifest(book_id)
+        pages_doc = store.get_pages(book_id, slot=slot)
+        toc = store.get_toc(book_id, slot=slot)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, "逐页文本不可用，请先修复") from exc
+
+    total = pages_doc.page_count
+    if total <= 0:
+        return []
+    safe_start = max(1, min(start, total))
+    safe_end = min(total, max(safe_start, min(end, safe_start + 29)))
+
+    flat_toc: list = []
+    stack = list(reversed(toc.nodes))
+    while stack:
+        node = stack.pop()
+        flat_toc.append(node)
+        if node.children:
+            stack.extend(reversed(node.children))
+    toc_by_id = {n.node_id: n.title for n in flat_toc}
+    titles_by_page: dict[int, set[str]] = {}
+    for node in flat_toc:
+        titles_by_page.setdefault(node.start_page, set()).add(node.title)
+
+    doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
+    pack_dir = store.pack_dir(book_id)
+    scanned = set(doc_info.textless_pages) if doc_info else set()
+    has_text_layer = doc_info.has_text_layer if doc_info else True
+
+    def resolve_page(page_num: int) -> tuple[PageData, str, str | None]:
+        raw = pages_doc.pages[page_num - 1]
+        if slot == "primary" and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
+            rec = read_cached(pack_dir, doc_info.sha256, page_num)
+            if rec is not None:
+                meta = source(rec)
+                tr_page = transcript(rec, total).pages[0]
+                src = "ocr_reviewed" if meta.quality == "reviewed" else "ocr_machine"
+                merged = raw.model_copy(update={"text": tr_page.text, "blocks": tr_page.blocks})
+                return merged, src, meta.revision
+            if not raw.blocks:
+                return raw, "scan_only", None
+        if not raw.blocks:
+            return raw, "scan_only", None
+        return raw, "native", None
+
+    prev_mid = False
+    if safe_start > 1:
+        prev_raw, prev_src, prev_rev = resolve_page(safe_start - 1)
+        _, prev_mid = build_reflow_page(
+            prev_raw,
+            toc_titles_on_page=titles_by_page.get(safe_start - 1),
+            source=prev_src,
+            ocr_revision=prev_rev,
+        )
+
+    out: list[ReflowPage] = []
+    for pnum in range(safe_start, safe_end + 1):
+        pg, src, rev = resolve_page(pnum)
+        ch_title = toc_by_id.get(pg.chapter_node_id or "")
+        if not ch_title:
+            matching = [n for n in flat_toc if n.start_page <= pnum <= n.end_page]
+            if matching:
+                ch_title = max(matching, key=lambda n: n.level).title
+        reflowed, prev_mid = build_reflow_page(
+            pg,
+            chapter_title=ch_title,
+            toc_titles_on_page=titles_by_page.get(pnum),
+            prev_ended_mid_sentence=prev_mid,
+            source=src,
+            ocr_revision=rev,
+        )
+        out.append(reflowed)
+    return out
 
 
 @router.get("/{book_id}/search", response_model=list[SearchHit])

@@ -17,6 +17,7 @@ import type {
   ModelTarget,
   ReadingMode,
   PageData,
+  ReflowPage,
   OcrEngine, OcrAction, OcrJob, OcrVersion,
   OcrEngines,
   OcrRefinerInfo,
@@ -165,6 +166,15 @@ export const api = {
     }),
   getPage: (bookId: string, pageNum: number) =>
     apiJson<PageData>(`/books/${bookId}/pages/${pageNum}`),
+  getReflowPages: (
+    bookId: string,
+    start: number,
+    end: number,
+    slot: "primary" | "companion" = "primary"
+  ) =>
+    apiJson<ReflowPage[]>(
+      `/books/${bookId}/reflow?start=${start}&end=${end}&slot=${slot}`
+    ),
   searchBook: (bookId: string, q: string) =>
     apiJson<SearchHit[]>(`/books/${bookId}/search?q=${encodeURIComponent(q)}`),
   getReadingState: (bookId: string) =>

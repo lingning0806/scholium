@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Minus, Plus, X } from "lucide-react";
 
 const key = "scholium.typography.v1";
@@ -7,8 +7,16 @@ const fonts = {
   serif: ["宋体", 'var(--font-serif)'],
   kai: ["楷体", '"Kaiti SC", STKaiti, KaiTi, "DFKai-SB", var(--font-serif)'],
 };
-type TextStyle = { size: number; font: keyof typeof fonts; leading: number; gap: number };
-const defaults: Record<"guide" | "qa", TextStyle> = {
+const widths = {
+  narrow: ["窄", "58ch"],
+  standard: ["标准", "68ch"],
+  wide: ["宽", "82ch"],
+  full: ["铺满", "100%"],
+} as const;
+type WidthMode = keyof typeof widths;
+type TextStyle = { size: number; font: keyof typeof fonts; leading: number; gap: number; width?: WidthMode };
+const defaults: Record<"reflow" | "guide" | "qa", TextStyle> = {
+  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard" },
   guide: { size: 16, font: "sans", leading: 1.85, gap: 12 },
   qa: { size: 14, font: "sans", leading: 1.72, gap: 7 },
 };
@@ -28,13 +36,20 @@ export function savePreference(name: string, value: string) {
 
 const limits = { size: [12, 30], leading: [1.2, 2.6], gap: [0, 32] };
 function readStyles() {
-  const result = { guide: { ...defaults.guide }, qa: { ...defaults.qa } };
+  const result = {
+    reflow: { ...defaults.reflow },
+    guide: { ...defaults.guide },
+    qa: { ...defaults.qa },
+  };
   try {
     const saved = JSON.parse(readPreference(key) ?? "null");
-    for (const section of ["guide", "qa"] as const) {
+    for (const section of ["reflow", "guide", "qa"] as const) {
       const value = saved?.[section];
       if (!value) continue;
       if (typeof value.font === "string" && Object.hasOwn(fonts, value.font)) result[section].font = value.font;
+      if (section === "reflow" && typeof value.width === "string" && Object.hasOwn(widths, value.width)) {
+        result[section].width = value.width as WidthMode;
+      }
       for (const field of ["size", "leading", "gap"] as const) {
         const n = value[field];
         const [min, max] = limits[field];
@@ -64,8 +79,19 @@ function Stepper({ label, value, field, step, format, update }: {
   </div>;
 }
 
-export function ReadingSettings({ pdf, rightInset = 0 }: { pdf?: Zoom; rightInset?: number }) {
-  const [section, setSection] = useState<Section>(pdf ? "qa" : "guide");
+export function ReadingSettings({
+  pdf,
+  rightInset = 0,
+  defaultSection,
+}: {
+  pdf?: Zoom;
+  rightInset?: number;
+  defaultSection?: Section;
+}) {
+  const [section, setSection] = useState<Section>(defaultSection ?? (pdf ? "qa" : "guide"));
+  useEffect(() => {
+    if (defaultSection) setSection(defaultSection);
+  }, [defaultSection]);
   const [prefs, setPrefs] = useState(styles);
   const [temporary, setTemporary] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
@@ -74,12 +100,15 @@ export function ReadingSettings({ pdf, rightInset = 0 }: { pdf?: Zoom; rightInse
 
   useLayoutEffect(() => {
     const root = document.documentElement.style;
-    for (const name of ["guide", "qa"] as const) {
+    for (const name of ["reflow", "guide", "qa"] as const) {
       const p = prefs[name];
       root.setProperty("--" + name + "-size", p.size + "px");
       root.setProperty("--" + name + "-font", fonts[p.font][1]);
       root.setProperty("--" + name + "-leading", String(p.leading));
       root.setProperty("--" + name + "-gap", p.gap + "px");
+      if (name === "reflow") {
+        root.setProperty("--reflow-width", widths[p.width ?? "standard"][1]);
+      }
     }
   }, [prefs]);
 
@@ -115,6 +144,9 @@ export function ReadingSettings({ pdf, rightInset = 0 }: { pdf?: Zoom; rightInse
         <button type="button" aria-pressed={pdf.fit} onClick={() => pdf.change(0)}>适宽</button>
       </div>}
       <div className="type-options" role="group" aria-label="排版对象">
+        {pdf !== undefined || defaultSection === "reflow" ? (
+          <button type="button" aria-pressed={section === "reflow"} onClick={() => setSection("reflow")}>重排正文</button>
+        ) : null}
         <button type="button" aria-pressed={section === "guide"} onClick={() => setSection("guide")}>导读正文</button>
         <button type="button" aria-pressed={section === "qa"} onClick={() => setSection("qa")}>伴读问答</button>
       </div>
@@ -126,6 +158,23 @@ export function ReadingSettings({ pdf, rightInset = 0 }: { pdf?: Zoom; rightInse
               onClick={() => update({font:id})}>{fonts[id][0]}</button>)}
         </div>
       </div>
+      {section === "reflow" && (
+        <div className="flex items-center gap-3">
+          <span>版心</span>
+          <div className="type-options flex-1" role="group" aria-label="版心宽度">
+            {(Object.keys(widths) as WidthMode[]).map((wId) => (
+              <button
+                key={wId}
+                type="button"
+                aria-pressed={(active.width ?? "standard") === wId}
+                onClick={() => update({ width: wId })}
+              >
+                {widths[wId][0]}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <Stepper label="字号" field="size" value={active.size} step={1} format={active.size + " px"} update={size => update({size})}/>
       <Stepper label="行距" field="leading" value={active.leading} step={.1} format={active.leading.toFixed(2) + " 倍"} update={leading => update({leading})}/>
       <Stepper label="段间距" field="gap" value={active.gap} step={1} format={active.gap + " px"} update={gap => update({gap})}/>
@@ -135,7 +184,9 @@ export function ReadingSettings({ pdf, rightInset = 0 }: { pdf?: Zoom; rightInse
       </div>
       <div className="flex justify-between items-center gap-2 text-xs text-[var(--text-secondary)]">
         <span role="status">{temporary ? "无法保存，仅本次有效" : "文字偏好保存在本浏览器"}</span>
-        <button type="button" onClick={() => update(defaults[section])}>恢复{section === "guide" ? "导读" : "问答"}默认</button>
+        <button type="button" onClick={() => update(defaults[section])}>
+          恢复{section === "reflow" ? "重排" : section === "guide" ? "导读" : "问答"}默认
+        </button>
       </div>
     </div>
   </>;

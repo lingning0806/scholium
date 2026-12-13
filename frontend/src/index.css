@@ -364,3 +364,96 @@ button:focus-visible, summary:focus-visible {
   overflow-y: auto;
   border-radius: 3px;
 }
+
+/* Reflow reading sheet & scholarly typography */
+.reflow-sheet {
+  width: 100%;
+  max-width: min(var(--reflow-width, 68ch), 100%);
+  margin: 0 auto;
+  padding: clamp(20px, 3vw, 38px) clamp(18px, 4vw, 48px);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--pdf-page-shadow);
+  border-radius: 2px;
+}
+
+.reflow-prose {
+  font: var(--reflow-size, 18px) / var(--reflow-leading, 1.9) var(--reflow-font, var(--font-serif));
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.reflow-prose h2,
+.reflow-prose h3 {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.45;
+  margin-top: calc(var(--reflow-gap, 14px) * 1.6);
+  margin-bottom: calc(var(--reflow-gap, 14px) * 0.8);
+}
+
+.reflow-prose h2 {
+  font-size: 1.28em;
+}
+
+.reflow-prose h3 {
+  font-size: 1.12em;
+}
+
+.reflow-prose p {
+  margin: 0 0 var(--reflow-gap, 14px) 0;
+  text-align: justify;
+  text-justify: inter-ideograph;
+}
+
+.reflow-prose p.reflow-indent {
+  text-indent: 2em;
+}
+
+.reflow-prose p[data-continued="true"] {
+  text-indent: 0;
+}
+
+.reflow-prose blockquote {
+  margin: calc(var(--reflow-gap, 14px) * 1.1) 0;
+  padding: 0.45em 1em;
+  border-left: 2px solid var(--accent-gold);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.94em;
+}
+
+.reflow-footnotes {
+  margin-top: calc(var(--reflow-gap, 14px) * 1.3);
+  padding-top: 0.75em;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 0.82em;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+.reflow-footnotes p {
+  margin: 0 0 0.45em 0;
+  text-indent: 0;
+}
+
+.reflow-prose mark[data-reflow-citation] {
+  background: var(--citation-wash);
+  color: inherit;
+  box-shadow: inset 0 -1.5px var(--citation-line);
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+.reflow-prose mark[data-reflow-highlight] {
+  background: var(--accent-gold-soft);
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+.reflow-prose ::selection {
+  background: var(--selection-bg);
+}
