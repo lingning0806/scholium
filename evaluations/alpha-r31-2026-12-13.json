@@ -1,0 +1,466 @@
+{
+  "windows_r3": {
+    "env": "Windows 11 x64, Chrome 158.0.8127.109, 175%",
+    "source": "Windows QA raw measurements and replay",
+    "zoom": {
+      "welcome-100": {
+        "size": [
+          1463,
+          771
+        ],
+        "screen": [
+          1463,
+          915
+        ],
+        "dpr": 1.75,
+        "bodyExtra": 0,
+        "header": [
+          64,
+          1463,
+          1463
+        ],
+        "trialBottom": 537.3214416503906,
+        "reader": null
+      },
+      "welcome-125": {
+        "size": [
+          1170,
+          617
+        ],
+        "screen": [
+          1463,
+          915
+        ],
+        "dpr": 2.1875,
+        "bodyExtra": 0,
+        "header": [
+          64,
+          1171,
+          1171
+        ],
+        "trialBottom": 531.528564453125,
+        "reader": null
+      },
+      "welcome-150": {
+        "size": [
+          975,
+          514
+        ],
+        "screen": [
+          1463,
+          915
+        ],
+        "dpr": 2.625,
+        "bodyExtra": -5,
+        "header": [
+          64,
+          970,
+          970
+        ],
+        "trialBottom": 525.4166870117188,
+        "reader": null
+      },
+      "reader-150": {
+        "size": [
+          975,
+          514
+        ],
+        "screen": [
+          1463,
+          915
+        ],
+        "dpr": 2.625,
+        "bodyExtra": 0,
+        "header": [
+          41,
+          976,
+          976
+        ],
+        "reader": [
+          532.4761962890625,
+          688.2261962890625
+        ],
+        "page": "2",
+        "mark": 282.2321472167969
+      },
+      "reader-125": {
+        "size": [
+          1170,
+          617
+        ],
+        "screen": [
+          1463,
+          915
+        ],
+        "dpr": 2.1875,
+        "bodyExtra": 0,
+        "header": [
+          41,
+          1171,
+          1171
+        ],
+        "reader": [
+          727.1714477539062,
+          939.7928466796875
+        ],
+        "page": "2",
+        "mark": 329.50714111328125
+      },
+      "reader-100": {
+        "size": [
+          1463,
+          771
+        ],
+        "screen": [
+          1463,
+          915
+        ],
+        "dpr": 1.75,
+        "bodyExtra": 0,
+        "header": [
+          40,
+          1463,
+          1463
+        ],
+        "reader": [
+          740.857177734375,
+          957.2678833007812
+        ],
+        "page": "2",
+        "mark": 378.71429443359375
+      }
+    },
+    "replay": {
+      "checks": {
+        "resume": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "immersive": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "exit": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "after-scroll": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "first": {
+          "checks": 8,
+          "page": 1,
+          "writes": [
+            1
+          ]
+        }
+      },
+      "held_ms": [
+        2108,
+        2111,
+        2116,
+        2103,
+        2106,
+        2109,
+        2106,
+        2105
+      ],
+      "passed": [
+        "PASS scrollbar cold restart and migration",
+        "PASS default cold restart and migration"
+      ]
+    },
+    "check": {
+      "platform": "Windows",
+      "version": "10.0.26200",
+      "machine": "AMD64",
+      "python": "3.12.12",
+      "passed": true,
+      "step": "complete",
+      "startup_seconds": 5.8,
+      "progress_protected": true
+    },
+    "checksums": [
+      "8fc961db99cdba2646cbee694d2f8a004639941ed27324daac81835cbd0dea7a  R3-Windows-验收与Mac复现.md",
+      "a3201cf94af206d703831e50307db17356c9a8a3d9921c651d8ee2d2be899512  Scholium-Alpha-R3-Windows-QA-20261213.zip"
+    ]
+  },
+  "mac": {
+    "env": "macOS 26.5.1 arm64, Chromium 159.0.8154.6, CSS viewports and deviceScaleFactor",
+    "r3": {
+      "welcome-100": {
+        "viewport": {
+          "width": 1463,
+          "height": 771,
+          "dpr": 1.75,
+          "scroll": 0,
+          "overflow": 0
+        },
+        "button": {
+          "left": 371.5,
+          "top": 503.296875,
+          "right": 514.5,
+          "bottom": 539.296875,
+          "width": 143,
+          "height": 36,
+          "exposed": true
+        },
+        "hint": {
+          "left": 526.5,
+          "top": 515.796875,
+          "right": 636.5,
+          "bottom": 532.796875,
+          "width": 110,
+          "height": 17,
+          "exposed": true
+        }
+      },
+      "welcome-125": {
+        "viewport": {
+          "width": 1170,
+          "height": 617,
+          "dpr": 2.1875,
+          "scroll": 0,
+          "overflow": 0
+        },
+        "button": {
+          "left": 225,
+          "top": 495.59375,
+          "right": 368,
+          "bottom": 531.59375,
+          "width": 143,
+          "height": 36,
+          "exposed": true
+        },
+        "hint": {
+          "left": 380,
+          "top": 508.09375,
+          "right": 490,
+          "bottom": 525.09375,
+          "width": 110,
+          "height": 17,
+          "exposed": true
+        }
+      },
+      "welcome-150": {
+        "viewport": {
+          "width": 975,
+          "height": 514,
+          "dpr": 2.625,
+          "scroll": 0,
+          "overflow": 0
+        },
+        "button": {
+          "left": 124.5,
+          "top": 490.4375,
+          "right": 267.5,
+          "bottom": 526.4375,
+          "width": 143,
+          "height": 36,
+          "exposed": false
+        },
+        "hint": {
+          "left": 279.5,
+          "top": 502.9375,
+          "right": 389.5,
+          "bottom": 519.9375,
+          "width": 110,
+          "height": 17,
+          "exposed": false
+        }
+      }
+    },
+    "r31": {
+      "welcome-100": {
+        "viewport": {
+          "width": 1463,
+          "height": 771,
+          "dpr": 1.75,
+          "scroll": 0,
+          "overflow": 0
+        },
+        "button": {
+          "left": 513.5,
+          "top": 420.546875,
+          "right": 656.5,
+          "bottom": 456.546875,
+          "width": 143,
+          "height": 36,
+          "exposed": true
+        },
+        "hint": {
+          "left": 672.5,
+          "top": 430.546875,
+          "right": 782.5,
+          "bottom": 446.546875,
+          "width": 110,
+          "height": 16,
+          "exposed": true
+        }
+      },
+      "welcome-125": {
+        "viewport": {
+          "width": 1170,
+          "height": 617,
+          "dpr": 2.1875,
+          "scroll": 0,
+          "overflow": 0
+        },
+        "button": {
+          "left": 367,
+          "top": 412.84375,
+          "right": 510,
+          "bottom": 448.84375,
+          "width": 143,
+          "height": 36,
+          "exposed": true
+        },
+        "hint": {
+          "left": 526,
+          "top": 422.84375,
+          "right": 636,
+          "bottom": 438.84375,
+          "width": 110,
+          "height": 16,
+          "exposed": true
+        }
+      },
+      "welcome-150": {
+        "viewport": {
+          "width": 975,
+          "height": 514,
+          "dpr": 2.625,
+          "scroll": 0,
+          "overflow": 0
+        },
+        "button": {
+          "left": 269.5,
+          "top": 382,
+          "right": 412.5,
+          "bottom": 418,
+          "width": 143,
+          "height": 36,
+          "exposed": true
+        },
+        "hint": {
+          "left": 428.5,
+          "top": 392,
+          "right": 538.5,
+          "bottom": 408,
+          "width": 110,
+          "height": 16,
+          "exposed": true
+        }
+      }
+    },
+    "replay": {
+      "checks": {
+        "resume": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "immersive": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "exit": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "after-scroll": {
+          "checks": 8,
+          "page": 2,
+          "writes": []
+        },
+        "first": {
+          "checks": 8,
+          "page": 1,
+          "writes": [
+            1
+          ]
+        }
+      },
+      "held_ms": [
+        2101,
+        2100,
+        2099,
+        2101,
+        2100,
+        2100,
+        2100,
+        2100
+      ],
+      "passed": [
+        "PASS welcome: three viewports, no scroll, citation on page 2",
+        "PASS scrollbar cold restart and migration",
+        "PASS default cold restart and migration"
+      ]
+    },
+    "r31_zip": "039ed9a4ba7c8b0e408da77c0d340cb0feb21039fb23509b1911a93a567739ab  Scholium-win-x64-offline-20261213-r3.1.zip"
+  },
+  "windows_r31": {
+    "env": "Windows 11 10.0.26200 AMD64, Chrome 158.0.8127.109, Node v24.13.0, Playwright 1.57.0, 2560x1600 175% DPI 168",
+    "source": "Windows回传_R3.1完整验收_20261213",
+    "r31_zip": "039ed9a4ba7c8b0e408da77c0d340cb0feb21039fb23509b1911a93a567739ab  Scholium-win-x64-offline-20261213-r3.1.zip",
+    "r31_zip_bytes": 124919241,
+    "checksums": [
+      "93bcca610f9a3ac86b6a92885ecbd3578a64075f28e7ac753032d923ede2c3bb  R3.1-Windows-验收报告.md",
+      "aa2d479c74be95a53928f44ae48d9d950ec13e60639b6aa3d294c3842a1c1693  Scholium-Alpha-R3.1-Windows-QA-20261213.zip"
+    ],
+    "qa_zip_bytes": 7706820,
+    "qa_zip_entries": 102,
+    "qa_sha256sums_verified": 101,
+    "check": {
+      "platform": "Windows",
+      "version": "10.0.26200",
+      "machine": "AMD64",
+      "python": "3.12.12",
+      "passed": true,
+      "step": "complete",
+      "startup_seconds": 4.78,
+      "total_seconds_reported": 9.93,
+      "progress_protected": true
+    },
+    "replay": {
+      "total_seconds_reported": 145.73,
+      "screenshots": 86,
+      "welcome": {
+        "welcome-100": { "width": 1463, "height": 771, "dpr": 1.75, "scroll": 0, "overflow": 0, "button_top": 420.546875, "button_bottom": 456.546875, "hint_top": 430.546875, "hint_bottom": 446.546875, "exposed": true },
+        "welcome-125": { "width": 1170, "height": 617, "dpr": 2.1875, "scroll": 0, "overflow": 0, "button_top": 412.84375, "button_bottom": 448.84375, "hint_top": 422.84375, "hint_bottom": 438.84375, "exposed": true },
+        "welcome-150": { "width": 975, "height": 514, "dpr": 2.625, "scroll": 0, "overflow": 0, "button_top": 382, "button_bottom": 418, "hint_top": 392, "hint_bottom": 408, "exposed": true }
+      },
+      "passed": [
+        "PASS welcome: three viewports, no scroll, citation on page 2",
+        "PASS scrollbar cold restart and migration",
+        "PASS default cold restart and migration"
+      ]
+    },
+    "real_zoom": {
+      "welcome-100": { "innerWidth": 1463, "innerHeight": 771, "dpr": 1.75, "scrollY": 0, "overflow": 0, "button_top": 418, "button_bottom": 454, "hint_top": 428, "hint_bottom": 444, "exposed": true },
+      "welcome-125": { "innerWidth": 1170, "innerHeight": 617, "dpr": 2.1875, "scrollY": 0, "overflow": 0, "button_top": 412.32, "button_bottom": 448.32, "hint_top": 422.32, "hint_bottom": 438.31, "exposed": true },
+      "welcome-150": { "innerWidth": 975, "innerHeight": 514, "dpr": 2.625, "scrollY": 0, "overflow": 0, "button_top": 380.57, "button_bottom": 416.57, "hint_top": 390.57, "hint_bottom": 406.57, "margin_bottom_px": 97.43, "exposed": true },
+      "reader_150_header_height": 41,
+      "reader_150_doc_overflow": 0,
+      "notes_export_bytes": 253,
+      "notes_export_path_leak": false,
+      "restored_100": { "innerWidth": 1463, "innerHeight": 771, "dpr": 1.75, "overflow": 0 },
+      "pageErrors": 0,
+      "verdict": "PASS_REAL_ZOOM_R31"
+    },
+    "hardware_probe": {
+      "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+      "vram_mib": 8151,
+      "driver": "591.59",
+      "ram_gib": 31.22,
+      "tesseract_installed": false
+    }
+  }
+}

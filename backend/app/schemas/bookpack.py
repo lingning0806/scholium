@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+from enum import Enum
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class EvidenceTier(str, Enum):
+    """强制来源分层标签（贯穿导读、术语、引文与问答）。"""
+
+    REVIEWED = "reviewed"
+    OCR = "ocr"  # 机器转写，未与原图核对
+    BOOK_TEXT = "book_text"  # [原书页码实证]
+    LOCAL_LIBRARY = "local_library"  # [本地库原典实查]
+    TERM_BANK = "term_bank"  # [术语库命中]
+    MODEL_INFERENCE = "model_inference"  # [外部背景/模型解释]
+
+
+class DocSlotInfo(BaseModel):
+    """单文档槽位元数据（primary 与 companion 共用同构契约）。"""
+
+    slot: Literal["primary", "companion"]
+    source_type: Literal["pdf", "markdown"] = "pdf"
+    abs_path: str
+    sha256: str
+    file_size_bytes: int
+    language: str = "en"
+    page_count: int = 0
+    has_text_layer: bool = True
+    textless_pages: list[int] = Field(default_factory=list)
+    avg_chars_per_page: float = 0.0
+    toc_source: Literal["pdf_outline", "heuristic", "markdown_headings"] = "pdf_outline"
+    extracted_at: str
+
+
+class AlignmentMeta(BaseModel):
+    """Phase 3 双栏对齐元数据预留。"""
+
+    status: Literal["none", "ready", "stale"] = "none"
+    strategy: str | None = None
+    updated_at: str | None = None
+
+
+class TokenUsage(BaseModel):
+    input: int = 0
+    output: int = 0
+    total: int = 0
+
+
+class OcrSource(BaseModel):
+    revision: str
+    quality: Literal["reviewed", "low", "machine"]
+    confidence: float
+    engine: str
+    language: str
+
+
+class PreludeState(BaseModel):
+    ocr_sources: dict[int, OcrSource] = Field(default_factory=dict)
+    status: Literal["idle", "running", "ready", "error"] = "idle"
+    profile_used: Literal["article", "monograph"] | None = None
+    provider: str | None = None
+    model: str | None = None
+    generated_at: str | None = None
+    error_message: str | None = None
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class BookManifest(BaseModel):
+    """伴生包根清单 manifest.json（从第一天按双文档槽位设计）。"""
+
+    schema_version: str = "1.0.0"
+    book_id: str
+    profile: Literal["auto", "article", "monograph"] = "auto"
+    title: str
+    authors: list[str] = Field(default_factory=list)
+    translator: str | None = None
+    year: int | None = None
+    primary_doc: DocSlotInfo
+    companion_doc: DocSlotInfo | None = None
+    alignment: AlignmentMeta = Field(default_factory=AlignmentMeta)
+    prelude_state: PreludeState = Field(default_factory=PreludeState)
+    created_at: str
+    updated_at: str
+
+
+class LibraryBookItem(BaseModel):
+    """书库列表轻量展示模型。"""
+
+    book_id: str
+    title: str
+    authors: list[str] = Field(default_factory=list)
+    language: str
+    page_count: int
+    profile: Literal["auto", "article", "monograph"]
+    prelude_status: Literal["idle", "running", "ready", "error"]
+    prelude_profile_used: Literal["article", "monograph"] | None = None
+    last_page: int = 1
+    progress_blocked: bool = False
+    source_abs_path: str
+    local_copy: bool = False
+    source_exists: bool = True
+    has_companion: bool = False
+    has_text_layer: bool = True
+    textless_count: int = 0
+    updated_at: str
+
+
+class TocNode(BaseModel):
+    node_id: str
+    title: str
+    level: int = 1
+    start_page: int
+    end_page: int
+    children: list[TocNode] = Field(default_factory=list)
+
+
+class TocDocument(BaseModel):
+    doc_slot: Literal["primary", "companion"] = "primary"
+    nodes: list[TocNode] = Field(default_factory=list)
+
+
+BlockKind = Literal["heading", "paragraph", "footnote", "header_footer"]
+
+
+class PageBlock(BaseModel):
+    block_id: str
+    kind: BlockKind = "paragraph"
+    text: str
+    bbox: list[float]  # 归一化 [x0, y0, x1, y1], 0..1
+
+
+class PageData(BaseModel):
+    page_num: int
+    page_label: str
+    width_pt: float
+    height_pt: float
+    chapter_node_id: str | None = None
+    text: str
+    blocks: list[PageBlock] = Field(default_factory=list)
+
+
+PAGE_EXTRACTION_VERSION = 1
+
+
+class PagesDocument(BaseModel):
+    extractor_version: int | None = None
+    source_sha256: str | None = None
+    payload_sha256: str | None = None
+    doc_slot: Literal["primary", "companion"] = "primary"
+    page_count: int
+    pages: list[PageData] = Field(default_factory=list)
+
+
+class StructureChapterItem(BaseModel):
+    node_id: str
+    title: str
+    start_page: int
+    end_page: int
+    role_summary: str = ""
+
+
+class StructureMap(BaseModel):
+    """全书压缩骨架（供问答 L1 层直接注入，替代万字导读全文）。"""
+
+    book_id: str
+    book_summary: str = ""
+    chapters: list[StructureChapterItem] = Field(default_factory=list)
+
+
+class ReadingState(BaseModel):
+    last_page: int = 1
+    zoom: float = 1.15
+    view_mode: Literal["prelude", "reader"] = "prelude"
+    layout_mode: Literal["single", "split"] = "single"
+    left_collapsed: bool = False
+    right_collapsed: bool = False
+    active_right_tab: Literal["qa", "marginalia", "glossary"] = "qa"
+    active_thread_id: str | None = None
+    updated_at: str | None = None
+
+
+class StudyNote(BaseModel):
+    kind: Literal["摘录", "疑问", "解释", "假说", "反例", "待核查", "译文"]
+    locator: str = Field(default="", max_length=160)
+    page_label: str = Field(default="", max_length=160)
+    translation: str = ""
+    translated_by: str = ""
+    target: str = ""
+
+
+class HighlightItem(BaseModel):
+    study: StudyNote | None = None
+    ocr_revision: str | None = None
+    highlight_id: str
+    doc_slot: Literal["primary", "companion"] = "primary"
+    page_num: int
+    text: str
+    rects: list[list[float]] = Field(default_factory=list)
+    note: str = ""
+    color: Literal["gold", "vermilion", "slate"] = "gold"
+    created_at: str

@@ -1,0 +1,74 @@
+/* Scholium（星注）出版物视觉契约：Paper Editorial（默认） & Study Dark */
+
+:root,
+[data-theme="paper"] {
+  --bg-canvas: #f7f3eb;
+  --bg-surface: #efe9dc;
+  --bg-elevated: #fcf9f2;
+  --bg-paper-page: #f8f4eb;
+  --bg-hover: #e7dfd0;
+
+  --text-primary: #1d1b18;
+  --text-secondary: #6c6459;
+  --text-muted: #8f8679;
+
+  --accent-gold: #966f2d;
+  --accent-gold-soft: rgba(150, 111, 45, 0.12);
+  --accent-vermilion: #9e3e2d;
+  --accent-vermilion-soft: rgba(158, 62, 45, 0.11);
+  --accent-slate: #43566d;
+  --accent-slate-soft: rgba(67, 86, 109, 0.12);
+
+  --border-hairline: #d6cdbb;
+  --border-heavy: #2a2621;
+
+  --pdf-page-shadow: 0 2px 10px rgba(29, 27, 24, 0.08);
+  --selection-bg: rgba(150, 111, 45, 0.28);
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #0b172a;
+  --bg-surface: #0f2038;
+  --bg-elevated: #142946;
+  --bg-paper-page: #15233a;
+  --bg-hover: #1a3357;
+
+  --text-primary: #ece6dc;
+  --text-secondary: #a6b4c7;
+  --text-muted: #7b8da6;
+
+  --accent-gold: #d8b86a;
+  --accent-gold-soft: rgba(216, 184, 106, 0.16);
+  --accent-vermilion: #d97c69;
+  --accent-vermilion-soft: rgba(217, 124, 105, 0.16);
+  --accent-slate: #93b3d6;
+  --accent-slate-soft: rgba(147, 179, 214, 0.16);
+
+  --border-hairline: #233856;
+  --border-heavy: #c9b995;
+
+  --pdf-page-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  --selection-bg: rgba(216, 184, 106, 0.34);
+}
+
+:root {
+  --font-serif: "Songti SC", "STSong", "SimSun", "Noto Serif SC", "Source Han Serif SC", "Baskerville", "Georgia", serif;
+  --font-term: "Georgia", "Times New Roman", serif;
+  --font-sans: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Helvetica Neue", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", monospace;
+}
+
+@keyframes scholium-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(158, 62, 45, 0.48);
+    background-color: rgba(158, 62, 45, 0.24);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(158, 62, 45, 0);
+    background-color: rgba(150, 111, 45, 0.16);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(158, 62, 45, 0);
+    background-color: transparent;
+  }
+}

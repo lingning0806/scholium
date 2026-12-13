@@ -1,0 +1,147 @@
+"""Inspect and rebuild only derived page data and citation indexes."""
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
+from typing import Literal
+
+from pydantic import BaseModel
+
+from app.storage.local_files import is_placeholder
+from app.ingest.pdf_extractor import assign_chapter_ids, compute_sha256, extract_pdf_book
+from app.pipelines.citation_index import CitationIndex
+from app.schemas.bookpack import BookManifest, PagesDocument
+from app.storage.pack_store import PackStore
+from app.storage.page_integrity import OutdatedPages, validate_pages
+
+
+class PageHealth(BaseModel):
+    status: Literal["missing", "corrupt", "stale", "legacy", "ok", "unavailable"]
+    detail: str
+    can_repair: bool
+    source_error: str | None = None
+    source_issue: Literal["pdf_missing", "pdf_changed", "unavailable"] | None = None
+
+
+class RepairConflict(Exception):
+    pass
+
+
+class MissingPDF(RepairConflict):
+    pass
+
+
+class ChangedPDF(RepairConflict):
+    pass
+
+
+def _revision(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    if is_placeholder(st):
+        raise RepairConflict("文件尚未下载到本机，请先在本地保留副本")
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=32)
+def _pdf_hash(path: Path, revision: tuple[int, ...]) -> str:
+    return compute_sha256(path)
+
+
+def check_source(manifest: BookManifest, *, fresh: bool = False) -> Path:
+    source = manifest.primary_doc
+    pdf = Path(source.abs_path)
+    rev = _revision(pdf)
+    if not rev or not pdf.is_file() or pdf.suffix.lower() != ".pdf":
+        raise MissingPDF("未找到本地原始 PDF，请恢复原文件或重新导入同一份 PDF")
+    actual = compute_sha256(pdf) if fresh else _pdf_hash(pdf, rev)
+    if not source.sha256 or actual != source.sha256:
+        raise ChangedPDF("原始 PDF 指纹不匹配，请恢复导入时的版本")
+    return pdf
+
+
+@lru_cache(maxsize=64)
+def _inspect(path: Path, revision: tuple[int, ...], sha: str, count: int, has_text: bool) -> tuple[str, str]:
+    try:
+        doc = PagesDocument.model_validate_json(path.read_bytes())
+        validate_pages(doc, sha, count, has_text=has_text)
+    except OutdatedPages as exc:
+        return "stale", str(exc)
+    except ValueError:
+        return "corrupt", "逐页文本损坏或坐标校验失败"
+    if doc.extractor_version is None:
+        return "legacy", "旧版逐页文本未记录提取版本，仍可阅读"
+    return "ok", "逐页文本与坐标正常" if has_text else "扫描件页序与尺寸正常"
+
+
+def inspect_pages(store: PackStore, manifest: BookManifest) -> PageHealth:
+    path = store.pack_dir(manifest.book_id) / "primary/pages.json"
+    try:
+        rev = _revision(path)
+        if rev is None:
+            status, detail = "missing", "逐页文本缺失"
+        else:
+            doc = manifest.primary_doc
+            status, detail = _inspect(path, rev, doc.sha256, doc.page_count, doc.has_text_layer)
+    except (OSError, RepairConflict):
+        return PageHealth(status="unavailable", detail="逐页文本暂不可读，请检查本地下载与权限", can_repair=False)
+    error = issue = None
+    try:
+        check_source(manifest)
+    except RepairConflict as exc:
+        error = str(exc)
+        issue = "pdf_missing" if isinstance(exc, MissingPDF) else (
+            "pdf_changed" if isinstance(exc, ChangedPDF) else "unavailable"
+        )
+    except OSError:
+        issue = "unavailable"
+        error = "无法读取原始 PDF，请检查文件权限"
+    return PageHealth(status=status, detail=detail, source_error=error, source_issue=issue, can_repair=not error)
+
+
+# Concurrent repairs must not replace the same three files out of order.
+_locks = [Lock() for _ in range(32)]
+
+
+def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:
+    root = store.pack_dir(book_id)
+    lock = _locks[hash(root) % len(_locks)]
+    if not lock.acquire(blocking=False):
+        raise RepairConflict("正在修复，请稍后重试")
+    try:
+        target = root / "primary/pages.json"
+        original = _revision(target)
+        manifest = store.get_manifest(book_id)
+        if manifest.book_id != book_id:
+            raise RepairConflict("书包标识不匹配")
+        pdf = check_source(manifest, fresh=True)
+        extracted = extract_pdf_book(pdf, profile=manifest.profile, title_override=manifest.title)
+        source = manifest.primary_doc
+        if extracted.pages.source_sha256 != source.sha256 or extracted.pages.page_count != source.page_count:
+            raise RepairConflict("原始 PDF 与书包记录不一致")
+        assign_chapter_ids(extracted.pages.pages, store.get_toc(book_id).nodes)
+
+        # Build and re-read everything on the same filesystem. The final rename
+        # publishes pages.json; mismatched cache revisions are ignored by readers.
+        with TemporaryDirectory(prefix=".repair-", dir=root) as temp:
+            staged = PackStore(store.settings.model_copy(update={"data_dir": Path(temp)}))
+            staged.save_manifest(manifest.model_copy(deep=True))
+            staged.save_pages(book_id, extracted.pages)
+            index = CitationIndex(staged, book_id, force=True)
+            _ = index.pages  # Validate even when the book has no citations yet.
+            report = index.reverify(store.get_prelude_bundle(book_id), store.get_threads(book_id))
+            check_source(manifest, fresh=True)
+            if _revision(target) != original or store.get_manifest(book_id).primary_doc != source:
+                raise RepairConflict("修复期间书包发生变化，请重新检查")
+            (root / "workspace").mkdir(exist_ok=True)
+            (root / "primary").mkdir(exist_ok=True)
+            for name in ("workspace/prelude_locations.json", "workspace/qa_locations.json", "primary/pages.json"):
+                os.replace(staged.pack_dir(book_id) / name, root / name)
+            return {"pages": source.page_count, **report}
+    finally:
+        lock.release()

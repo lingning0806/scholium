@@ -1,0 +1,447 @@
+import {
+  ArrowLeft,
+  Maximize2,
+  NotebookPen,
+  BookMarked,
+  Contrast,
+  ScanText,
+  type LucideIcon,
+  Minus,
+  Moon,
+  PanelLeft,
+  PanelRight,
+  Plus,
+  Search,
+  Sun,
+  X,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ReadingSettings, readPreference, savePreference } from "../common/ReadingSettings";
+import { TextRepair } from "../common/TextRepair";
+import { api } from "../../api/client";
+import { useReaderStore } from "../../store/readerStore";
+import type { SearchHit } from "../../types/bookpack";
+import { useOcrProgress } from "./OcrProgress";
+import type { StudyHandle } from "./StudyTools";
+import { PdfPane } from "./PdfPane";
+import { QaSidebar } from "./QaSidebar";
+import { TocSidebar } from "./TocSidebar";
+
+function ReadingTool({ label, short, icon: Icon, title, onClick }: {
+  label: string; short: string; icon: LucideIcon; title?: string; onClick: () => void;
+}) {
+  const [before, after] = label.split(short);
+  return <button type="button" aria-label={label} title={title ?? label} onClick={onClick}
+    className="inline-flex items-center gap-1 border px-2 py-1 rounded-sm cursor-pointer">
+    <Icon size={14}/>
+    <span className="tool-name"><span className="tool-extra">{before}</span>{short}<span className="tool-extra">{after}</span></span>
+  </button>;
+}
+
+function Divider({ side, value, change }: {
+  side: "left" | "right"; value: number; change: (n: number) => void;
+}) {
+  const start = useRef({ x: 0, width: 0 });
+  const left = side === "left";
+  const direction = left ? 1 : -1;
+  const reset = () => change(left ? 276 : 396);
+  return <div role="separator" aria-label={left ? "目录宽度" : "伴读宽度"} aria-orientation="vertical"
+    aria-valuenow={value} aria-valuemin={left ? 210 : 300} aria-valuemax={left ? 420 : 560}
+    tabIndex={0} title="拖动或用方向键调整，双击恢复默认宽度"
+    className="w-1 cursor-col-resize hover:bg-[var(--accent-gold)] focus-visible:bg-[var(--accent-gold)] shrink-0 touch-none relative before:absolute before:-inset-x-1 before:inset-y-0 before:z-10"
+    onDoubleClick={reset}
+    onKeyDown={e => {
+      if (e.key === "Enter") reset();
+      else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        change(value + direction * (e.key === "ArrowLeft" ? -16 : 16));
+      }
+    }}
+    onPointerDown={e => {
+      if (e.button !== 0) return;
+      start.current = { x: e.clientX, width: value };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }}
+    onPointerMove={e => {
+      if (e.currentTarget.hasPointerCapture(e.pointerId))
+        change(Math.round(start.current.width + direction * (e.clientX - start.current.x)));
+    }}/>;
+}
+
+export function ReaderWorkbench() {
+  const {
+    theme,
+    toggleTheme,
+    manifest,
+    panes,
+    leftCollapsed,
+    rightCollapsed,
+    leftWidth,
+    rightWidth,
+    setLeftCollapsed,
+    setRightCollapsed,
+    setActiveRightTab,
+    setLeftWidth,
+    setRightWidth,
+    setViewMode,
+    setZoom,
+    jumpToPage,
+    closeBook,
+  } = useReaderStore();
+
+  const [width, setWidth] = useState(window.innerWidth);
+  const [focus, setFocus] = useState(false);
+  useEffect(() => {
+    function toggle(e: KeyboardEvent) {
+      if ((e.key !== "F8" && e.key !== "Escape") || e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey ||
+          document.querySelector("dialog[open], :popover-open")) return;
+      if (e.key === "F8") {
+        e.preventDefault();
+        setFocus(v => !v);
+      } else if (e.key === "Escape") setFocus(false);
+    }
+    window.addEventListener("keydown", toggle);
+    return () => window.removeEventListener("keydown", toggle);
+  }, []);
+  useEffect(() => {
+    const left = Number(readPreference("scholium.width.left"));
+    const right = Number(readPreference("scholium.width.right"));
+    if (left >= 210 && left <= 420) setLeftWidth(left);
+    if (right >= 300 && right <= 560) setRightWidth(right);
+  }, [setLeftWidth, setRightWidth]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      savePreference("scholium.width.left", String(leftWidth));
+      savePreference("scholium.width.right", String(rightWidth));
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [leftWidth, rightWidth]);
+
+  const [showToc, setShowToc] = useState(false);
+  const [original, setOriginal] = useState(() => readPreference("scholium.pdf.tone") === "original");
+  const fitKey = "scholium.pdf.fit." + manifest?.book_id;
+  const [fit, setFit] = useState(() => {
+    const saved = readPreference(fitKey);
+    return saved === "auto" || (!saved && panes.primary.zoom === 1.15);
+  });
+  const [scale, setScale] = useState(panes.primary.zoom);
+  useEffect(() => {
+    const resize = () => { setWidth(window.innerWidth); setShowToc(false); };
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const compact = width - leftWidth - (rightCollapsed ? 0 : rightWidth) < 530;
+  const hideLeft = focus || leftCollapsed || (compact && !showToc);
+  const sidebarWidth = Math.min(rightWidth, Math.max(300, width - (hideLeft ? 0 : leftWidth) - 256));
+  const captureZoom = useRef<() => void>(null);
+  const study = useRef<StudyHandle>(null);
+  const changeScale = (step: number) => {
+    if (step === 0 && fit) return;
+    if ((step < 0 && scale <= .6) || (step > 0 && scale >= 2.4)) return;
+    captureZoom.current?.();
+    setFit(step === 0);
+    savePreference(fitKey, step === 0 ? "auto" : "manual");
+    if (step) setZoom("primary", scale + step);
+  };
+
+  const [pageInput, setPageInput] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  useOcrProgress(manifest?.primary_doc.textless_pages?.length ? manifest.book_id : null);
+  const [searchError, setSearchError] = useState("");
+  const [searching, setSearching] = useState(false);
+
+  if (!manifest) return null;
+
+  const pageCount = manifest.primary_doc.page_count;
+  const curPage = panes.primary.currentPage;
+
+  const handlePageSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(pageInput);
+    if (!Number.isNaN(num) && num >= 1) {
+      jumpToPage(Math.min(pageCount, Math.round(num)));
+      setPageInput("");
+    }
+  };
+
+  const handleSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!searchQuery.trim()) return;
+    setSearching(true);
+    setSearchError("");
+    try {
+      const hits = await api.searchBook(manifest.book_id, searchQuery.trim());
+      setSearchHits(hits);
+      if (!hits.length) setSearchError("未命中。未识别的扫描页尚无可检索文字。");
+    } catch {
+      setSearchHits([]);
+      setSearchError("检索失败，请检查逐页文本。");
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  return (
+    <div
+      className="h-screen flex flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
+    >
+      {/* 顶部纤细阅读工具栏 */}
+      {focus ? <header className="flex items-center justify-between gap-3 px-4 py-1 text-xs text-[var(--text-secondary)]">
+        <span className="truncate">{manifest.title}</span>
+        <span className="ml-auto shrink-0">{curPage} / {pageCount}</span>
+        <button type="button" className="cursor-pointer shrink-0 py-1 hover:underline"
+          onClick={() => setFocus(false)}>退出沉浸 · Esc</button>
+      </header> : <header
+        className="reader-bar border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs"
+        style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={closeBook}
+            className="inline-flex items-center gap-1 border px-2 py-1 rounded-[2px] cursor-pointer"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            <ArrowLeft size={12} />
+            书架
+          </button>
+
+          <div
+            className="inline-flex border rounded-[2px] overflow-hidden"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            <button
+              type="button"
+              title="导读台"
+              onClick={() => setViewMode("prelude")}
+              className="px-2 py-1 cursor-pointer"
+              style={{ backgroundColor: "var(--bg-canvas)" }}
+            >
+              导读台
+            </button>
+            <button
+              type="button"
+              className="px-2 py-1 font-medium"
+              style={{ backgroundColor: "var(--border-heavy)", color: "var(--bg-canvas)" }}
+            >
+              精读台
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (compact) setShowToc(hideLeft);
+              setLeftCollapsed(!hideLeft);
+            }}
+            title="折叠/展开左栏" aria-label="目录" aria-expanded={!hideLeft}
+            className="border p-1 rounded-[2px] cursor-pointer"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            <PanelLeft size={14} />
+          </button>
+
+          <span className="font-editorial font-semibold truncate max-w-[14vw] max-xl:hidden">
+            {manifest.title}
+          </span>
+        </div>
+
+        {/* 中央页码与缩放控件 */}
+        <div className="flex items-center gap-2">
+          <form onSubmit={handlePageSubmit} className="inline-flex items-center gap-1">
+            <input
+              type="text"
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              aria-label="跳转页码"
+              placeholder={String(curPage)}
+              className="w-11 border px-1.5 py-0.5 text-center font-index rounded-[2px]"
+              style={{
+                borderColor: "var(--border-hairline)",
+                backgroundColor: "var(--bg-canvas)",
+              }}
+            />
+            <span className="font-index" style={{ color: "var(--text-secondary)" }}>
+              / {pageCount}
+            </span>
+          </form>
+
+          <div
+            className="inline-flex items-center border rounded-[2px]"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            <button
+              type="button"
+              aria-label="缩小页面"
+              onClick={() => changeScale(-0.15)}
+              className="p-1 cursor-pointer"
+            >
+              <Minus size={12} />
+            </button>
+            <button type="button" className="px-1.5 cursor-pointer" aria-label="适合页宽"
+              title="按当前阅读区宽度排放页面" aria-pressed={fit} onClick={() => changeScale(0)}>
+              {fit ? "适宽 · " : ""}{Math.round(scale * 100)}%
+            </button>
+            <button
+              type="button"
+              aria-label="放大页面"
+              onClick={() => changeScale(0.15)}
+              className="p-1 cursor-pointer"
+            >
+              <Plus size={12} />
+            </button>
+          </div>
+        </div>
+
+        {/* 右侧工具 */}
+        <div className="flex items-center gap-2">
+          {!!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
+            title="本地识别、校订和页批注" onClick={() => {
+              setRightCollapsed(false);
+              setActiveRightTab("marginalia");
+            }}/>}
+          <ReadingTool label="脚注与尾注" short="脚注" icon={BookMarked} onClick={()=>study.current?.("脚注与尾注")}/>
+          <ReadingTool label="全书笔记" short="笔记" icon={NotebookPen} onClick={()=>study.current?.("全书笔记")}/>
+          <ReadingTool label="全书检索" short="检索" icon={Search} title="搜索 PDF 文字与已识别页面"
+            onClick={() => setSearchOpen(v => !v)}/>
+
+          <button type="button" aria-label="PDF 自适应底色" aria-pressed={!original}
+            className="border px-2 py-1 rounded-sm cursor-pointer"
+            style={{ borderColor: "var(--border-hairline)" }}
+            title={original ? "切换为跟随阅读主题" : "查看原始颜色，适合核对插图与照片"}
+            onClick={() => {
+              savePreference("scholium.pdf.tone", original ? "auto" : "original");
+              setOriginal(!original);
+            }}>
+            <Contrast className="inline" size={14}/><span className="tool-name tool-extra ml-1">{original ? "PDF 原色" : "随主题"}</span>
+          </button>
+          <button type="button" aria-label="沉浸阅读" title="沉浸阅读 (F8)，全屏可按 F11"
+            aria-keyshortcuts="F8" onClick={() => setFocus(true)} className="border p-1 rounded-sm cursor-pointer">
+            <Maximize2 size={13}/>
+          </button>
+          <ReadingSettings pdf={{scale, fit, change:changeScale}} rightInset={rightCollapsed ? 0 : sidebarWidth}/>
+          <button
+            type="button"
+            aria-label="切换日夜主题"
+            onClick={toggleTheme}
+            className="border p-1 rounded-[2px] cursor-pointer"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            {theme === "paper" ? <Moon size={13} /> : <Sun size={13} />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRightCollapsed(!rightCollapsed)}
+            title="折叠/展开右栏" aria-label="伴读与笔记" aria-expanded={!rightCollapsed}
+            className="border p-1 rounded-[2px] cursor-pointer"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            <PanelRight size={14} />
+          </button>
+        </div>
+      </header>}
+
+      <TextRepair key={manifest.book_id} bookId={manifest.book_id} />
+      {/* 三栏主工作区 */}
+      <div className="relative flex-1 flex overflow-hidden">
+        {!hideLeft ? (
+          <>
+            <div style={{ width: `${leftWidth}px` }} className="shrink-0 h-full min-w-0 overflow-hidden">
+              <TocSidebar />
+            </div>
+            <Divider side="left" value={leftWidth} change={setLeftWidth}/>
+          </>
+        ) : null}
+
+        {/* 中栏：主读 PDF.js 阅读区（绝对主角） */}
+        <main className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
+
+          {/* 浮动全书检索抽屉 */}
+          {searchOpen && !focus ? (
+            <div
+              className="shrink-0 max-h-[35%] flex flex-col border-b"
+              style={{
+                borderColor: "var(--border-heavy)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              <form
+                onSubmit={handleSearch}
+                className="p-2 border-b flex items-center gap-1.5"
+                style={{ borderColor: "var(--border-hairline)" }}
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="输入原文或中文关键词检索全书…"
+                  className="flex-1 min-w-0 border px-2 py-1 text-xs rounded-[2px]"
+                  style={{
+                    borderColor: "var(--border-hairline)",
+                    backgroundColor: "var(--bg-canvas)",
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="px-2.5 py-1 text-xs rounded-[2px] cursor-pointer"
+                  style={{ backgroundColor: "var(--border-heavy)", color: "var(--bg-canvas)" }}
+                >
+                  {searching ? "…" : "搜"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen(false)}
+                  className="p-1 cursor-pointer"
+                >
+                  <X size={13} />
+                </button>
+              </form>
+              <div className="flex-1 overflow-y-auto divide-y" style={{ borderColor: "var(--border-hairline)" }}>
+                {searchHits.length === 0 ? (
+                  <div className="p-4 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                    {searchError || "检索原生文字及已识别的扫描页，点击结果回看原图。"}
+                  </div>
+                ) : (
+                  searchHits.map((hit, idx) => (
+                    <button
+                      key={`${hit.page_num}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setSearchOpen(false);
+                        jumpToPage(hit.page_num, hit.bbox ?? null, "primary", hit.ocr && hit.phrase ? {
+                          phrase: hit.phrase, ocrRevision: hit.ocr.revision, quality: hit.ocr.quality, search: true,
+                        } : undefined);
+                      }}
+                      className="w-full text-left p-2.5 text-xs hover:bg-[var(--bg-surface)] cursor-pointer space-y-1"
+                    >
+                      <div className="font-index text-[10.5px]" style={{ color: "var(--accent-vermilion)" }}>
+                        PDF p.{hit.page_num} · {!hit.ocr ? "原生文字" : hit.ocr.quality === "reviewed" ? "人工校订"
+                          : (hit.ocr.quality === "low" ? "低置信度 OCR" : "OCR 待核对") + " · " + Math.round(hit.ocr.confidence * 100) + "%"}
+                      </div>
+                      <div className="line-clamp-2" style={{ color: "var(--text-secondary)" }}>
+                        {hit.snippet}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : null}
+          <PdfPane study={study} captureZoom={captureZoom} bookId={manifest.book_id} slot="primary" fit={fit}
+            onShowSidebar={() => setFocus(false)} onScale={setScale} tone={original ? "original" : theme} />
+        </main>
+
+        {!focus && !rightCollapsed && <Divider side="right" value={sidebarWidth} change={setRightWidth}/>}
+        <div hidden={focus || rightCollapsed} style={{ width: sidebarWidth }}
+          className="shrink-0 h-full min-w-0 overflow-hidden">
+          <QaSidebar />
+        </div>
+      </div>
+    </div>
+  );
+}

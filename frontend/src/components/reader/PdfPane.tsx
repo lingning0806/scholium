@@ -1,0 +1,810 @@
+import { memo, type Ref, useImperativeHandle, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  GlobalWorkerOptions,
+  TextLayer,
+  getDocument,
+  type PDFDocumentProxy,
+  type PDFPageProxy,
+} from "pdfjs-dist";
+import "pdfjs-dist/web/pdf_viewer.css";
+import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { paintPage, type PageTone } from "./pageTone";
+import { StudyTools, type StudyHandle } from "./StudyTools";
+import { QuickDefinition } from "./Dictionary";
+import { OcrLayer, selectedOcrRows } from "./OcrLayer";
+import { usePageOcr } from "./usePageOcr";
+import { citationRects } from "./citationRects";
+import { api } from "../../api/client";
+import { useReaderStore } from "../../store/readerStore";
+import type { DocSlot, HighlightItem, SelectionContext } from "../../types/bookpack";
+
+GlobalWorkerOptions.workerSrc = pdfWorker;
+
+interface PopoverState {
+  x: number;
+  y: number;
+  below: boolean;
+  width: number;
+  selection: SelectionContext;
+}
+
+interface PdfPageCanvasProps {
+  scanBook: string | null;
+  pdfDoc: PDFDocumentProxy;
+  pageNum: number;
+  zoom: number;
+  isVisibleWindow: boolean;
+  baseWidth: number;
+  defaultRatio: number;
+  fitWidth: number;
+  tone: PageTone;
+  onScale?: (scale: number) => void;
+  highlights: HighlightItem[];
+  phraseRects?: number[][];
+  onLayer?: (layer: HTMLDivElement | null) => void;
+  pulseBbox: number[] | null;
+  pulseWholePage: boolean;
+  onReportVisible: (pageNum: number, ratio: number) => void;
+  onTextSelected: (popover: PopoverState) => void;
+}
+
+const noHighlights: HighlightItem[] = [];
+const PdfPageCanvas = memo(function PdfPageCanvas({
+  scanBook,
+  pdfDoc,
+  pageNum,
+  zoom: manualZoom,
+  fitWidth,
+  baseWidth,
+  tone,
+  onScale,
+  isVisibleWindow,
+  defaultRatio,
+  highlights,
+  phraseRects,
+  onLayer,
+  pulseBbox,
+  pulseWholePage,
+  onReportVisible,
+  onTextSelected,
+}: PdfPageCanvasProps) {
+  const { record } = usePageOcr(isVisibleWindow ? scanBook : null, pageNum);
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const [natural, setNatural] = useState<{ w: number; h: number }>();
+  const size = natural ?? { w: baseWidth, h: baseWidth * defaultRatio };
+  const zoom = fitWidth ? Math.min(2.4, fitWidth / size.w) : manualZoom;
+  const original = useRef<HTMLCanvasElement | null>(null);
+  const currentTone = useRef(tone);
+
+  useLayoutEffect(() => {
+    currentTone.current = tone;
+    if (original.current && canvasRef.current) paintPage(original.current, canvasRef.current, tone);
+  }, [tone]);
+
+  useLayoutEffect(() => { onScale?.(zoom); }, [zoom, onScale]);
+
+  // 视口交叉监测：驱动虚拟化渲染与当前页码追踪
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          onReportVisible(pageNum, entry.isIntersecting ? entry.intersectionRatio : 0);
+        }
+      },
+      { threshold: [0, 0.15, 0.4, 0.7] }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [pageNum, onReportVisible]);
+
+  // Keep a smaller raster window for image-only pages.
+  useEffect(() => {
+    if (!isVisibleWindow) return;
+    let cancelled = false;
+    let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+    let textLayer: TextLayer | null = null;
+    let scanPage: PDFPageProxy | undefined;
+    let raw: HTMLCanvasElement | undefined;
+    const output = canvasRef.current;
+
+    const renderPage = async () => {
+      try {
+        const page: PDFPageProxy = await pdfDoc.getPage(pageNum);
+        if (cancelled) return;
+        if (scanBook) scanPage = page;
+        const unit = page.getViewport({ scale: 1 });
+        setNatural(prev => prev?.w === unit.width && prev.h === unit.height
+          ? prev : { w: unit.width, h: unit.height });
+        const viewport = page.getViewport({ scale: zoom });
+
+        const canvas = canvasRef.current;
+        const tlContainer = textLayerRef.current;
+        if (!canvas) return;
+
+        // Keep the pristine bitmap only for pages inside the render window.
+        raw = document.createElement("canvas");
+        const dpr = Math.min(Math.max(1.5, window.devicePixelRatio || 1), Math.sqrt(6000000 / (viewport.width * viewport.height)));
+        raw.width = Math.ceil(viewport.width * dpr);
+        raw.height = Math.ceil(viewport.height * dpr);
+        const ctx = raw.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return;
+        renderTask = page.render({
+          canvasContext: ctx, canvas: raw, viewport,
+          transform: [dpr, 0, 0, dpr, 0, 0],
+        });
+        await renderTask.promise;
+        if (cancelled) return;
+        original.current = raw;
+        paintPage(raw, canvas, currentTone.current);
+
+        if (!tlContainer) {
+          // Scans use our independent OCR overlay. The decoded PDF image
+          // and display list can be released as soon as the bitmap is painted.
+          page.cleanup();
+          return;
+        }
+        tlContainer.innerHTML = "";
+        tlContainer.style.setProperty("--scale-factor", String(zoom));
+        tlContainer.style.setProperty("--total-scale-factor", String(viewport.scale));
+        const textContent = await page.getTextContent();
+        if (cancelled) return;
+
+        textLayer = new TextLayer({
+          textContentSource: textContent,
+          container: tlContainer,
+          viewport,
+        });
+        // PDF.js rotates the entire layer around its origin. Its layout box
+        // must keep the unrotated dimensions even in landscape viewports.
+        const sideways = viewport.rotation % 180 !== 0;
+        tlContainer.style.width = (sideways ? viewport.height : viewport.width) + "px";
+        tlContainer.style.height = (sideways ? viewport.width : viewport.height) + "px";
+        await textLayer.render();
+        if (cancelled || !onLayer) return;
+        // Browser font substitution can stretch long spans. Preserve PDF.js
+        // item widths so Range offsets stay aligned with the painted glyphs.
+        let i = 0;
+        for (const item of textContent.items) {
+          if (!("str" in item)) continue;
+          const span = textLayer.textDivs[i++];
+          if (span?.textContent === item.str && item.width > 0 && !item.transform[1]) {
+            span.dataset.pdfWidth = String(item.width * viewport.scale);
+          }
+        }
+        onLayer(tlContainer);
+      } catch {
+        // A page without a usable text layer can still use a stored block.
+        if (!cancelled && textLayerRef.current) onLayer?.(textLayerRef.current);
+      }
+    };
+
+    void renderPage();
+
+    return () => {
+      cancelled = true;
+      original.current = null;
+      try {
+        if (!scanBook) onLayer?.(null);
+        renderTask?.cancel();
+        textLayer?.cancel();
+        scanPage?.cleanup();
+      } catch {
+        // The document may already have been destroyed.
+      } finally {
+        // Detached canvas backing stores can outlive their DOM nodes by
+        // hundreds of pages. Release both surfaces before the next render.
+        if (raw) raw.width = raw.height = 0;
+        if (output) {
+          output.width = output.height = 0;
+          delete output.dataset.tone;
+        }
+      }
+    };
+  }, [pdfDoc, pageNum, zoom, isVisibleWindow, onLayer, scanBook]);
+
+  const handleMouseUp = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !wrapperRef.current) return;
+    const txt = sel.toString().trim();
+    if (txt.length < 2) return;
+
+    const range = sel.getRangeAt(0);
+    if (!wrapperRef.current.contains(range.commonAncestorContainer)) return;
+
+    const pageRect = wrapperRef.current.getBoundingClientRect();
+    if (pageRect.width <= 0 || pageRect.height <= 0) return;
+
+    const rawRects = scanBook ? selectedOcrRows(wrapperRef.current, range) : Array.from(range.getClientRects()).filter(
+      (r) => r.width > 1 && r.height > 1
+    );
+    if (scanBook && (!record || !rawRects.length)) return;
+    const normRects = (scanBook ? rawRects : rawRects.slice(0, 24)).map((r) => [
+      Number(Math.max(0, Math.min(1, (r.left - pageRect.left) / pageRect.width)).toFixed(4)),
+      Number(Math.max(0, Math.min(1, (r.top - pageRect.top) / pageRect.height)).toFixed(4)),
+      Number(Math.max(0, Math.min(1, (r.right - pageRect.left) / pageRect.width)).toFixed(4)),
+      Number(Math.max(0, Math.min(1, (r.bottom - pageRect.top) / pageRect.height)).toFixed(4)),
+    ]);
+
+    const first = rawRects[0] ?? range.getBoundingClientRect();
+    const pane = wrapperRef.current.parentElement!.getBoundingClientRect();
+    const above = first.top - 9;
+    const last = rawRects.at(-1) ?? first;
+    const below = above < pane.top + 152 && last.bottom + 152 <= pane.bottom;
+    const width = Math.min(356, pane.width - 12);
+    const y = below ? last.bottom + 7 : Math.max(pane.top + 39, above);
+    onTextSelected({
+      x: Math.max(pane.left + width/2 + 6, Math.min(pane.right - width/2 - 6, first.left + first.width / 2)),
+      below, width,
+      y,
+      selection: {
+        doc_slot: "primary",
+        page_num: pageNum,
+        selected_text: txt,
+        ocr_revision: scanBook ? record?.revision : undefined,
+        rects: normRects,
+      },
+    });
+  };
+
+  return (
+    <div
+      ref={wrapperRef}
+      data-page-num={pageNum}
+      onMouseUp={handleMouseUp}
+      className={`scholium-pdf-page relative mx-auto my-5 border select-text ${
+        pulseWholePage ? "scholium-jump-pulse" : ""
+      }`}
+      style={{
+        width: size.w * zoom,
+        height: size.h * zoom,
+        backgroundColor: "var(--bg-paper-page)",
+        borderColor: pulseWholePage ? "var(--accent-vermilion)" : "var(--border-hairline)",
+        boxShadow: "var(--pdf-page-shadow)",
+      }}
+    >
+      {isVisibleWindow ? (
+        <>
+          <canvas
+            ref={canvasRef}
+            className="block w-full h-full"
+          />
+          {scanBook
+            ? <OcrLayer key={record?.revision + ":" + zoom} record={record} width={size.w*zoom} height={size.h*zoom} onLayer={onLayer}/>
+            : <div ref={textLayerRef} className="textLayer" />}
+        </>
+      ) : (
+        <div
+          className="h-full w-full flex items-center justify-center font-index text-xs"
+          style={{ color: "var(--text-muted)" }}
+        >
+          第 {pageNum} 页
+        </div>
+      )}
+
+      {/* 持久用户高亮叠加层 */}
+      <div className="pointer-events-none absolute inset-0">
+        {highlights.map((hl) =>
+          hl.rects.map((r, idx) => (
+            <div
+              key={`${hl.highlight_id}-${idx}`}
+              data-highlight-id={hl.highlight_id}
+              className="absolute"
+              style={{
+                left: `${r[0] * 100}%`,
+                top: `${r[1] * 100}%`,
+                width: `${Math.max(0.01, r[2] - r[0]) * 100}%`,
+                height: `${Math.max(0.01, r[3] - r[1]) * 100}%`,
+                backgroundColor:
+                  hl.color === "vermilion"
+                    ? "rgba(158, 62, 45, 0.22)"
+                    : hl.color === "slate"
+                    ? "rgba(67, 86, 109, 0.22)"
+                    : "rgba(150, 111, 45, 0.24)",
+                borderBottom: "1px solid var(--accent-gold)",
+              }}
+            />
+          ))
+        )}
+
+        {/* 反向跳转定位脉冲框 */}
+        {phraseRects?.map(([x, y, right, bottom], i) => (
+          <div key={i} data-citation-fragment={i} className="absolute rounded-sm"
+            style={{
+              left: x * 100 + "%", top: y * 100 + "%",
+              width: (right - x) * 100 + "%", height: (bottom - y) * 100 + "%",
+              background: "var(--accent-vermilion-soft)",
+              outline: "1px solid var(--accent-vermilion)",
+            }}
+          />
+        ))}
+        {pulseBbox ? (
+          <div
+            className="scholium-jump-pulse absolute border-2"
+            style={{
+              left: `${pulseBbox[0] * 100}%`,
+              top: `${pulseBbox[1] * 100}%`,
+              width: `${Math.max(0.02, pulseBbox[2] - pulseBbox[0]) * 100}%`,
+              height: `${Math.max(0.02, pulseBbox[3] - pulseBbox[1]) * 100}%`,
+              borderColor: "var(--accent-vermilion)",
+            }}
+          />
+        ) : null}
+      </div>
+
+      {/* 页码角标 */}
+      <div
+        className="pointer-events-none absolute -bottom-5 right-0 font-index text-[10.5px]"
+        style={{ color: "var(--text-muted)" }}
+      >
+        PDF {pageNum}
+      </div>
+    </div>
+  );
+});
+
+export function PdfPane({
+  bookId,
+  slot = "primary",
+  fit, tone, onScale, captureZoom, onShowSidebar, study,
+}: {
+  study: { current: StudyHandle | null };
+  captureZoom: Ref<() => void>;
+  onShowSidebar?: () => void;
+  fit: boolean;
+  tone: PageTone;
+  onScale: (zoom: number) => void;
+  bookId: string;
+  slot?: DocSlot;
+}) {
+  const {
+    manifest,
+    panes,
+    highlights,
+    pendingJump,
+    setCurrentPage,
+    setActiveSelection,
+    setDictionaryQuery,
+    setRightCollapsed,
+    setActiveRightTab,
+    refreshHighlights,
+  } = useReaderStore();
+
+  const paneState = panes[slot] ?? panes.primary;
+  const pageCount = manifest?.primary_doc.page_count ?? 1;
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [baseWidth, setBaseWidth] = useState(612);
+  const [available, setAvailable] = useState(0);
+  // The scroll offset includes every previous page. Anchor to the visible
+  // page itself before either a manual zoom or a change in fitted width.
+  const anchor = useRef<{ page: HTMLElement; fraction: number; center: number } | null>(null);
+  const capture = useMemo(() => () => {
+    const el = containerRef.current;
+    if (!el) return;
+    const bounds = el.getBoundingClientRect();
+    const x = bounds.left + el.clientWidth / 2;
+    // The settings popover can be above the page at this point.
+    const pageAt = (dy: number) => document.elementsFromPoint(x, bounds.top + dy).find(
+      (node): node is HTMLElement => node instanceof HTMLElement && node.hasAttribute("data-page-num") && el.contains(node)
+    );
+    // At the end of a short book the scroll position is clamped. The top
+    // pixel can be on the previous page even though the whole current page
+    // fits. Scaling that previous tail can push the reader back a page.
+    const current = useReaderStore.getState().panes[slot]?.currentPage;
+    const active = el.querySelector<HTMLElement>(`[data-page-num="${current}"]`);
+    const rect = active?.getBoundingClientRect();
+    if (active && rect && rect.top >= bounds.top && rect.bottom <= bounds.bottom + 1) {
+      anchor.current = { page: active, fraction: 0, center: .5 };
+    } else {
+      const page = pageAt(32) ?? pageAt(64);
+      if (page) {
+        const r = page.getBoundingClientRect();
+        anchor.current = { page, fraction: (bounds.top - r.top) / r.height, center: (x - r.left) / r.width };
+      }
+    }
+    setPopover(null);
+  }, [slot]);
+  useImperativeHandle(captureZoom, () => capture, [capture]);
+  useLayoutEffect(() => {
+    const el = containerRef.current!;
+    let width = 0;
+    const measure = () => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      if (fit && !anchor.current) capture();
+      setAvailable(Math.max(1, width - 36));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [capture, fit]);
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    const mark = anchor.current;
+    anchor.current = null;
+    if (!el || !mark || !el.contains(mark.page)) return;
+    const rect = mark.page.getBoundingClientRect();
+    el.scrollTop += rect.top - el.getBoundingClientRect().top + mark.fraction * rect.height;
+    el.scrollLeft += rect.left - el.getBoundingClientRect().left + mark.center * rect.width - el.clientWidth / 2;
+  }, [available, fit, paneState.zoom]);
+  const [defaultRatio, setDefaultRatio] = useState(1.414);
+  // Until the PDF mounts there are no visibility measurements. A synthetic
+  // first page here can overwrite the saved location during a slow fetch.
+  const [visibleMap, setVisibleMap] = useState<Record<number, number>>({});
+  const [popover, setPopover] = useState<PopoverState | null>(null);
+  useEffect(() => {
+    if (!popover) return;
+    const close = () => setPopover(null);
+    const outside = (e: PointerEvent) => {
+      if (!(e.target instanceof Element && e.target.closest("[data-selection-tools]"))) close();
+    };
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    window.addEventListener("resize", close);
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("resize", close);
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [popover]);
+  const [activePulse, setActivePulse] = useState<{
+    pageNum: number;
+    bbox: number[] | null;
+  } | null>(null);
+
+  // 加载只读 Range 流式 PDF
+  useEffect(() => {
+    let cancelled = false;
+    setPdfDoc(null);
+    setLoadError(null);
+    // A large scan can occupy hundreds of MiB before decoding. Let PDF.js
+    // request the ranges it needs instead of streaming the entire file.
+    const ranged = pageCount >= 100 && !!manifest?.primary_doc.textless_pages?.length;
+    const url = api.pdfUrl(bookId, slot);
+    const controller = new AbortController();
+    let task: ReturnType<typeof getDocument> | undefined;
+    async function load() {
+      const size = manifest?.primary_doc.file_size_bytes ?? 0;
+      // A quick return to the shelf can cancel PDF.js's network reader twice
+      // while it waits for headers. Own the cancellable fetch for small books.
+      if (!ranged && slot === "primary" && size > 0 && size <= 16 * 1024 * 1024) {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) throw new Error("无法打开 PDF，请检查原件路径和读取权限。");
+        if (Number(response.headers.get("content-length")) === size) {
+          const data = await response.arrayBuffer();
+          if (cancelled) return;
+          task = getDocument({ data });
+        } else {
+          await response.body?.cancel();
+        }
+      }
+      if (cancelled) return;
+      task ??= getDocument({
+        url, rangeChunkSize: ranged ? 524288 : 262144,
+        disableStream: ranged, disableAutoFetch: ranged,
+      });
+      const doc = await task.promise;
+      if (cancelled) return;
+      try {
+        const p1 = await doc.getPage(1);
+        if (cancelled) return;
+        const vp = p1.getViewport({ scale: 1 });
+        if (vp.width > 0) {
+          setBaseWidth(vp.width);
+          setDefaultRatio(vp.height / vp.width);
+        }
+      } catch {
+        // Continue with the default page ratio.
+      }
+      if (!cancelled) setPdfDoc(doc);
+    }
+    void load().catch(err => {
+      if (!cancelled) setLoadError(err instanceof Error ? err.message : "PDF 加载失败");
+    });
+    return () => {
+      cancelled = true;
+      controller.abort();
+      void task?.destroy().catch(error => {
+        if (error?.name !== "AbortError") console.warn("PDF cleanup failed", error);
+      });
+    };
+  }, [bookId, slot, pageCount, manifest?.primary_doc.textless_pages?.length, manifest?.primary_doc.file_size_bytes]);
+
+  const jump = pendingJump?.docSlot === slot ? pendingJump : null;
+  const openingJump = useRef(jump);
+  const [layer, setLayer] = useState<HTMLDivElement | null>(null);
+  const [choice, setChoice] = useState({ nonce: 0, index: 0 });
+  const index = choice.nonce === jump?.nonce ? choice.index : 0;
+  const [nextLayer, setNextLayer] = useState<HTMLDivElement | null>(null);
+  const citation = index >= 0 ? jump?.citation : undefined;
+  const segments = citation?.segments;
+  const phrase = citation?.phrase;
+  const start = jump?.pageNum ?? 0;
+  const readyLayer = layer?.closest<HTMLElement>("[data-page-num]")?.dataset.pageNum === String(start)
+    ? layer : null;
+  const continuation = nextLayer?.closest<HTMLElement>("[data-page-num]")?.dataset.pageNum === String(start + 1)
+    ? nextLayer : null;
+  const staleOcr = !!citation?.ocrRevision && !!readyLayer &&
+    readyLayer.dataset.ocrRevision !== citation.ocrRevision;
+  const hits = useMemo(
+    () => citation && !citation.unverified && !staleOcr && readyLayer
+      ? citationRects(readyLayer, segments?.[0] ?? citation.phrase, citation.search) : [],
+    [readyLayer, citation, segments, staleOcr]
+  );
+  const second = useMemo(
+    () => segments && continuation ? citationRects(continuation, segments[1])[0] : undefined,
+    [continuation, segments]
+  );
+  const waiting = !!citation && !citation.unverified &&
+    (!readyLayer || (!!segments && start < pageCount && !continuation));
+  const selected = segments ? (second && hits.at(-1)) : hits[index];
+  const onSecond = !!segments && !!selected && index === 1;
+  const focusPage = start + (onSecond ? 1 : 0);
+  const failure = citation && !waiting && !selected;
+
+  // The page box is available before PDF.js returns the text layer. Move
+  // there once, before visibility observers can persist the previous page.
+  // A later text-layer rebuild (e.g. fitting the scrollbar) is not a new jump.
+  const positioned = useRef<typeof jump>(null);
+  useLayoutEffect(() => {
+    if (!jump || !pdfDoc || index < 0 || (waiting && positioned.current === jump)) return;
+    const container = containerRef.current;
+    const target = container?.querySelector<HTMLElement>(`[data-page-num="${focusPage}"]`);
+    if (!container || !target) return;
+    positioned.current = jump;
+    const bbox = waiting || staleOcr ? null : (onSecond ? second : selected)?.[0] ?? jump.bbox;
+    const page = target.getBoundingClientRect();
+    const offset = page.top - container.getBoundingClientRect().top;
+    const center = bbox ? (bbox[1] + bbox[3]) * page.height / 2 : 0;
+    const x = bbox ? (bbox[0] + bbox[2]) * page.width / 2 : 0;
+    container.scrollBy({
+      top: offset + Math.max(0, center - container.clientHeight / 2),
+      left: bbox ? page.left - container.getBoundingClientRect().left + x - container.clientWidth / 2 : 0,
+      // Animating across hundreds of pages causes each intermediate window
+      // to request OCR, decode bitmaps and repaint, even for a single jump.
+      behavior: waiting || jump.resume || (jump === openingJump.current && !jump.citation) ||
+        Math.abs(offset) > 2 * container.clientHeight ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+    });
+    if (waiting) return;
+    if (!selected && !jump.resume) {
+      setActivePulse({ pageNum: jump.pageNum, bbox: bbox ?? null });
+      const timer = setTimeout(() => setActivePulse(null), 2600);
+      return () => {
+        clearTimeout(timer);
+        setActivePulse(null);
+      };
+    }
+    setActivePulse(null);
+  }, [jump, pdfDoc, selected, index, waiting, second, onSecond, focusPage, staleOcr]);
+
+  const handleReportVisible = useMemo(
+    () => (pageNum: number, ratio: number) => {
+      setVisibleMap((prev) => {
+        if (ratio <= 0) {
+          if (!(pageNum in prev)) return prev;
+          const next = { ...prev };
+          delete next[pageNum];
+          return next;
+        }
+        return { ...prev, [pageNum]: ratio };
+      });
+    },
+    []
+  );
+
+  // 根据可视比例更新当前阅读页码
+  useEffect(() => {
+    if (!pdfDoc) return;
+    // Only a new measurement may change progress, never the stale ratios
+    // from before a jump. Prefer the requested page on a visibility tie.
+    const current = useReaderStore.getState().panes[slot]?.currentPage;
+    if (!current) return;
+    let best = current;
+    for (const [page, ratio] of Object.entries(visibleMap)) {
+      if (ratio > (visibleMap[best] ?? 0)) best = Number(page);
+    }
+    if (best !== current) setCurrentPage(slot, best);
+  }, [pdfDoc, visibleMap, setCurrentPage, slot]);
+
+  const visibleAnchor = paneState.currentPage;
+  const pageNumbers = useMemo(
+    () => Array.from({ length: pageCount }, (_, i) => i + 1),
+    [pageCount]
+  );
+
+  const scanned = useMemo(() => new Set(manifest?.primary_doc.textless_pages), [manifest]);
+  const highlightsByPage = useMemo(() => {
+    const map: Record<number, HighlightItem[]> = {};
+    for (const h of highlights) {
+      if (h.doc_slot === slot) {
+        (map[h.page_num] ??= []).push(h);
+      }
+    }
+    return map;
+  }, [highlights, slot]);
+
+  const handleAskSelection = () => {
+    if (!popover) return;
+    setActiveSelection({ ...popover.selection, doc_slot: slot });
+    onShowSidebar?.();
+    setRightCollapsed(false);
+    setActiveRightTab("qa");
+    setPopover(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const handleSaveHighlight = async () => {
+    if (!popover) return;
+    await api.addHighlight(bookId, {
+      doc_slot: slot,
+      page_num: popover.selection.page_num,
+      text: popover.selection.selected_text,
+      ocr_revision: popover.selection.ocr_revision,
+      rects: popover.selection.rects,
+      color: "gold",
+    });
+    await refreshHighlights(bookId);
+    setPopover(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const studySelection = (section:"选段翻译"|"记录想法") => {
+    if (!popover) return;
+    study.current?.(section, popover.selection);
+    setPopover(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const handleSearchTerm = () => {
+    if (!popover) return;
+    setDictionaryQuery(popover.selection.selected_text.trim().slice(0, 100));
+    onShowSidebar?.();
+    setRightCollapsed(false);
+    setActiveRightTab("glossary");
+    setPopover(null);
+    // A stale native selection would turn the next drag into a text drag on Windows.
+    window.getSelection()?.removeAllRanges();
+  };
+
+  return (
+    <>
+    <StudyTools control={study} pdf={pdfDoc} page={paneState.currentPage}
+      connect={()=>{onShowSidebar?.();useReaderStore.getState().requestConnection();}}/>
+    {jump && failure && (
+      <div role="status" className="flex shrink-0 items-center justify-center gap-2 border-b px-2 py-1 text-xs"
+        style={{ background: "var(--bg-elevated)", color: "var(--accent-vermilion)", borderColor: "currentColor" }}>
+        <span>{citation.ocrRevision ? "未匹配当前 OCR 转写，请对照原图" : citation.unverified ? "引文未通过原文核验" : segments ? "未能完整定位跨页引文" : "未找到精确引文"}
+          ，仅定位到第 {start} 页{jump.bbox && !staleOcr ? "的文本块" : ""}。</span>
+        <button aria-label="关闭定位提示" className="cursor-pointer p-1"
+          onClick={() => setChoice({ nonce: jump.nonce, index: -1 })}>×</button>
+      </div>
+    )}
+    {jump && selected && (
+      <div role="group" aria-label="页内引文定位"
+        className="flex shrink-0 items-center justify-center gap-2 border-b px-2 py-1 text-xs whitespace-nowrap"
+        style={{ background: "var(--bg-elevated)", borderColor: "var(--border-hairline)" }}>
+        {citation?.ocrRevision && <span>{citation.quality === "reviewed" ? "人工校订" : citation.quality === "low" ? "OCR · 低置信度" : "OCR · 待核对"}</span>}
+        <span className="min-w-0 max-w-[55%] truncate" title={phrase}>{phrase}</span>
+        {segments && <button className="cursor-pointer whitespace-nowrap underline"
+          onClick={() => setChoice({ nonce: jump.nonce, index: onSecond ? 0 : 1 })}>
+          {onSecond ? "返回" : "续见"}第 {onSecond ? start : start + 1} 页
+        </button>}
+        {!segments && hits.length > 1 && <>
+          <button aria-label="上一处引文" className="cursor-pointer p-1"
+            onClick={() => setChoice({ nonce: jump.nonce, index: (index + hits.length - 1) % hits.length })}>‹</button>
+          <span aria-live="polite">{index + 1} / {hits.length}</span>
+          <button aria-label="下一处引文" className="cursor-pointer p-1"
+            onClick={() => setChoice({ nonce: jump.nonce, index: (index + 1) % hits.length })}>›</button>
+        </>}
+        <button aria-label="关闭引文定位" className="cursor-pointer p-1"
+          onClick={() => setChoice({ nonce: jump.nonce, index: -1 })}>×</button>
+      </div>
+    )}
+    <div
+      ref={containerRef}
+      onScroll={() => {
+        if (popover) setPopover(null);
+      }}
+      className="relative min-h-0 flex-1 overflow-auto px-4 py-2"
+      style={{ backgroundColor: "var(--bg-canvas)" }}
+    >
+      {loadError ? (
+        <div
+          className="mx-auto max-w-md mt-16 border p-5 text-sm space-y-2"
+          style={{
+            borderColor: "var(--accent-vermilion)",
+            backgroundColor: "var(--bg-elevated)",
+          }}
+        >
+          <p className="font-semibold" style={{ color: "var(--accent-vermilion)" }}>
+            PDF 加载失败
+          </p>
+          <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+            {loadError}
+          </p>
+        </div>
+      ) : !pdfDoc ? (
+        <div
+          className="mt-20 text-center font-index text-xs"
+          style={{ color: "var(--text-muted)" }}
+        >
+          正在流式载入原始 PDF 页面…
+        </div>
+      ) : (
+        pageNumbers.map((pg) => (
+          <PdfPageCanvas
+            key={pg}
+            pdfDoc={pdfDoc}
+            scanBook={slot === "primary" && (manifest?.primary_doc.has_text_layer === false || scanned.has(pg)) ? bookId : null}
+            pageNum={pg}
+            zoom={paneState.zoom}
+            isVisibleWindow={Math.abs(pg - visibleAnchor) <= (scanned.has(pg) ? 1 : 2) || (!!phrase && start === pg) || (!!segments && start + 1 === pg)}
+            onLayer={phrase && start === pg ? setLayer : segments && start + 1 === pg ? setNextLayer : undefined}
+            phraseRects={start === pg ? selected : selected && start + 1 === pg ? second : undefined}
+            defaultRatio={defaultRatio}
+            baseWidth={baseWidth}
+            fitWidth={fit ? available : 0}
+            onScale={pg === visibleAnchor ? onScale : undefined}
+            tone={tone}
+            highlights={highlightsByPage[pg] ?? noHighlights}
+            pulseBbox={
+              !selected && activePulse && activePulse.pageNum === pg ? activePulse.bbox : null
+            }
+            pulseWholePage={Boolean(
+              !selected && activePulse && activePulse.pageNum === pg && !activePulse.bbox
+            )}
+            onReportVisible={handleReportVisible}
+            onTextSelected={setPopover}
+          />
+        ))
+      )}
+
+      {/* 划词悬浮工具条 */}
+      {popover ? (
+        <div data-selection-tools
+          className={"fixed z-50 -translate-x-1/2 flex items-center gap-1 text-sm " +
+            (popover.below ? "flex-col" : "-translate-y-full flex-col-reverse")}
+          style={{ left: popover.x, top: popover.y, width: popover.width }}>
+          <div className="flex flex-wrap justify-center items-center gap-1 px-1 py-1 shadow-sm rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
+          <button
+            type="button"
+            onClick={handleAskSelection}
+            className="px-2 py-0.5 text-xs hover:opacity-80 cursor-pointer"
+          >
+            追问此段
+          </button>
+          <span className="opacity-30">|</span>
+          <button type="button" onClick={()=>studySelection("选段翻译")} className="px-1 py-1 text-xs cursor-pointer">翻译</button>
+          <button type="button" onClick={()=>studySelection("记录想法")} className="px-1 py-1 text-xs cursor-pointer">笔记</button>
+          {popover.selection.ocr_revision && <span className="text-[10px]">OCR 转写</span>}<button
+            type="button"
+            onClick={handleSearchTerm}
+            className="px-2 py-0.5 text-xs hover:opacity-80 cursor-pointer"
+          >
+            查术语
+          </button>
+          <span className="opacity-30">|</span>
+          <button
+            type="button"
+            onClick={() => void handleSaveHighlight()}
+            className="px-2 py-0.5 text-xs hover:opacity-80 cursor-pointer"
+          >
+            高亮保存
+          </button>
+          </div>
+          <QuickDefinition text={popover.selection.selected_text} expand={handleSearchTerm}/>
+        </div>
+      ) : null}
+    </div>
+    </>
+  );
+}

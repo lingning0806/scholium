@@ -1,0 +1,536 @@
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Literal
+from urllib.parse import quote, unquote, urlsplit
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
+
+from app.storage.local_files import is_placeholder
+from app.citation_text import fold_text
+from app.pipelines.page_ocr import source
+from app.pipelines.ocr_search import match_page
+from app.schemas.bookpack import OcrSource
+from app.config import Settings, get_settings
+from app.pipelines.citation_index import CitationIndex
+from app.pipelines.page_repair import PageHealth, RepairConflict, check_source, inspect_pages, repair_pages
+from app.ingest.book_import import import_pdf, local_digest
+from app.ingest.pdf_extractor import extract_pdf_book
+from app.schemas.bookpack import (
+    BookManifest,
+    LibraryBookItem,
+    PageData,
+    ReadingState,
+    TocDocument,
+)
+from app.storage.health_journal import HealthJournal
+from app.storage.pack_store import BackupConflict, PackStore, ProgressBlocked, utc_now_iso
+
+router = APIRouter(prefix="/api/v1/books", tags=["books"])
+
+
+def get_store(settings: Settings = Depends(get_settings)) -> PackStore:
+    return PackStore(settings)
+
+
+class ImportBookRequest(BaseModel):
+    abs_path: str
+    profile: Literal["auto", "article", "monograph"] = "auto"
+    title_override: str | None = None
+
+
+class ImportBookResponse(BaseModel):
+    book_id: str
+    already_exists: bool
+    manifest: BookManifest
+
+
+class SearchHit(BaseModel):
+    ocr: OcrSource | None = None
+    phrase: str | None = None
+    page_num: int
+    page_label: str
+    chapter_node_id: str | None = None
+    snippet: str
+    bbox: list[float] | None = None
+
+
+@router.get("", response_model=list[LibraryBookItem])
+def list_books(store: PackStore = Depends(get_store)) -> list[LibraryBookItem]:
+    return store.list_books()
+
+
+def _import_error(error: OSError) -> HTTPException:
+    if error.errno == errno.ENOSPC or getattr(error, "winerror", None) == 112:
+        return HTTPException(507, "书库磁盘空间不足。请清理空间，或改用路径导入。")
+    return HTTPException(409, "无法读写本地文件。请检查下载状态、文件占用和书库权限。")
+
+
+@router.post("/import", response_model=ImportBookResponse)
+def import_book(req: ImportBookRequest, store: PackStore = Depends(get_store)) -> ImportBookResponse:
+    raw = req.abs_path.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        raw = raw[1:-1]
+    try:
+        path = Path(raw).expanduser().resolve()
+        if not path.is_file():
+            raise HTTPException(404, "文件不存在，请检查本地 PDF 路径。")
+        if path.suffix.lower() != ".pdf":
+            raise HTTPException(400, "当前仅支持导入 .pdf 文件")
+        book, reused = import_pdf(store, path, local_digest(path), req.profile, req.title_override)
+    except OSError as exc:
+        raise _import_error(exc) from exc
+    return ImportBookResponse(book_id=book.book_id, already_exists=reused, manifest=book)
+
+
+def _require_local(request: Request) -> None:
+    headers = request.headers
+    local = {"127.0.0.1", "localhost", "::1"}
+    origin = headers.get("origin")
+    if request.url.hostname not in local or (origin and urlsplit(origin).hostname not in local):
+        raise HTTPException(403, "文件选择和拖放仅限本机使用。")
+
+
+@router.post("/reading-sample", response_model=ImportBookResponse)
+def reading_sample(request: Request, store: PackStore = Depends(get_store)) -> ImportBookResponse:
+    from app.ingest.reading_sample import GUIDE, TITLE, write_sample
+    _require_local(request)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".upload-", dir=store.root) as tmp:
+            path = Path(tmp) / "pdf" / "source.pdf"
+            path.parent.mkdir()
+            write_sample(path)
+            book, reused = import_pdf(store, path, local_digest(path), "article", TITLE,
+                                      filename=TITLE + ".pdf", starter_guide=GUIDE)
+            return ImportBookResponse(book_id=book.book_id, already_exists=reused, manifest=book)
+    except OSError as exc:
+        raise _import_error(exc) from exc
+
+
+@router.post("/import-file", response_model=ImportBookResponse)
+async def import_file(request: Request, profile: Literal["auto", "article", "monograph"] = "auto",
+                      store: PackStore = Depends(get_store)) -> ImportBookResponse:
+    """Stream a single browser File to the local library without buffering the entire PDF."""
+    _require_local(request)
+    headers = request.headers
+    if headers.get("content-type", "").split(";")[0].lower() != "application/pdf":
+        raise HTTPException(415, "只接受 PDF 文件。")
+    name = unquote(headers.get("x-pdf-name", ""))
+    title = unquote(headers.get("x-book-title", "")).strip() or None
+    if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]pdf', name, re.I) or len(name) > 255:
+        raise HTTPException(400, "请选择单个有效的 PDF 文件。")
+    length = headers.get("content-length", "")
+    if not length.isdecimal() or not int(length):
+        raise HTTPException(400, "文件为空或无法确定大小，请先下载 PDF。")
+    expected = int(length)
+    digest = hashlib.sha256()
+    received = 0
+    try:
+        if expected > shutil.disk_usage(store.root).free:
+            raise HTTPException(507, "空间不足，无法保存 PDF 副本。请改用路径导入。")
+        with tempfile.TemporaryDirectory(prefix=".upload-", dir=store.root) as tmp:
+            path = Path(tmp) / "pdf" / "source.pdf"
+            path.parent.mkdir()
+            with path.open("xb") as output:
+                def append(chunk: bytes) -> None:
+                    output.write(chunk)
+                    digest.update(chunk)
+
+                async for chunk in request.stream():
+                    received += len(chunk)
+                    if received > expected:
+                        raise HTTPException(400, "文件大小不符，请重新选择。")
+                    if chunk:
+                        await run_in_threadpool(append, chunk)
+                if received != expected:
+                    raise HTTPException(400, "PDF 传输不完整，请重新选择。")
+                output.flush()
+                await run_in_threadpool(os.fsync, output.fileno())
+            with path.open("rb") as source:
+                if b"%PDF-" not in source.read(1024):
+                    raise HTTPException(422, "文件内容不是 PDF，请检查文件格式。")
+            book, reused = await run_in_threadpool(
+                import_pdf, store, path, digest.hexdigest(), profile, title, filename=name,
+            )
+    except ClientDisconnect as exc:
+        raise HTTPException(400, "文件传输已中断。") from exc
+    except OSError as exc:
+        raise _import_error(exc) from exc
+    return ImportBookResponse(book_id=book.book_id, already_exists=reused, manifest=book)
+
+
+@router.get("/{book_id}", response_model=BookManifest)
+def get_book(book_id: str, store: PackStore = Depends(get_store)) -> BookManifest:
+    try:
+        return store.get_manifest(book_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/{book_id}")
+def delete_book(book_id: str, store: PackStore = Depends(get_store)) -> dict:
+    """仅删除 .bookpack/ 伴生包，绝对不触碰原始 PDF 文件。"""
+    try:
+        store.delete_pack(book_id)
+    except (BackupConflict, ValueError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, BackupConflict) else "请先检查书包清单。") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"deleted": True, "book_id": book_id}
+
+
+@router.get("/{book_id}/export-pack")
+def export_bookpack(
+    book_id: str,
+    background_tasks: BackgroundTasks,
+    store: PackStore = Depends(get_store),
+) -> FileResponse:
+    tmp = tempfile.TemporaryDirectory(prefix="scholium-export-")
+    try:
+        name = store.pack_dir(book_id).name + ".zip"
+        zip_path = store.export_pack_zip(book_id, Path(tmp.name) / name)
+        response = FileResponse(zip_path, media_type="application/zip", filename=name,
+                                headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        tmp.cleanup()
+        if isinstance(exc, BackupConflict):
+            raise HTTPException(409, str(exc)) from exc
+        if isinstance(exc, FileNotFoundError):
+            raise HTTPException(404, "书包或其中的文件不存在，请刷新后重试。") from exc
+        if isinstance(exc, (OSError, ValueError)):
+            raise HTTPException(409, "未能完成备份，请检查书包、临时目录权限和可用空间。") from exc
+        raise
+    background_tasks.add_task(tmp.cleanup)
+    return response
+
+
+@router.get("/{book_id}/pdf")
+def stream_pdf(
+    book_id: str,
+    request: Request,
+    slot: Literal["primary", "companion"] = "primary",
+    store: PackStore = Depends(get_store),
+) -> Response:
+    """支持 HTTP Range 的只读 PDF 流式输出（数百页大书秒开首屏）。"""
+    try:
+        manifest = store.get_manifest(book_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
+    if doc_info is None:
+        raise HTTPException(status_code=404, detail=f"未挂载 {slot} 文档")
+    pdf_path = Path(doc_info.abs_path)
+    if not pdf_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"原始 PDF 已不存在或尚未本地下载: {pdf_path}",
+        )
+
+    if slot == "primary":
+        try:
+            check_source(manifest)
+        except (RepairConflict, OSError) as exc:
+            raise HTTPException(409, "原 PDF 不可用或版本不符，请在书库中重新关联") from exc
+    stat = pdf_path.stat()
+    if is_placeholder(stat):
+        raise HTTPException(409, "原始 PDF 尚未下载到本机")
+    file_size = stat.st_size
+    range_header = request.headers.get("range")
+    encoded_name = quote(pdf_path.name)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, no-cache",
+        "Content-Disposition": f"inline; filename=\"document.pdf\"; filename*=UTF-8''{encoded_name}",
+    }
+
+    if not range_header:
+        return FileResponse(
+            path=str(pdf_path),
+            media_type="application/pdf",
+            headers=base_headers,
+        )
+
+    match = re.match(r"^bytes=(\d*)-(\d*)$", range_header.strip())
+    if not match:
+        raise HTTPException(
+            status_code=416,
+            detail="Invalid Range header",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+    start_s, end_s = match.groups()
+    if start_s == "" and end_s == "":
+        raise HTTPException(
+            status_code=416,
+            detail="Empty Range header",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
+    if start_s == "":
+        suffix_len = int(end_s)
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+
+    if start >= file_size or end < start:
+        raise HTTPException(
+            status_code=416,
+            detail="Range Not Satisfiable",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+    end = min(end, file_size - 1)
+    length = end - start + 1
+
+    def iter_range(chunk_size: int = 256 * 1024):
+        with pdf_path.open("rb") as fh:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(chunk_size, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(
+        iter_range(),
+        status_code=206,
+        media_type="application/pdf",
+        headers={
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(length),
+        },
+    )
+
+
+@router.get("/{book_id}/toc", response_model=TocDocument)
+def get_toc(
+    book_id: str,
+    slot: Literal["primary", "companion"] = "primary",
+    store: PackStore = Depends(get_store),
+) -> TocDocument:
+    try:
+        store.get_manifest(book_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return store.get_toc(book_id, slot=slot)
+
+
+@router.post("/{book_id}/reparse-toc", response_model=TocDocument)
+def reparse_toc(
+    book_id: str,
+    store: PackStore = Depends(get_store),
+) -> TocDocument:
+    """只读重解析原 PDF 目录与页块归属（绝不修改原 PDF、已生成导读、对话线程与高亮）。"""
+    try:
+        manifest = store.get_manifest(book_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    try:
+        pdf_path = check_source(manifest, fresh=True)
+    except RepairConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    try:
+        extracted = extract_pdf_book(
+            pdf_path,
+            profile=manifest.profile,
+            title_override=manifest.title,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"重解析目录失败: {exc}") from exc
+
+    old_smap = store.get_structure_map(book_id)
+    new_smap = extracted.structure_map
+    if (
+        manifest.prelude_state.status == "ready"
+        and old_smap.book_summary
+        and "尚未生成导读总纲" not in old_smap.book_summary
+    ):
+        new_smap.book_summary = old_smap.book_summary
+
+    store.save_toc(book_id, extracted.toc, slot="primary")
+    store.save_pages(book_id, extracted.pages, slot="primary")
+    store.save_structure_map(book_id, new_smap)
+
+    manifest.primary_doc.textless_pages = extracted.manifest.primary_doc.textless_pages
+    manifest.primary_doc.has_text_layer = extracted.manifest.primary_doc.has_text_layer
+    manifest.primary_doc.toc_source = extracted.manifest.primary_doc.toc_source
+    manifest.primary_doc.extracted_at = extracted.manifest.primary_doc.extracted_at
+    store.save_manifest(manifest)
+
+    return extracted.toc
+
+
+@router.get("/{book_id}/pages/{page_num}", response_model=PageData)
+def get_page(
+    book_id: str,
+    page_num: int,
+    slot: Literal["primary", "companion"] = "primary",
+    store: PackStore = Depends(get_store),
+) -> PageData:
+    try:
+        pages_doc = store.get_pages(book_id, slot=slot)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, "逐页文本不可用，请先修复") from exc
+    if page_num < 1 or page_num > pages_doc.page_count:
+        raise HTTPException(
+            status_code=404, detail=f"页码越界: {page_num}（全书共 {pages_doc.page_count} 页）"
+        )
+    return pages_doc.pages[page_num - 1]
+
+
+@router.get("/{book_id}/search", response_model=list[SearchHit])
+def search_book(
+    book_id: str,
+    q: str = Query(..., min_length=1),
+    limit: int = Query(default=40, ge=1, le=200),
+    slot: Literal["primary", "companion"] = "primary",
+    store: PackStore = Depends(get_store),
+) -> list[SearchHit]:
+    try:
+        pages_doc = store.get_pages(book_id, slot=slot)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, "逐页文本不可用，请先修复") from exc
+    query = q.strip()
+    if not query:
+        return []
+    q_lower = query.lower()
+    terms = [t for t in q_lower.split() if t]
+    hits: list[SearchHit] = []
+
+    doc = store.get_manifest(book_id).primary_doc
+    root = store.pack_dir(book_id)
+    scanned = set(doc.textless_pages)
+    needle = fold_text(query).lower()
+    for page in pages_doc.pages:
+        if slot == "primary" and needle and (not doc.has_text_layer or page.page_num in scanned):
+            hit = match_page(root, doc.sha256, page.page_num, needle)
+            if hit:
+                record, snippet, box = hit
+                hits.append(SearchHit(page_num=page.page_num, page_label=page.page_label,
+                                      chapter_node_id=page.chapter_node_id, phrase=query,
+                                      snippet=snippet, bbox=box, ocr=source(record)))
+                if len(hits) >= limit:
+                    return hits
+            continue
+        for blk in page.blocks:
+            if blk.kind == "header_footer":
+                continue
+            txt_lower = blk.text.lower()
+            matched_pos = txt_lower.find(q_lower)
+            if matched_pos == -1 and len(terms) > 1:
+                if all(t in txt_lower for t in terms):
+                    matched_pos = txt_lower.find(terms[0])
+            if matched_pos != -1:
+                start = max(0, matched_pos - 45)
+                end = min(len(blk.text), matched_pos + 120)
+                snippet = blk.text[start:end].replace("\n", " ").strip()
+                if start > 0:
+                    snippet = "…" + snippet
+                if end < len(blk.text):
+                    snippet = snippet + "…"
+                hits.append(
+                    SearchHit(
+                        page_num=page.page_num,
+                        page_label=page.page_label,
+                        chapter_node_id=page.chapter_node_id,
+                        snippet=snippet,
+                        bbox=blk.bbox,
+                    )
+                )
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+class ReadingStatus(ReadingState):
+    progress_blocked: bool = False
+
+
+@router.get("/{book_id}/reading-state", response_model=ReadingStatus)
+def get_reading_state(book_id: str, store: PackStore = Depends(get_store)) -> ReadingStatus:
+    try:
+        store.get_manifest(book_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    try:
+        return ReadingStatus(**store.get_reading_state(book_id).model_dump())
+    except ProgressBlocked:
+        return ReadingStatus(progress_blocked=True)
+
+
+@router.patch("/{book_id}/reading-state", response_model=ReadingState)
+def update_reading_state(
+    book_id: str,
+    state: ReadingState,
+    store: PackStore = Depends(get_store),
+) -> ReadingState:
+    try:
+        store.get_manifest(book_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    try:
+        return store.save_reading_state(book_id, state)
+    except ProgressBlocked as exc:
+        raise HTTPException(409, "原进度暂时无法读取，已暂停进度保存。请检查文件同步和备份。") from exc
+
+
+@router.post("/{book_id}/citations/reverify")
+def reverify_citations(book_id: str, store: PackStore = Depends(get_store)) -> dict[str, int]:
+    """Rebuild PDF locations locally, without LLM calls or source-file changes."""
+    try:
+        source = store.get_prelude_bundle(book_id)
+        index = CitationIndex(store, book_id, force=True)
+        return index.reverify(source, store.get_threads(book_id))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "未找到书包或逐页文本，无法重新核验") from exc
+    except ValueError as exc:
+        raise HTTPException(422, "书包数据格式异常，无法重新核验") from exc
+    except OSError as exc:
+        raise HTTPException(500, "无法读取书包或保存定位缓存") from exc
+
+
+@router.get("/{book_id}/text-health")
+def text_health(book_id: str, store: PackStore = Depends(get_store)) -> PageHealth:
+    return inspect_pages(store, get_book(book_id, store))
+
+
+@router.post("/{book_id}/repair-text")
+def repair_text(book_id: str, request: Request, store: PackStore = Depends(get_store)) -> dict[str, int]:
+    try:
+        report = repair_pages(store, book_id)
+        check = inspect_pages(store, store.get_manifest(book_id))
+        if check.status != "ok" or check.source_error:
+            raise RepairConflict(check.source_error or check.detail)
+        if not request.app.state.library_health.stopping:
+            HealthJournal(store.root).archive.resolve_book(book_id, utc_now_iso(), report)
+        return report
+    except RepairConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "缺少原始 PDF、书包清单或目录") from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(422, "原始 PDF 提取或书包校验失败，原逐页文本未替换") from exc
+    except OSError as exc:
+        raise HTTPException(500, "修复未完成，请检查本地文件权限和可用空间") from exc

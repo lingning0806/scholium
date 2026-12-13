@@ -1,0 +1,561 @@
+export type EvidenceTier =
+  | "book_text"
+  | "ocr"
+  | "reviewed"
+  | "local_library"
+  | "term_bank"
+  | "model_inference";
+
+export type DocSlot = "primary" | "companion";
+
+export interface DocSlotInfo {
+  slot: DocSlot;
+  source_type: "pdf" | "markdown";
+  abs_path: string;
+  sha256: string;
+  file_size_bytes: number;
+  language: string;
+  page_count: number;
+  has_text_layer: boolean;
+  textless_pages: number[];
+  avg_chars_per_page: number;
+  toc_source: "pdf_outline" | "heuristic" | "markdown_headings";
+  extracted_at: string;
+}
+
+export interface BookManifest {
+  schema_version: string;
+  book_id: string;
+  profile: "auto" | "article" | "monograph";
+  title: string;
+  authors: string[];
+  translator?: string | null;
+  year?: number | null;
+  primary_doc: DocSlotInfo;
+  companion_doc: DocSlotInfo | null;
+  alignment: {
+    status: "none" | "ready" | "stale";
+    strategy?: string | null;
+    updated_at?: string | null;
+  };
+  prelude_state: {
+    status: "idle" | "running" | "ready" | "error";
+    profile_used?: "article" | "monograph" | null;
+    provider?: string | null;
+    model?: string | null;
+    generated_at?: string | null;
+    error_message?: string | null;
+    token_usage: { input: number; output: number; total: number };
+  };
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LibraryBookItem {
+  progress_blocked?: boolean;
+  book_id: string;
+  title: string;
+  authors: string[];
+  language: string;
+  page_count: number;
+  profile: "auto" | "article" | "monograph";
+  prelude_status: "idle" | "running" | "ready" | "error";
+  prelude_profile_used?: "article" | "monograph" | null;
+  last_page: number;
+  source_abs_path: string;
+  local_copy?: boolean;
+  source_exists: boolean;
+  has_companion: boolean;
+  has_text_layer: boolean;
+  textless_count: number;
+  updated_at: string;
+}
+
+export interface TocNode {
+  node_id: string;
+  title: string;
+  level: number;
+  start_page: number;
+  end_page: number;
+  children: TocNode[];
+}
+
+export interface TocDocument {
+  doc_slot: DocSlot;
+  nodes: TocNode[];
+}
+
+export interface PageBlock {
+  block_id: string;
+  kind: "heading" | "paragraph" | "footnote" | "header_footer";
+  text: string;
+  bbox: number[];
+}
+
+export interface PageData {
+  page_num: number;
+  page_label: string;
+  width_pt: number;
+  height_pt: number;
+  chapter_node_id?: string | null;
+  text: string;
+  blocks: PageBlock[];
+}
+
+export interface ChapterBrief {
+  node_id: string;
+  title: string;
+  start_page: number;
+  end_page: number;
+  core_thesis: string;
+  argument_steps: string[];
+  polemical_targets: string[];
+  key_terms: string[];
+  key_pages: number[];
+  evidence_tier: EvidenceTier;
+}
+
+export interface GlossaryEntry {
+  id: string;
+  original_term: string;
+  language: string;
+  standard_zh: string;
+  book_specific_sense: string;
+  first_page: number;
+  key_pages: number[];
+  evidence_tier: EvidenceTier;
+  term_bank_match?: Record<string, unknown> | null;
+}
+
+export interface CitationEntry {
+  id: string;
+  raw_ref: string;
+  normalized_key: string;
+  author: string;
+  work: string;
+  mentioned_pages: number[];
+  page_bboxes?: Record<number, number[]>;
+  page_segments?: Record<number, [string, string]>;
+  local_status: "unverified_phase1" | "matched_local" | "missing_local";
+  local_locator?: {
+    edition_title?: string;
+    volume_key?: string;
+    page?: string;
+    rel_path?: string;
+    excerpt?: string;
+  } | null;
+  evidence_tier: EvidenceTier;
+}
+
+export interface PreludeBundle {
+  ocr_sources?: Record<number, OcrSource>;
+  stale_ocr?: number[];
+  book_id: string;
+  status: "idle" | "running" | "ready" | "error";
+  profile_used?: "article" | "monograph" | null;
+  reading_map_md: string;
+  context_memo_md: string;
+  chapter_briefs: ChapterBrief[];
+  glossary: GlossaryEntry[];
+  citations: CitationEntry[];
+  inline_citations?: CitationRef[];
+}
+
+export interface ReadingState {
+  progress_blocked?: boolean;
+  last_page: number;
+  zoom: number;
+  view_mode: "prelude" | "reader";
+  layout_mode: "single" | "split";
+  left_collapsed: boolean;
+  right_collapsed: boolean;
+  active_right_tab: "qa" | "marginalia" | "glossary";
+  active_thread_id?: string | null;
+  updated_at?: string | null;
+}
+
+export interface StudyNote {
+  kind: "摘录" | "疑问" | "解释" | "假说" | "反例" | "待核查" | "译文";
+  locator: string;
+  page_label: string;
+  translation: string;
+  translated_by: string;
+  target: string;
+}
+
+export interface HighlightItem {
+  study?: StudyNote | null;
+  ocr_revision?: string | null;
+  highlight_id: string;
+  doc_slot: DocSlot;
+  page_num: number;
+  text: string;
+  rects: number[][];
+  note: string;
+  color: "gold" | "vermilion" | "slate";
+  created_at: string;
+}
+
+export interface SelectionContext {
+  ocr_revision?: string | null;
+  doc_slot: DocSlot;
+  page_num: number;
+  selected_text: string;
+  rects: number[][];
+}
+
+export type ReadingMode = "guide" | "close" | "research";
+export type ReadingChoice = "auto" | ReadingMode;
+
+export interface ContextManifest {
+  book_ocr?: boolean;
+  ocr_sources?: Record<number, OcrSource>;
+  ocr_revision?: string | null;
+  reading_mode?: ReadingMode | null;
+  previous_reading_mode?: ReadingMode | null;
+  mode_source?: "question" | "manual" | "auto" | "followup" | null;
+  budget_tokens: number;
+  estimated_input_tokens: number;
+  focus_page: number;
+  has_selection: boolean;
+  chapter_node_id?: string | null;
+  chapter_title?: string | null;
+  injected_terms: string[];
+  recalled_pages: number[];
+  history_turns: number;
+  layers_summary: string[];
+}
+
+export interface CitationRef {
+  page_num: number;
+  verified: boolean;
+  phrase?: string | null;
+  requested_quote?: string | null;
+  segments?: [string, string] | null;
+  snippet: string;
+  bbox?: number[] | null;
+  tier: EvidenceTier;
+}
+
+export type QaMode = "fast" | "agent";
+
+export type EffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export type ProviderKind =
+  | "gemini"
+  | "disabled"
+  | "claude_cli"
+  | "codex_cli"
+  | "deepseek"
+  | "openai_compat"
+  | "ollama"
+  | "mock";
+
+export interface HarnessModelFamily {
+  id: string;
+  label: string;
+  efforts: EffortLevel[];
+  default_effort: EffortLevel;
+  supports_suffix_slug: boolean;
+}
+
+export type HarnessCatalog = Record<string, HarnessModelFamily[]>;
+
+export interface ToolTraceItem {
+  tool_id: string;
+  tool_name: string;
+  args_preview: string;
+  output_preview: string;
+  status: "running" | "done" | "error";
+  duration_seconds?: number | null;
+}
+
+export interface QaMessage {
+  ocr_revision?: string | null;
+  message_id: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+  selection?: SelectionContext | null;
+  context_manifest?: ContextManifest | null;
+  citations: CitationRef[];
+  provider?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  mode?: QaMode;
+  thinking_tokens?: number;
+  thinking_seconds?: number | null;
+  tool_traces?: ToolTraceItem[];
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+    thinking_tokens?: number;
+    cache_read_tokens?: number;
+  } | null;
+}
+
+export interface QaThread {
+  thread_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  messages: QaMessage[];
+  native_session_id?: string | null;
+  native_provider?: string | null;
+  native_model?: string | null;
+  mode?: QaMode;
+}
+
+export interface CloudApiPreset {
+  id: string;
+  label: string;
+  provider: "gemini" | "deepseek" | "openai_compat" | "ollama";
+  base_url: string;
+  default_model: string;
+  requires_key: boolean;
+}
+
+export interface ModelTarget {
+  provider: ProviderKind;
+  model: string;
+}
+
+export interface AiRuntimeConfig {
+  reading_models: Partial<Record<ReadingMode, ModelTarget>>;
+  qa_provider: ProviderKind;
+  qa_model: string;
+  qa_effort: EffortLevel;
+  qa_mode: QaMode;
+  prelude_provider: ProviderKind;
+  prelude_model: string;
+  prelude_effort: EffortLevel;
+  allow_bookpack_tools: boolean;
+  allow_library_mcp: boolean;
+  deepseek_api_key: string;
+  deepseek_base_url: string;
+  openai_api_key: string;
+  openai_base_url: string;
+  openai_model: string;
+  ollama_base_url: string;
+  ollama_model: string;
+}
+
+export interface AiConfigResponse {
+  provider_override: ProviderKind | null;
+  gemini_configured: boolean;
+  config: AiRuntimeConfig;
+  cloud_presets: CloudApiPreset[];
+  cli_status: Record<string, boolean>;
+  model_presets: ModelPreset[];
+  harness_catalog?: HarnessCatalog;
+}
+
+export interface AiTestResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  reply: string;
+  native_harness_supported: boolean;
+  error?: string | null;
+}
+
+export interface SearchHit {
+  phrase?: string;
+  ocr?: OcrSource | null;
+  page_num: number;
+  page_label: string;
+  chapter_node_id?: string | null;
+  snippet: string;
+  bbox?: number[] | null;
+}
+
+export interface ModelPreset extends ModelTarget {
+  id: string;
+  label: string;
+  recommended_for: string[];
+}
+
+export interface AssetMountStatus {
+  key: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  read_only: boolean;
+  note: string;
+}
+
+export interface HealthRow {
+  batch_id: string;
+  book_id: string;
+  title: string;
+  issue: "pending" | "ok" | "missing" | "corrupt" | "stale" | "legacy" |
+    "pdf_missing" | "pdf_changed" | "unavailable" | "removed";
+  detail: string;
+  eligible: boolean;
+  state: "queued" | "working" | "checked" | "blocked" | "failed" | "repaired" | "skipped";
+  operation: "scan" | "repair" | "relink";
+}
+
+export interface HealthRun {
+  scheduled: boolean;
+  run_id: string;
+  action: "scan" | "repair" | "retry" | "recheck" | "relink";
+  alert_run_id?: string;
+  paused: boolean;
+  pause_requested: boolean;
+  recoveries: number;
+  updated_at: string;
+  error: string;
+  running: boolean;
+  total: number;
+  done: number;
+  rows: HealthRow[];
+}
+
+export interface HealthPlan {
+  frequency: "off" | "daily" | "weekly";
+  weekday: number;
+  at: string;
+  next_at: string | null;
+}
+
+export interface HealthSummary extends Omit<HealthRun, "rows"> {
+  books: number;
+  healthy: number;
+  failed: number;
+  repaired: number;
+  linked?: number;
+  blocked: number;
+  alerts: number;
+  outstanding?: number;
+  unread?: boolean;
+  comparison?: { baseline: string; added: number; removed: number; new_issues: number;
+    resolved: number; changed: number };
+}
+
+export interface HealthDashboard {
+  total: number;
+  unread: number;
+  history: HealthSummary[];
+  notices: HealthSummary[];
+  pending: HealthSummary[];
+  pending_books: number;
+  pending_total: number;
+  scans: HealthSummary[];
+  plan: HealthPlan;
+  schedule_error: string;
+}
+
+export interface ArchivedRun extends HealthRun {
+  alert_ids: string[];
+  alert_status: Record<string, {
+    status: "open" | "blocked" | "failed" | "resolved" | "removed";
+    issue: HealthRow["issue"];
+    detail: string;
+    last_run_id: string | null;
+    checked_at: string;
+    latest: boolean;
+  }>;
+  unread: boolean;
+}
+
+export interface SourceLink {
+  previous: string;
+  path: string;
+  token: string;
+}
+
+export interface SourcePreview {
+  scanned: number;
+  hashed: number;
+  skipped: number;
+  results: { book_id: string; title: string; previous: string; options: SourceLink[]; same_name: boolean }[];
+}
+
+export type OcrEngine = "vision" | "tesseract";
+export type OcrEngines = Partial<Record<OcrEngine, string[]>>;
+export interface OcrWord { text: string; bbox: number[]; confidence: number }
+export interface OcrSource {
+  revision: string;
+  engine: OcrEngine;
+  language: string;
+  quality: "machine" | "reviewed" | "low";
+  confidence: number;
+}
+export interface OcrRefinement {
+  refiner: string;
+  mode: "line" | "block" | "region";
+  base_revision: string;
+  line_indices: number[];
+  region_bbox?: number[] | null;
+}
+
+export interface PageOcr extends OcrSource {
+  page_num: number;
+  corrected: boolean;
+  parent_revision?: string | null;
+  refinement?: OcrRefinement | null;
+  created_at: string;
+  lines: (OcrWord & { words?: OcrWord[] })[];
+}
+
+export interface OcrRefinerInfo {
+  id: string;
+  label: string;
+  kind: "http" | "subprocess" | "mock";
+  available: boolean;
+  detail: string;
+}
+
+export interface OcrRefineDiff {
+  line_index: number;
+  bbox: number[];
+  crop_bbox: number[];
+  old_text: string;
+  new_text: string;
+  changed: boolean;
+  crop_png_b64: string;
+}
+
+export interface OcrRefineLineResult {
+  refiner: string;
+  candidate_key?: string | null;
+  record?: PageOcr | null;
+  actual_mode: "line" | "block";
+  fallback_used: boolean;
+  skew_overlap: boolean;
+  alignment_mismatch: boolean;
+  warning: string;
+  diffs: OcrRefineDiff[];
+  raw_block_lines: string[];
+  block_crop_png_b64?: string | null;
+}
+
+export interface OcrRefineRegionResult {
+  refiner: string;
+  region_bbox: number[];
+  crop_png_b64: string;
+  lines: string[];
+  raw_text: string;
+}
+
+export interface OcrVersion { key: string; record: PageOcr }
+export type OcrAction = "start" | "pause" | "resume" | "retry";
+export interface OcrJob {
+  id: string;
+  book: string;
+  state: "running" | "paused" | "finished";
+  cursor: number;
+  total: number;
+  native: number;
+  skipped: number;
+  next_page: number | null;
+  in_flight: boolean;
+  failed: Record<string,string>;
+  low: number[];
+  engine: OcrEngine;
+  language: string;
+  error: string;
+}

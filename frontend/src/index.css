@@ -1,0 +1,264 @@
+@import "tailwindcss";
+@import "./styles/tokens.css";
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+}
+
+.font-term {
+  font-family: var(--font-term);
+  font-style: italic;
+}
+
+.font-index {
+  font-family: var(--font-mono);
+}
+
+/* 出版物 Markdown 正文排版（严格 68ch 舒适行宽） */
+.editorial-prose {
+  max-width: 68ch;
+  font: var(--guide-size,16px)/var(--guide-leading,1.85) var(--guide-font,var(--font-sans));
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.editorial-prose h1,
+.editorial-prose h2,
+.editorial-prose h3 {
+  font-family: var(--font-serif);
+  color: var(--text-primary);
+  letter-spacing: 0.01em;
+}
+
+.editorial-prose h1 {
+  font-size: 1.55em;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 0.5rem;
+  margin: 0 0 1.25rem 0;
+}
+
+.editorial-prose h2 {
+  font-size: 1.2em;
+  font-weight: 600;
+  margin: 1.75rem 0 0.75rem 0;
+}
+
+.editorial-prose h3 {
+  font-size: 1.05em;
+  font-weight: 600;
+  margin: 1.25rem 0 0.5rem 0;
+}
+
+.editorial-prose p {
+  margin: var(--guide-gap,12px) 0;
+}
+
+.editorial-prose ul,
+.editorial-prose ol {
+  margin: 0.6rem 0 0.9rem 1.25rem;
+  padding: 0;
+}
+
+.editorial-prose li {
+  margin: 0.35rem 0;
+}
+
+.editorial-prose blockquote {
+  margin: 1rem 0;
+  padding: 0.5rem 1rem;
+  border-left: 2px solid var(--accent-vermilion);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+/* QA 栏紧凑排印 */
+.qa-prose {
+  font: var(--qa-size,14px)/var(--qa-leading,1.72) var(--qa-font,var(--font-sans));
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.qa-prose p {
+  margin: var(--qa-gap,7px) 0;
+}
+
+.qa-prose ul,
+.qa-prose ol {
+  margin: 0.35rem 0 0.55rem 1.15rem;
+  padding: 0;
+}
+
+/* 左侧微导读卡紧凑排印 */
+.sidebar-prose {
+  font: max(12px, calc(var(--guide-size,16px) - 3.5px))/var(--guide-leading,1.85) var(--guide-font,var(--font-sans));
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sidebar-prose p {
+  margin: calc(var(--guide-gap,12px) / 2) 0;
+}
+
+.sidebar-prose ul,
+.sidebar-prose ol {
+  margin: 0.25rem 0 0.45rem 1.05rem;
+  padding: 0;
+}
+
+/* PDF.js TextLayer 划词高亮配色 */
+.scholium-pdf-page [data-ocr-token]::selection,
+.scholium-pdf-page .textLayer ::selection {
+  color: transparent;
+  background: var(--selection-bg);
+}
+
+.scholium-pdf-page .textLayer {
+  opacity: 1;
+  mix-blend-mode: normal;
+}
+
+.scholium-pdf-page .textLayer span {
+  color: transparent;
+}
+
+.scholium-jump-pulse {
+  animation: scholium-pulse 2.4s ease-out 1;
+}
+
+/* Narrow windows keep the full reading canvas and keyboard-accessible tools. */
+.reader-bar button { min-height: 27px; border-color: var(--border-hairline); }
+.reader-bar button:hover { background: var(--bg-hover); }
+button:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
+}
+@media (max-width: 1099px) {
+  .reader-bar .tool-extra { display: none; }
+  .reader-bar > div { gap: 5px; }
+  .reader-bar button:has(.tool-name) { padding-inline: 6px; }
+}
+
+@media (max-width: 799px) {
+  .reader-bar .tool-name { display: none; }
+}
+
+/* 细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-hairline);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Keep provenance legible without outlining every phrase in a close reading. */
+.qa-prose [data-evidence], .qa-prose [data-inline-page] {
+  border: none;
+  background: none !important;
+  padding: 0 2px;
+  font-family: var(--font-sans);
+  line-height: 1.25;
+}
+.qa-prose [data-evidence] { font-size: 11px; }
+.qa-prose [data-evidence] > span { display: none; }
+.qa-prose [data-inline-page] {
+  font-size: 11px;
+  vertical-align: .24em;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.qa-prose [data-inline-page]:hover { background: var(--accent-vermilion-soft) !important; }
+
+.qa-question, .qa-input {
+  font: max(12px, calc(var(--qa-size,14px) - 2px))/var(--qa-leading,1.72) var(--qa-font,var(--font-sans));
+}
+.qa-input { line-height: 1.5; }
+:is(.qa-prose,.editorial-prose,.sidebar-prose) :is(pre,table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+:is(.qa-prose,.editorial-prose,.sidebar-prose) :is([data-inline-page],[data-evidence]) {
+  font-size: max(11px, .75em);
+}
+.type-trigger {
+  padding: 3px 7px;
+  font: 600 15px/1.15 Georgia, serif;
+  border: 1px solid var(--border-hairline);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.type-trigger:hover, .type-trigger:has(+ :popover-open) { background: var(--accent-gold-soft); }
+#reading-settings {
+  position: fixed;
+  inset: var(--panel-top,54px) auto auto auto;
+  margin: 0;
+  width: min(320px, 100vw - 16px);
+  max-height: calc(100dvh - var(--panel-top,54px) - 8px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px 16px;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: 7px;
+  box-shadow: 0 8px 32px #0002;
+  font: 13px/1.4 var(--font-sans);
+}
+#reading-settings > * + * { margin-top: 10px; }
+#reading-settings button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  min-width: 26px;
+  padding: 3px 6px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+#reading-settings button:disabled { opacity: .45; cursor: default; }
+#reading-settings button:hover:not(:disabled) { background: var(--bg-hover); }
+#reading-settings button[aria-pressed="true"] {
+  color: var(--accent-gold);
+  background: var(--accent-gold-soft);
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.type-options { display: flex; gap: 4px; }
+.type-options button { flex: 1; }
+.type-row { display: grid; grid-template-columns: 42px 26px 1fr 26px 52px; gap: 5px; align-items: center; }
+.type-row input { width: 100%; min-width: 0; accent-color: var(--accent-gold); cursor: pointer; }
+.type-sample {
+  background: var(--bg-surface);
+  padding: 9px 12px;
+  max-height: 134px;
+  overflow-y: auto;
+  border-radius: 3px;
+}

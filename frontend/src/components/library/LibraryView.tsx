@@ -1,0 +1,543 @@
+import { BookOpen, Download, FilePlus2, Moon, Sun, Trash2, ChevronDown, MoreHorizontal, Settings2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { api, localFileImport, offlineTrial } from "../../api/client";
+import { useReaderStore } from "../../store/readerStore";
+import type { AssetMountStatus, LibraryBookItem } from "../../types/bookpack";
+import { discardNoteDrafts } from "../reader/PageNotes";
+import { FolderImport, fileSize } from "./FolderImport";
+import { LibraryHealth } from "./LibraryHealth";
+import { EditorialCheckbox, EditorialSelect } from "../common/EditorialControls";
+
+const STATUS_LABELS: Record<LibraryBookItem["prelude_status"], string> = {
+  idle: "待生成导读",
+  running: "导读生成中",
+  ready: "导读就绪",
+  error: "生成异常",
+};
+
+function PackBackup({ bookId }: { bookId: string }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function download() {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(api.exportPackUrl(bookId), { cache: "no-store" });
+      if (!response.ok || !response.headers.get("Content-Type")?.startsWith("application/zip")) {
+        const problem = await response.json().catch(() => null);
+        setError(problem?.detail || "未能生成书包备份，请检查本地服务。");
+        return;
+      }
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(await response.blob());
+      a.download = bookId + ".bookpack.zip";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    } catch {
+      setError("下载中断，请检查本地服务后重新导出。");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <>
+    <button type="button" disabled={busy} onClick={download}
+      className="inline-flex gap-1 items-center underline cursor-pointer">
+      <Download size={14}/>{busy ? "正在备份…" : "导出书包备份"}
+    </button>
+    <div className="basis-full order-last leading-relaxed">
+      <p>书包 ZIP 含本机原件路径、已提取的正文、问答和批注，请妥善保管。</p>
+      <p><strong>换电脑时请另存</strong>　同版 PDF 和个人词库 JSON（如有，可在「术语速查 → 个人词库」导出）。</p>
+    </div>
+    {error && <span role="alert" className="basis-full text-[var(--accent-vermilion)]">{error}</span>}
+  </>;
+}
+
+export function LibraryView() {
+  const { theme, toggleTheme, openBook, defaultPreludeModel, progressError } = useReaderStore();
+
+  const geminiConfigured = useReaderStore(state => state.geminiConfigured);
+  const canGenerate = defaultPreludeModel.provider !== "disabled" &&
+    (defaultPreludeModel.provider !== "gemini" || geminiConfigured);
+  const [manage, setManage] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [pathMode, setPathMode] = useState(!localFileImport);
+  const [advanced, setAdvanced] = useState(false);
+  const [details, setDetails] = useState("");
+  const [located, setLocated] = useState("");
+  function locateBook(bookId: string) {
+    const row = document.getElementById("library-book-" + bookId);
+    if (!row) return false;
+    setLocated(bookId);
+    setDetails(bookId);
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "center" });
+    return true;
+  }
+
+  const [books, setBooks] = useState<LibraryBookItem[]>([]);
+  const [assets, setAssets] = useState<AssetMountStatus[]>([]);
+  const [unavailable, setUnavailable] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const picker = useRef<HTMLInputElement>(null);
+  const submit = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const [file, setFile] = useState<File>();
+  const [transfer, setTransfer] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [absPath, setAbsPath] = useState("");
+  const [titleOverride, setTitleOverride] = useState("");
+  const [profile, setProfile] = useState<"auto" | "article" | "monograph">("auto");
+  const [autoGenerate, setAutoGenerate] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const empty = !loading && !unavailable && books.length === 0;
+  const refreshBooks = useCallback(() => {
+    api.listBooks().then(setBooks).catch(() => setErrorMsg("书目刷新失败，请重新打开书库"));
+  }, []);
+
+  const loadData = async () => {
+    setLoading(true);
+    setUnavailable(false);
+    try {
+      setBooks(await api.listBooks());
+      setErrorMsg(null);
+    } catch (err) {
+      setUnavailable(true);
+      setErrorMsg("暂时无法打开书架，请检查本地服务。");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadData();
+  }, []);
+
+  const [assetError, setAssetError] = useState(false);
+  useEffect(() => {
+    if (!manage) return;
+    let live = true;
+    setAssetError(false);
+    api.assetsStatus().then(rows => { if (live) setAssets(rows); })
+      .catch(() => { if (live) setAssetError(true); });
+    return () => { live = false; };
+  }, [manage]);
+
+  const canPick = !importing && !loading && !unavailable && localFileImport;
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (!canPick || e.repeat || e.altKey || e.shiftKey || !(e.ctrlKey || e.metaKey)
+          || e.key.toLowerCase() !== "o" || document.querySelector("dialog[open]")) return;
+      e.preventDefault();
+      picker.current?.click();
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [canPick]);
+
+  function choose(files: FileList, directory = false) {
+    if (importing || (!files.length && !directory)) return;
+    setShowImport(true);
+    setFile(undefined);
+    setAbsPath("");
+    setPathMode(false);
+    setErrorMsg(null);
+    const selected = files[0];
+    if (!localFileImport) setErrorMsg("文件选择和拖放仅限本机使用。");
+    else if (directory || files.length !== 1) setErrorMsg("请一次选择一本 PDF。批量导入请点击「选择文件夹」。");
+    else if (!/\.pdf$/i.test(selected.name)) setErrorMsg("请选择扩展名为 .pdf 的文件。");
+    else if (!selected.size) setErrorMsg("文件为空。若使用 OneDrive，请先将 PDF 下载到本机。");
+    else setFile(selected);
+    requestAnimationFrame(() => {
+      panel.current?.scrollIntoView({ block: "nearest" });
+      submit.current?.focus({ preventScroll: true });
+    });
+  }
+
+  async function openFromShelf(bookId: string, view: "prelude" | "reader") {
+    setErrorMsg(null);
+    try {
+      await openBook(bookId, view);
+    } catch {
+      setErrorMsg("无法打开这本书。请检查本地服务与书包文件，保留原书包和备份。");
+    }
+  }
+
+  async function trySample() {
+    setImporting(true);
+    setErrorMsg(null);
+    try {
+      const { book_id } = await api.readingSample();
+      await openBook(book_id, "prelude");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "无法打开试读样书");
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  const handleImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (importing || (!file && !absPath.trim())) return;
+    setTransfer(0);
+    setImporting(true);
+    setErrorMsg(null);
+    try {
+      const options = { profile, title_override: titleOverride.trim() || undefined };
+      const res = file
+        ? await api.importFile(file, options, setTransfer)
+        : await api.importBook({ abs_path: absPath.trim(), ...options });
+      if (autoGenerate && canGenerate && res.manifest.primary_doc.has_text_layer && res.manifest.prelude_state.status !== "ready") {
+        await api.generatePrelude(res.book_id, {
+          profile,
+          provider: defaultPreludeModel.provider,
+          model: defaultPreludeModel.model,
+        });
+      }
+      setFile(undefined);
+      setAbsPath("");
+      setTitleOverride("");
+      await openBook(res.book_id, res.manifest.primary_doc.has_text_layer ? "prelude" : "reader");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "导入 PDF 失败");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleDelete = async (book: LibraryBookItem) => {
+    const ok = window.confirm(
+      `确认移除《${book.title}》的书包？导读、问答、OCR、批注和未保存笔记将一并移除。\n原始 PDF 文件不会被修改或删除。${book.local_copy ? "书库中的 PDF 副本也会保留。" : ""}`
+    );
+    if (!ok) return;
+    try {
+      await api.deleteBook(book.book_id);
+      discardNoteDrafts(book.book_id);
+      setDetails("");
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error && /书包/.test(err.message) ? err.message : "未能移除书包，请检查本地服务。");
+    }
+  };
+
+  return (
+    <div
+      onDragOver={e => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = canPick ? "copy" : "none";
+        setDragging(canPick && !document.querySelector("dialog[open]"));
+      }}
+      onDragLeave={e => {
+        if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false);
+      }}
+      onDrop={e => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        setDragging(false);
+        if (canPick && !document.querySelector("dialog[open]")) choose(e.dataTransfer.files, Array.from(e.dataTransfer.items)
+          .some(item => item.webkitGetAsEntry?.()?.isDirectory));
+      }}
+      className="min-h-screen flex flex-col"
+      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
+    >
+      {dragging && <div className="fixed inset-3 z-50 grid place-items-center border-2 border-dashed border-[var(--accent-gold)] bg-[var(--bg-elevated)]/95 pointer-events-none">
+        <p className="font-editorial text-xl">松开鼠标，选中一本 PDF</p>
+      </div>}
+      <input ref={picker} type="file" accept=".pdf,application/pdf" hidden disabled={!canPick}
+        onChange={e => {
+          if (e.target.files?.length) choose(e.target.files);
+          e.target.value = "";
+        }}/>
+      {/* 顶栏 */}
+      <header
+        className="border-b px-6 py-4 flex items-center justify-between"
+        style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
+      >
+        <div className="flex items-baseline gap-3">
+          <span className="font-editorial text-2xl tracking-wide font-semibold">
+            Scholium
+          </span>
+          <span className="hidden sm:inline text-sm" style={{ color: "var(--text-secondary)" }}>
+            星注
+          </span>
+        </div>
+        <div className="flex items-center gap-3">
+          <button type="button" aria-expanded={manage} aria-controls="library-management"
+            onClick={() => setManage(!manage)}
+            className="flex items-center gap-1.5 text-xs cursor-pointer py-1 hover:underline text-[var(--text-secondary)]">
+            <Settings2 size={14}/>书库管理<ChevronDown size={12} className={manage ? "rotate-180" : ""}/>
+          </button>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs rounded-[2px] cursor-pointer"
+            style={{
+              borderColor: "var(--border-hairline)",
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {theme === "paper" ? <Moon size={14} /> : <Sun size={14} />}
+            {theme === "paper" ? "夜间书房" : "暖纸阅读"}
+          </button>
+        </div>
+      </header>
+
+      <main className="mx-auto w-full max-w-[1100px] flex-1 px-5 sm:px-8 py-6">
+        {offlineTrial && <p className="mb-4 text-xs text-[var(--text-secondary)]">
+          <strong className="text-[var(--accent-gold)]">离线试读</strong>　临时书架仅供样本使用。AI 为模拟演示，请勿导入私人资料。
+        </p>}
+        {progressError && <p role="alert" className="mb-4 text-sm text-[var(--accent-vermilion)]">{progressError}</p>}
+        <div id="library-management">
+          <LibraryHealth expanded={manage} onExpand={() => setManage(true)} onLocate={locateBook} onRelink={refreshBooks} />
+          {manage && <details className="text-xs text-[var(--text-secondary)] my-4">
+            <summary className="cursor-pointer mb-2">外部只读资料</summary>
+            {assetError && <p role="alert">暂时无法读取外部资料状态。</p>}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {assets.map((a) => (
+              <div
+                key={a.key}
+                className="border p-3 text-xs space-y-1"
+                style={{
+                  borderColor: "var(--border-hairline)",
+                  backgroundColor: "var(--bg-elevated)",
+                }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">{a.label}</span>
+                  <span
+                    className="font-index"
+                    style={{
+                      color: a.exists ? "var(--accent-gold)" : "var(--text-muted)",
+                    }}
+                  >
+                    {a.exists ? "已挂载" : "未发现"}
+                  </span>
+                </div>
+                <p style={{ color: "var(--text-secondary)" }}>{a.note}</p>
+              </div>
+            ))}
+          </div>
+          </details>}
+        </div>
+        {loading ? <p className="py-8 text-sm text-center">正在读取书库…</p> :
+          !unavailable && !empty && <div className="flex items-center justify-between mb-5">
+            <h1 className="font-editorial font-semibold text-2xl">我的书架
+              <span className="ml-3 text-sm font-normal text-[var(--text-secondary)]">{books.length} 本</span>
+            </h1>
+            <button type="button" aria-expanded={showImport} aria-controls="import-panel" disabled={importing}
+              onClick={() => setShowImport(!showImport)}
+              className="inline-flex gap-2 items-center rounded-sm px-3 py-2 text-sm cursor-pointer bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
+              <FilePlus2 size={15}/>{showImport ? "收起导入" : "导入 PDF"}
+            </button>
+          </div>}
+        {(empty || showImport) && <section ref={panel} id="import-panel" aria-label="导入本地 PDF"
+          className={empty ? "mx-auto max-w-[720px] pt-[5vh] [@media(max-height:580px)]:pt-0" : "mb-6 px-4 py-4 border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"}>
+          {empty && <div className="mb-6">
+            <p className="text-sm text-[var(--accent-gold)] mb-2">书架尚空</p>
+            <h1 className="font-editorial text-3xl font-semibold">打开第一本书</h1>
+            <p className="text-sm text-[var(--text-secondary)] mt-3">打开 PDF 就能阅读和记笔记，无需配置 AI。原件只读，笔记保存在独立书包。</p>
+          </div>}
+          <form onSubmit={handleImport}>
+            {localFileImport && <div className="mb-3 flex flex-wrap items-center gap-3 rounded-sm border border-dashed border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-4">
+              <button type="button" disabled={!canPick} onClick={() => picker.current?.click()}
+                aria-keyshortcuts="Control+O Meta+O" title="Ctrl+O / ⌘O"
+                className="inline-flex items-center gap-2 cursor-pointer text-sm px-3 py-2 rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
+                <FilePlus2 size={15}/>{file ? "重新选择" : "选择 PDF"}
+              </button>
+              <FolderImport disabled={!canPick} onImported={() => { setShowImport(true); refreshBooks(); }}/>
+              {file ? <>
+                <span className="flex-1 min-w-0 text-sm break-all">{file.name}</span>
+                <span className="text-xs text-[var(--text-secondary)]">{fileSize(file.size)}</span>
+                <button type="button" disabled={importing} className="text-xs cursor-pointer underline"
+                  onClick={() => { setFile(undefined); setErrorMsg(null); }}>取消选择</button>
+              </> : <span className="text-sm text-[var(--text-secondary)]">或拖入一本 PDF · {/Mac/.test(navigator.platform) ? "⌘O" : "Ctrl+O"}</span>}
+              <div className="basis-full text-xs text-[var(--text-secondary)] flex flex-wrap gap-3 items-center">
+                <span>选择或拖放会在本机保存 PDF 副本。</span>
+                {!file && <button type="button" disabled={importing} aria-expanded={pathMode}
+                  onClick={() => { setPathMode(!pathMode); setAbsPath(""); setErrorMsg(null); }}
+                  className="underline underline-offset-4 cursor-pointer">{pathMode ? "收起路径" : "用路径打开（不复制）"}</button>}
+                <button type="button" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}
+                  className="ml-auto flex items-center gap-1 cursor-pointer hover:underline">
+                  导入选项<ChevronDown size={13} className={advanced ? "rotate-180" : ""}/>
+                </button>
+              </div>
+            </div>}
+            {(file || pathMode) && <div className="flex gap-2 items-center">
+              {file ? <div className="flex-1 min-w-0 text-xs" role="status">
+                {importing ? transfer === 100 ? "正在核对指纹和解析 PDF…" : "正在保存至本机 · " + transfer + "%"
+                  : "按 Enter 导入并开书。"}
+                {importing && transfer < 100 && <progress aria-label="本机导入进度" className="block mt-1 w-full" value={transfer} max={100}/>}
+              </div> : <input type="text" aria-label="本地 PDF 路径" value={absPath} required disabled={importing}
+                onChange={e => { setAbsPath(e.target.value); setErrorMsg(null); }} placeholder="粘贴本地 PDF 路径（不复制）"
+                className="flex-1 min-w-0 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-sm px-3 py-2 text-sm"/>}
+              <button ref={submit} type="submit" disabled={importing || (!file && !absPath.trim())}
+                className="bg-[var(--accent-gold)] text-[var(--bg-elevated)] px-4 py-2 text-sm font-medium rounded-sm cursor-pointer disabled:opacity-50">
+                {importing ? "导入中…" : "导入并开书"}
+              </button>
+            </div>}
+            {pathMode && <div className="flex items-center justify-between gap-3 mt-3 text-xs text-[var(--text-secondary)]">
+              <p>Windows 右键 PDF 选择「复制文件地址」，macOS 选中文件按 ⌥⌘C。</p>
+              {!localFileImport && <button type="button" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}
+                className="shrink-0 cursor-pointer hover:underline">导入选项</button>}
+            </div>}
+            {advanced && <div className="mt-4 flex flex-wrap gap-3 items-center text-xs">
+              <input type="text" aria-label="自定义书名" value={titleOverride} onChange={e => setTitleOverride(e.target.value)}
+                placeholder="自定义书名（可选）" className="border border-[var(--border-hairline)] px-3 py-2 rounded-sm"/>
+              <EditorialSelect value={profile} options={[
+                { value: "auto", label: "自动选择类型" },
+                { value: "article", label: "论文轻量版" },
+                { value: "monograph", label: "专著完整版" },
+              ]} onChange={val => setProfile(val as typeof profile)} />
+              <EditorialCheckbox disabled={!canGenerate} checked={canGenerate && autoGenerate} onChange={setAutoGenerate}
+                label={canGenerate ? "导入后自动生成导读（仅使用原生文字）" : defaultPreludeModel.provider === "gemini"
+                  ? "自动导读需要在后端配置 Gemini API Key" : "自动导读已停用，请在导读页选择模型"}/>
+            </div>}
+            {!advanced && (titleOverride || profile !== "auto") && <p className="mt-2 text-xs break-all">
+              {[titleOverride && "书名 · " + titleOverride, profile === "article" ? "论文轻量版" : profile === "monograph" ? "专著完整版" : ""].filter(Boolean).join(" · ")}
+            </p>}
+            {autoGenerate && canGenerate && <p role="status" className="mt-3 text-xs text-[var(--accent-vermilion)] break-words">
+              自动导读已开启 · {defaultPreludeModel.provider} / {defaultPreludeModel.model}。
+              {offlineTrial ? "仅在本机模拟生成。" : "将向所选模型发送原文节选，云端服务可能计费。"}
+              <button type="button" onClick={() => setAutoGenerate(false)} className="ml-2 cursor-pointer underline">关闭自动导读</button>
+            </p>}
+          </form>
+          {localFileImport && !file && !pathMode && <div className="mt-6 border-t border-[var(--border-hairline)] pt-4 space-y-3">
+            <div className="flex items-center flex-wrap gap-x-4 gap-y-2">
+              <h2 className="font-editorial text-lg font-semibold">第一次用星注？</h2>
+              <button type="button" disabled={!canPick} onClick={() => void trySample()}
+                className="inline-flex gap-1.5 items-center cursor-pointer text-sm rounded-sm px-3 py-2 bg-[var(--accent-gold)] text-[var(--bg-elevated)] hover:underline">
+                <BookOpen size={15}/>试读《两只钟》
+              </button>
+              <span className="text-xs text-[var(--text-secondary)]">加入书架 · 无需联网</span>
+            </div>
+            <p className="text-sm leading-relaxed text-[var(--text-secondary)]">
+              点导读里的 <strong className="font-index text-[var(--accent-vermilion)]">p.2</strong> 回到原句，选中「知道」查词，再划一句话写笔记。
+            </p>
+          </div>}
+        </section>}
+        {errorMsg && <p role="alert" className={"my-3 text-sm break-all text-[var(--accent-vermilion)] " + (empty ? "mx-auto max-w-[720px]" : "")}>
+          {errorMsg.startsWith("文件不存在") ? "找不到 PDF。请确认文件已下载到本机，再重新复制路径。" : errorMsg}
+        </p>}
+        {unavailable && <button className="text-sm cursor-pointer underline" onClick={loadData}>重新加载书架</button>}
+        {!loading && !unavailable && !empty && <section aria-label="书目" className="border-y border-[var(--border-hairline)]">
+              <div className="divide-y divide-[var(--border-hairline)]">
+                {books.map((book) => (
+                  <div
+                    key={book.book_id}
+                    id={"library-book-" + book.book_id}
+                    tabIndex={-1}
+                    data-located={located === book.book_id || undefined}
+                    className="py-5 px-2 flex flex-wrap items-center justify-between gap-4 hover:bg-[var(--bg-elevated)] transition-colors"
+                    style={{ borderColor: "var(--border-hairline)",
+                      outline: located === book.book_id ? "2px solid var(--accent-gold)" : undefined,
+                      outlineOffset: "-2px" }}
+                  >
+                    <div className="space-y-1.5 min-w-0 flex-1 basis-72">
+                      {located === book.book_id && (
+                        <button className="text-xs underline cursor-pointer" style={{ color: "var(--accent-gold)" }}
+                          onClick={() => {
+                            setLocated("");
+                            if (!manage) flushSync(() => setManage(true));
+                            document.getElementById("notice-books")?.focus();
+                          }}>返回异常提醒</button>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void openFromShelf(book.book_id, book.has_text_layer ? "prelude" : "reader")}
+                          className="font-editorial text-lg font-semibold text-left break-all hover:underline cursor-pointer"
+                        >
+                          {book.title}
+                        </button>
+                        <span
+                          className="font-index text-[11px] border px-1.5 py-0.5 rounded-[2px]"
+                          style={{
+                            borderColor: "var(--border-hairline)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          {book.has_text_layer ? (book.language === "und" ? "PDF" : book.language.toUpperCase()) : "扫描件"} · {book.page_count} 页
+                        </span>
+                        <span
+                          className="font-index text-[11px] px-1.5 py-0.5 rounded-[2px]"
+                          style={{
+                            backgroundColor:
+                              book.prelude_status === "ready"
+                                ? "var(--accent-gold-soft)"
+                                : "var(--bg-surface)",
+                            color:
+                              book.prelude_status === "ready"
+                                ? "var(--accent-gold)"
+                                : "var(--text-secondary)",
+                          }}
+                        >
+                          {book.has_text_layer || book.prelude_status !== "idle" ? STATUS_LABELS[book.prelude_status] : "可整本 OCR"}
+                        </span>
+                        {book.has_text_layer && book.textless_count > 0 && (
+                          <span className="text-[11px] text-[var(--text-secondary)]">
+                            {book.textless_count} 页无正文
+                          </span>
+                        )}
+                        {!book.source_exists ? (
+                          <span
+                            className="font-index text-[11px]"
+                            style={{ color: "var(--accent-vermilion)" }}
+                          >
+                            原 PDF 路径暂不可见
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="text-xs truncate" style={{ color: "var(--text-secondary)" }}>
+                        {book.authors.length ? `${book.authors.join(", ")} · ` : ""}
+                        {book.progress_blocked ? <span className="text-[var(--accent-vermilion)]">原进度无法读取 · 暂停保存页码</span>
+                          : "上次阅读 p." + book.last_page}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {(book.has_text_layer || book.prelude_status === "ready") && <button
+                        type="button"
+                        onClick={() => void openFromShelf(book.book_id, "prelude")}
+                        className="border px-3 py-1.5 text-xs rounded-[2px] cursor-pointer"
+                        style={{
+                          borderColor: "var(--border-hairline)",
+                          backgroundColor: "var(--bg-canvas)",
+                        }}
+                      >
+                        导读台
+                      </button>}
+                      <button
+                        type="button"
+                        onClick={() => void openFromShelf(book.book_id, "reader")}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded-[2px] cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--accent-gold)",
+                          color: "var(--bg-elevated)",
+                        }}
+                      >
+                        <BookOpen size={13} />
+                        {book.last_page > 1 ? "继续阅读" : "开始阅读"}
+                      </button>
+                      <button type="button" aria-label={"管理《" + book.title + "》"} title="原件路径、备份与移除"
+                        aria-expanded={details === book.book_id} onClick={() => setDetails(details === book.book_id ? "" : book.book_id)}
+                        className="cursor-pointer p-2 text-[var(--text-secondary)]"><MoreHorizontal size={16}/></button>
+                    </div>
+                    {details === book.book_id && <div className="basis-full min-w-0 flex flex-wrap items-center gap-4 text-xs text-[var(--text-secondary)]">
+                      <span className="flex-1 min-w-0 break-all">{book.local_copy ? "书库副本（移除书包时保留）" : "原件路径"} · {book.source_abs_path}</span>
+                      <PackBackup bookId={book.book_id}/>
+                      <button type="button" onClick={() => handleDelete(book)} className="inline-flex gap-1 items-center cursor-pointer text-[var(--accent-vermilion)]">
+                        <Trash2 size={14}/>移除书包
+                      </button>
+                    </div>}
+                  </div>
+                ))}
+              </div>
+        </section>}
+      </main>
+    </div>
+  );
+}

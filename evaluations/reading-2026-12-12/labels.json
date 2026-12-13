@@ -1,0 +1,26 @@
+{
+  "hume-guide": {
+    "A": "qwen3:8b",
+    "B": "gemini-4-hydrogen"
+  },
+  "hume-close": {
+    "A": "qwen3:8b",
+    "B": "gemini-4-hydrogen"
+  },
+  "hume-research": {
+    "A": "qwen3:8b",
+    "B": "gemini-4-hydrogen"
+  },
+  "mill-guide": {
+    "A": "gemini-4-hydrogen",
+    "B": "qwen3:8b"
+  },
+  "mill-close": {
+    "A": "qwen3:8b",
+    "B": "gemini-4-hydrogen"
+  },
+  "mill-research": {
+    "A": "qwen3:8b",
+    "B": "gemini-4-hydrogen"
+  }
+}

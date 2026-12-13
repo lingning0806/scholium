@@ -1,0 +1,177 @@
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.config import Settings, get_settings
+from app.pipelines import ocr_refine, page_ocr
+from app.pipelines.page_ocr import Engine, OcrError, PageOcr, read_cached
+from app.pipelines.page_repair import RepairConflict, check_source
+from app.pipelines.ocr_archive import archive_candidate, engine_slot, recognize_page, revise, versions
+from app.pipelines.ocr_jobs import OcrJobs
+from app.storage.pack_store import PackStore
+
+router = APIRouter(prefix="/api/v1", tags=["local-ocr"])
+
+
+
+class RequestOcr(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    engine: Engine
+    language: str = Field(min_length=1, max_length=90)
+    force: bool = False
+
+
+@router.get("/system/ocr")
+def capabilities(settings: Settings = Depends(get_settings)):
+    return page_ocr.engines(settings.tesseract_bin)
+
+
+@router.get("/system/ocr/refiners")
+def refiner_capabilities(settings: Settings = Depends(get_settings)):
+    return {"refiners": ocr_refine.list_refiners(settings)}
+
+
+def _target(store: PackStore, book_id: str, page_num: int):
+    try:
+        manifest = store.get_manifest(book_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "未找到书包") from exc
+    if not 1 <= page_num <= manifest.primary_doc.page_count:
+        raise HTTPException(404, "页码越界")
+    return manifest, store.pack_dir(book_id)
+
+
+@router.get("/books/{book_id}/ocr/{page_num}", response_model=PageOcr | None)
+def cached(book_id: str, page_num: int, settings: Settings = Depends(get_settings)):
+    manifest, root = _target(PackStore(settings), book_id, page_num)
+    return page_ocr.read_cached(root, manifest.primary_doc.sha256, page_num)
+
+
+@router.post("/books/{book_id}/ocr/{page_num}", response_model=PageOcr)
+def run(book_id: str, page_num: int, req: RequestOcr, settings: Settings = Depends(get_settings)):
+    store = PackStore(settings)
+    manifest, _ = _target(store, book_id, page_num)
+    if not engine_slot.acquire(blocking=False):
+        raise HTTPException(409, "另有页面正在识别，请稍后再试。")
+    try:
+        return recognize_page(store, manifest, page_num, req.engine, req.language, force=req.force)
+    except RepairConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OcrError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+        raise HTTPException(422, "页面识别或保存失败，已有结果未替换。") from exc
+    finally:
+        engine_slot.release()
+
+
+class RevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected: str
+    lines: list[str] | None = None
+    version: str | None = None
+
+
+@router.get("/books/{book_id}/ocr/{page_num}/versions")
+def history(book_id: str, page_num: int, settings: Settings = Depends(get_settings)):
+    manifest, root = _target(PackStore(settings), book_id, page_num)
+    rows = versions(root, manifest.primary_doc.sha256, page_num)
+    return [{"key": key, "record": record} for key, record in sorted(
+        rows.items(), key=lambda pair: pair[1].created_at, reverse=True
+    )]
+
+
+@router.post("/books/{book_id}/ocr/{page_num}/versions", response_model=PageOcr)
+def choose(book_id: str, page_num: int, req: RevisionRequest, settings: Settings = Depends(get_settings)):
+    manifest, root = _target(PackStore(settings), book_id, page_num)
+    if bool(req.version) == bool(req.lines):
+        raise HTTPException(422, "请提交校订或选择版本。")
+    try:
+        check_source(manifest)
+        return revise(root, manifest.primary_doc.sha256, page_num, req.expected, req.lines, req.version)
+    except RepairConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OcrError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(409, "无法读写版本，请检查原件和书包权限。") from exc
+
+
+class RefineRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected: str = ""
+    line_indices: list[int] | None = None
+    region_bbox: tuple[float, float, float, float] | None = None
+    mode: Literal["auto", "line", "block"] = "auto"
+    refiner: str | None = None
+
+
+@router.post("/books/{book_id}/ocr/{page_num}/refine")
+def refine(book_id: str, page_num: int, req: RefineRequest, settings: Settings = Depends(get_settings)):
+    store = PackStore(settings)
+    manifest, root = _target(store, book_id, page_num)
+    if bool(req.line_indices) == bool(req.region_bbox):
+        raise HTTPException(422, "请指定行号列表或手动区域框（二者择一）。")
+    if not engine_slot.acquire(blocking=False):
+        raise HTTPException(409, "另有页面正在识别，请稍后再试。")
+    try:
+        pdf = check_source(manifest)
+        refiner = ocr_refine.get_refiner(settings, req.refiner)
+        if req.region_bbox is not None:
+            return ocr_refine.refine_page_region(pdf, page_num, req.region_bbox, refiner)
+        prev = read_cached(root, manifest.primary_doc.sha256, page_num)
+        if not prev:
+            raise OcrError("请先对当前页运行第一阶段本地识别。")
+        if prev.revision != req.expected:
+            raise RepairConflict("本页版本已变化，请刷新后重新核对。")
+        candidate, result = ocr_refine.refine_page_lines(
+            pdf, prev, req.line_indices or [], refiner, mode=req.mode,
+        )
+        if candidate is not None:
+            key, stored = archive_candidate(
+                root, manifest.primary_doc.sha256, page_num, req.expected, candidate,
+            )
+            result.candidate_key = key
+            result.record = stored
+        return result
+    except RepairConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OcrError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+        raise HTTPException(422, "裁片精读或存档失败，已有结果未替换。") from exc
+    finally:
+        engine_slot.release()
+
+
+class BatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["start", "pause", "resume", "retry"]
+    job_id: str | None = None
+    engine: Engine | None = None
+    language: str | None = None
+
+
+def get_jobs(request: Request) -> OcrJobs:
+    jobs = getattr(request.app.state, "ocr_jobs", None)
+    if not jobs:
+        raise HTTPException(409, "当前服务没有书库维护权限，请使用主服务。")
+    return jobs
+
+
+@router.get("/books/{book_id}/ocr-job")
+def status(book_id: str, jobs: OcrJobs = Depends(get_jobs)):
+    return jobs.status(book_id)
+
+
+@router.post("/books/{book_id}/ocr-job")
+def change(book_id: str, req: BatchRequest, jobs: OcrJobs = Depends(get_jobs)):
+    try:
+        return jobs.change(book_id, req.action, req.job_id, req.engine, req.language)
+    except RepairConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OcrError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, "无法读写当前书包或任务。") from exc

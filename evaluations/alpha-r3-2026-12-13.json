@@ -1,0 +1,229 @@
+{
+  "before": {
+    "seconds": 399.26,
+    "rss": {
+      "api_MiB": 433.8,
+      "engine_MiB": 107.6,
+      "combined_MiB": 540.8
+    },
+    "pages": 300,
+    "skipped": 0,
+    "failures": 0,
+    "low": 98,
+    "encoded_images": "c92ffb62af7c97f960acc532665ea2c3eb37acca37c6d7fdd94c725f02a62a12",
+    "line_data": "16aebe4b9432304a36c7b7513bf02b2570d1f646f03de76e7108ce57edfec13f"
+  },
+  "after": {
+    "seconds": 410.32,
+    "rss": {
+      "api_MiB": 235.8,
+      "engine_MiB": 107.8,
+      "combined_MiB": 342.4
+    },
+    "pages": 300,
+    "skipped": 0,
+    "failures": 0,
+    "low": 98,
+    "encoded_images": "c92ffb62af7c97f960acc532665ea2c3eb37acca37c6d7fdd94c725f02a62a12",
+    "line_data": "16aebe4b9432304a36c7b7513bf02b2570d1f646f03de76e7108ce57edfec13f"
+  },
+  "empty_shelf": {
+    "samples": {
+      "before": [
+        307,
+        326,
+        314,
+        294,
+        309,
+        320,
+        334
+      ],
+      "r3": [
+        217,
+        222,
+        211,
+        212,
+        208,
+        207,
+        220
+      ]
+    },
+    "browser": "159.0.8154.6"
+  },
+  "reading": [
+    {
+      "phase": "running",
+      "rate": 4,
+      "errors": [],
+      "ocrGets": 49,
+      "first": 1041,
+      "turns": {
+        "n": 14,
+        "p50": 40,
+        "p95": 57,
+        "max": 57
+      },
+      "layer": {
+        "n": 14,
+        "p50": 40,
+        "p95": 57,
+        "max": 57
+      },
+      "jumps": {
+        "n": 8,
+        "p50": 258,
+        "p95": 335,
+        "max": 335
+      },
+      "frameGap": {
+        "n": 334,
+        "p50": 17,
+        "p95": 82,
+        "max": 190
+      },
+      "over100": 12,
+      "peakTokens": 697,
+      "peakCanvases": 3,
+      "encoded": 0,
+      "search": {
+        "n": 5,
+        "p50": 20,
+        "p95": 34,
+        "max": 34
+      },
+      "state": [
+        "running",
+        "running"
+      ],
+      "pages": [
+        92,
+        98
+      ],
+      "width": 1200,
+      "height": 740,
+      "dpr": 1.25,
+      "heapMiB": 12
+    },
+    {
+      "phase": "paused",
+      "rate": 4,
+      "errors": [],
+      "ocrGets": 40,
+      "first": 973,
+      "turns": {
+        "n": 14,
+        "p50": 41,
+        "p95": 59,
+        "max": 59
+      },
+      "layer": {
+        "n": 14,
+        "p50": 42,
+        "p95": 59,
+        "max": 59
+      },
+      "jumps": {
+        "n": 8,
+        "p50": 234,
+        "p95": 322,
+        "max": 322
+      },
+      "frameGap": {
+        "n": 336,
+        "p50": 17,
+        "p95": 79,
+        "max": 182
+      },
+      "over100": 11,
+      "peakTokens": 697,
+      "peakCanvases": 3,
+      "encoded": 0,
+      "search": {
+        "n": 5,
+        "p50": 34,
+        "p95": 36,
+        "max": 36
+      },
+      "state": [
+        "paused",
+        "paused"
+      ],
+      "pages": [
+        99,
+        99
+      ],
+      "width": 1200,
+      "height": 740,
+      "dpr": 1.25,
+      "heapMiB": 73
+    },
+    {
+      "phase": "running",
+      "rate": 4,
+      "errors": [],
+      "ocrGets": 49,
+      "first": 966,
+      "turns": {
+        "n": 14,
+        "p50": 39,
+        "p95": 51,
+        "max": 51
+      },
+      "layer": {
+        "n": 14,
+        "p50": 39,
+        "p95": 51,
+        "max": 51
+      },
+      "jumps": {
+        "n": 8,
+        "p50": 252,
+        "p95": 325,
+        "max": 325
+      },
+      "frameGap": {
+        "n": 335,
+        "p50": 17,
+        "p95": 80,
+        "max": 183
+      },
+      "over100": 11,
+      "peakTokens": 697,
+      "peakCanvases": 3,
+      "encoded": 0,
+      "search": {
+        "n": 5,
+        "p50": 34,
+        "p95": 35,
+        "max": 35
+      },
+      "state": [
+        "running",
+        "running"
+      ],
+      "pages": [
+        100,
+        107
+      ],
+      "width": 1200,
+      "height": 740,
+      "dpr": 1.25,
+      "heapMiB": 12
+    }
+  ],
+  "shelf_assets_bytes": {
+    "before": 1441837,
+    "r3": 362490
+  },
+  "package": {
+    "sha256": "b87e2254529ad76b9b3919255751f0b14b015fdc8c0cb363143cf5200550c18d",
+    "files": 6439,
+    "size": 124916637
+  },
+  "platform": {
+    "os": "macOS 26.5.1",
+    "cpu": "M4 Pro",
+    "GiB": 24,
+    "tesseract": "5.5.3 eng"
+  }
+}
