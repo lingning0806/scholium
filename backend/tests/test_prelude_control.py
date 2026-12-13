@@ -118,3 +118,32 @@ def test_split_resume_uses_part_checkpoint(local, monkeypatch):
     assert len(calls) == 4
     card, = store.get_chapter_briefs(bid)
     assert (card.start_page, card.end_page) == (1, 3)
+
+
+def test_guide_prompt_uses_readable_markdown():
+    from app.pipelines.reading_modes import guide_instruction, qa_instruction
+
+    qa = qa_instruction("close", None)
+    assert "去掉标题、清单" in qa
+    for stage in ("article", "chapter", "reduce"):
+        prompt = guide_instruction(stage)
+        assert "去掉标题、清单" not in prompt
+        assert "分段" in prompt
+        assert "120-" in prompt
+
+
+def test_merge_chunk_drafts_preserves_paragraph_breaks():
+    from app.pipelines.prelude_pipeline import ChapterBriefDraft, _merge_chunk_drafts
+    from app.schemas.bookpack import TocDocument, TocNode
+
+    toc = TocDocument(nodes=[TocNode(node_id="ch-01", title="第一章", start_page=1, end_page=20)])
+    briefs = _merge_chunk_drafts(
+        {
+            "ch-01": [
+                ChapterBriefDraft(node_id="ch-01", title="第一章", start_page=1, end_page=10, core_thesis="前半核心转折。"),
+                ChapterBriefDraft(node_id="ch-01", title="第一章", start_page=11, end_page=20, core_thesis="后半回应论证。"),
+            ]
+        },
+        toc,
+    )
+    assert briefs[0].core_thesis == "前半核心转折。\n\n后半回应论证。"

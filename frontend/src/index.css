@@ -67,7 +67,26 @@ body,
 }
 
 .editorial-prose p {
-  margin: var(--guide-gap,12px) 0;
+  margin: var(--guide-gap, 14px) 0;
+}
+
+.editorial-prose > p:first-child {
+  margin-top: 0.25rem;
+}
+
+.editorial-prose > h2:first-child,
+.editorial-prose > h3:first-child {
+  margin-top: 0.25rem;
+}
+
+/* Soften inline evidence badges in long-form editorial/sidebar essays to avoid visual clutter. */
+.editorial-prose [data-evidence],
+.sidebar-prose [data-evidence] {
+  border-color: transparent !important;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  line-height: 1.15;
+  opacity: 0.9;
 }
 
 .editorial-prose ul,

@@ -390,11 +390,11 @@ async def _run_article_pipeline(
         + (f"{local_ref_packet}\n\n" if local_ref_packet else "")
         + "请严格输出 ArticleFullOutput JSON：\n"
         "1) `book_summary`（200字以内全文总纲）；\n"
-        "2) `chapter_briefs`（对应目录节的 core_thesis、argument_steps 3-5条、polemical_targets、key_terms、key_pages）；\n"
+        "2) `chapter_briefs`（对应目录节的 core_thesis（120-260字，1-2个短自然段并用空行分段）、argument_steps 3-5条、polemical_targets、key_terms、key_pages）；\n"
         "3) `glossary`（8-14个核心术语，含 original_term、language、standard_zh、book_specific_sense、first_page、key_pages、evidence_tier，优先遵守本地术语主库译名）；\n"
         "4) `citations`（最核心 3-8 条原典引文，含 raw_ref、normalized_key、author、work、mentioned_pages）；\n"
-        "5) `reading_map_md`（《通读脉络.md》：含全文论证弧线、逐节功能、跨节呼应，附 `[[p:N]]` 与来源标签）；\n"
-        "6) `context_memo_md`（《语境与研究备忘.md》：仅就有据可查的学术背景和阐释争议说明它们如何影响当前读法，善用上方本地工具书）。\n\n"
+        "5) `reading_map_md`（《通读脉络.md》：用 ## 分节、短自然段空行分段，含全文论证弧线、逐节功能、跨节呼应，附 `[[p:N]]` 与来源标签）；\n"
+        "6) `context_memo_md`（《语境与研究备忘.md》：用 ## 分节、短自然段空行分段，仅就有据可查的学术背景和阐释争议说明它们如何影响当前读法，善用上方本地工具书）。\n\n"
         f"正文内容：\n{full_text[:90000]}"
     )
 
@@ -532,7 +532,7 @@ async def _run_monograph_pipeline(
             f"书名：《{title}》\n"
             f"本批涵盖章节列表（briefs 数组必须逐一对应以下 node_id）：\n{chapters_outline}\n\n"
             f"请输出 ChapterBatchBriefOutput JSON（`briefs` 数组每项精确提炼该节的 node_id、title、start_page、end_page、"
-            f"core_thesis、argument_steps（2-5步）、polemical_targets、key_terms、key_pages）。\n\n"
+            f"core_thesis（精炼 120-260 字，1-2 个短自然段并用空行分段）、argument_steps（2-5步）、polemical_targets、key_terms、key_pages）。\n\n"
             f"本批原文：\n{batch.text_with_markers}"
         )
         # Split drafts are keyed by content, independent of selection or batch order.
@@ -609,8 +609,8 @@ async def _run_monograph_pipeline(
         f"开篇及章节关键页原文抽样：\n{intro_sample}\n\n{later}\n\n"
         f"请输出 ReduceGlobalOutput JSON：\n"
         f"1) `book_summary`：250字以内的全书总纲；\n"
-        f"2) `reading_map_md`：《通读脉络.md》完整 Markdown（含全书论证弧线、逐章功能、跨章呼应，附 `[[p:N]]`）；\n"
-        f"3) `context_memo_md`：《语境与研究备忘.md》完整 Markdown（仅就有据可查的学术背景和阐释争议说明它们如何影响当前读法）；\n"
+        f"2) `reading_map_md`：《通读脉络.md》完整 Markdown（用 ## 分节、每段约 120-240 字并用空行分段，含全书论证弧线、逐章功能、跨章呼应，附 `[[p:N]]`）；\n"
+        f"3) `context_memo_md`：《语境与研究备忘.md》完整 Markdown（用 ## 分节、每段约 120-240 字并用空行分段，仅就有据可查的学术背景和阐释争议说明它们如何影响当前读法）；\n"
         f"4) `glossary`：全书核心术语表（12-30条，含 first_page 与 book_specific_sense，优先采用上方本地术语主库译名）；\n"
         f"5) `citations`：全书高频原典引文索引。"
     )
@@ -668,7 +668,7 @@ def _merge_chunk_drafts(
                 title=clean_title,
                 start_page=min(d.start_page for d in drafts),
                 end_page=max(d.end_page for d in drafts),
-                core_thesis=" ".join(theses),
+                core_thesis="\n\n".join(t.strip() for t in theses if t.strip()),
                 argument_steps=all_steps[:10],
                 polemical_targets=all_targets[:8],
                 key_terms=all_terms[:10],

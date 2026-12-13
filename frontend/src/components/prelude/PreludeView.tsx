@@ -17,7 +17,16 @@ import { EditorialSelect } from "../common/EditorialControls";
 import { EvidenceBadge, PageAnchor, PageSources } from "../common/EvidenceBadge";
 import { ScholarlyMarkdown } from "../common/ScholarlyMarkdown";
 
-type PreludeTab = "reading_map" | "context_memo" | "glossary" | "citations";
+type PreludeTab = "reading_map" | "chapters" | "context_memo" | "glossary" | "citations";
+
+function stripInlineTagsForPreview(text: string): string {
+  return text
+    .replace(/\[\[p[:：]?\s*\d+\]\]|\[p[.:：]?\s*\d+\]|\[页\s*\d+\]/gi, "")
+    .replace(/\[(?:原书页码实证|原书实证(?:\s*p\.\d+)?|本地库原典实查|术语库命中|外部背景\/模型解释)\]/g, "")
+    .replace(/[#>*`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 interface ProgressState {
   stage: string;
@@ -65,7 +74,14 @@ export function PreludeView() {
 
   const bookId = manifest?.book_id;
   const [selection, setSelection] = useState<string[] | null>(null);
-  useEffect(() => setSelection(null), [bookId]);
+  const [expandedChapters, setExpandedChapters] = useState<Set<string>>(() => new Set());
+  const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
+  useEffect(() => {
+    setSelection(null);
+    setExpandedChapters(new Set());
+    setActiveChapterId(null);
+    setActiveTab("reading_map");
+  }, [bookId]);
   const isRunning =
     manifest?.prelude_state.status === "running" ||
     (streamProgress !== null &&
@@ -440,7 +456,7 @@ export function PreludeView() {
           <span role="status">{checkResult}</span>
         </div>}
         {hasGuide && <>
-        {/* 四页签切换 */}
+        {/* 五页签切换 */}
         <div
           className="border-b flex flex-wrap items-center gap-1"
           style={{ borderColor: "var(--border-hairline)" }}
@@ -448,12 +464,14 @@ export function PreludeView() {
           {(
             [
               ["reading_map", "通读脉络"],
+              ["chapters", `章节导读 (${prelude.chapter_briefs.length})`],
               ["context_memo", "语境与研究备忘"],
               ["glossary", `本书术语表 (${prelude.glossary.length})`],
               ["citations", `原典引文盘点 (${prelude.citations.length})`],
             ] as [PreludeTab, string][]
           ).filter(([key]) => key === activeTab || key === "reading_map" ||
-            (key === "context_memo" ? prelude.context_memo_md :
+            (key === "chapters" ? prelude.chapter_briefs.length > 0 :
+              key === "context_memo" ? prelude.context_memo_md :
               key === "glossary" ? prelude.glossary.length : prelude.citations.length)
           ).map(([tabKey, label]) => {
             const active = activeTab === tabKey;
@@ -462,7 +480,7 @@ export function PreludeView() {
                 key={tabKey}
                 type="button"
                 onClick={() => setActiveTab(tabKey)}
-                className="px-4 py-2.5 text-sm border-b-2 transition-colors cursor-pointer"
+                className="px-4 py-2.5 text-sm border-b-2 cursor-pointer"
                 style={{
                   borderBottomColor: active ? "var(--accent-gold)" : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -498,51 +516,304 @@ export function PreludeView() {
               )}
             </article>
 
-            {/* 结构侧栏（5栏）：章节路线图 + 高频术语速览 */}
-            <aside className="lg:col-span-4 space-y-4">
+            {/* 结构侧栏（4栏）：桌面端粘性定高独立滚动，不再撑长主文页面 */}
+            <aside className="lg:col-span-4 lg:sticky lg:top-16 space-y-4">
               <div
-                className="border p-4 space-y-3"
+                className="border p-4 flex flex-col lg:max-h-[calc(100vh-5.5rem)]"
                 style={{
                   borderColor: "var(--border-hairline)",
                   backgroundColor: "var(--bg-elevated)",
                 }}
               >
-                <h3 className="font-editorial text-base font-semibold border-b pb-2" style={{ borderColor: "var(--border-hairline)" }}>
-                  {prelude.chapter_briefs.length ? "章节导读" : "回到原文"}
-                </h3>
+                <div
+                  className="flex items-center justify-between gap-2 border-b pb-2 shrink-0"
+                  style={{ borderColor: "var(--border-hairline)" }}
+                >
+                  <h3 className="font-editorial text-base font-semibold">
+                    {prelude.chapter_briefs.length
+                      ? `章节导读 (${prelude.chapter_briefs.length})`
+                      : "回到原文"}
+                  </h3>
+                  {prelude.chapter_briefs.length > 3 && (
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allExpanded = prelude.chapter_briefs.every((b) =>
+                            expandedChapters.has(b.node_id)
+                          );
+                          setExpandedChapters(
+                            allExpanded
+                              ? new Set()
+                              : new Set(prelude.chapter_briefs.map((b) => b.node_id))
+                          );
+                        }}
+                        className="cursor-pointer hover:underline"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {prelude.chapter_briefs.every((b) => expandedChapters.has(b.node_id))
+                          ? "全部收起"
+                          : "展开全部"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("chapters")}
+                        className="cursor-pointer underline font-medium"
+                        style={{ color: "var(--accent-gold)" }}
+                      >
+                        全宽浏览
+                      </button>
+                    </div>
+                  )}
+                </div>
                 {prelude.chapter_briefs.length === 0 ? (
-                  <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  <p className="text-xs pt-3" style={{ color: "var(--text-muted)" }}>
                     点击导读里的页码，回到 PDF 核对原句。选中词语可查词，选中段落可写笔记。
                   </p>
                 ) : (
-                  <div className="space-y-3">
-                    {prelude.chapter_briefs.map((cb) => (
-                      <div
-                        key={cb.node_id}
-                        className="border-l-2 pl-3 space-y-1"
-                        style={{ borderLeftColor: "var(--accent-gold)" }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-editorial text-sm font-semibold">
-                            {cb.title}
-                          </span>
-                          <PageAnchor pageNum={cb.start_page} onJump={(p) => jumpToPage(p)} />
+                  <div className="space-y-3 overflow-y-auto pr-1 pt-3 min-h-0 flex-1">
+                    {prelude.chapter_briefs.map((cb) => {
+                      const compactDefault = prelude.chapter_briefs.length > 3;
+                      const isExpanded = !compactDefault || expandedChapters.has(cb.node_id);
+                      const toggleCard = () => {
+                        setExpandedChapters((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(cb.node_id)) next.delete(cb.node_id);
+                          else next.add(cb.node_id);
+                          return next;
+                        });
+                      };
+                      return (
+                        <div
+                          key={cb.node_id}
+                          className="border-l-2 pl-3 space-y-1.5"
+                          style={{ borderLeftColor: "var(--accent-gold)" }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-editorial text-sm font-semibold min-w-0 break-words">
+                              {cb.title}
+                            </span>
+                            <PageAnchor pageNum={cb.start_page} onJump={(p) => jumpToPage(p)} />
+                          </div>
+                          {isExpanded ? (
+                            <>
+                              <ScholarlyMarkdown
+                                content={cb.core_thesis}
+                                variant="sidebar"
+                                onJumpPage={jumpFromEssay}
+                              />
+                              {cb.argument_steps.length > 0 && (
+                                <details className="text-xs">
+                                  <summary className="cursor-pointer text-[var(--accent-gold)]">
+                                    展开论证与回读问题
+                                  </summary>
+                                  {cb.argument_steps.map((step, i) => (
+                                    <ScholarlyMarkdown
+                                      key={i}
+                                      content={step}
+                                      variant="sidebar"
+                                      onJumpPage={jumpFromEssay}
+                                    />
+                                  ))}
+                                </details>
+                              )}
+                              {compactDefault && (
+                                <button
+                                  type="button"
+                                  onClick={toggleCard}
+                                  className="text-xs cursor-pointer hover:underline"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  收起
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <div className="space-y-1">
+                              <p
+                                className="text-xs leading-relaxed line-clamp-3"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {stripInlineTagsForPreview(cb.core_thesis)}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={toggleCard}
+                                className="text-xs cursor-pointer hover:underline"
+                                style={{ color: "var(--accent-gold)" }}
+                              >
+                                展开详情
+                              </button>
+                            </div>
+                          )}
                         </div>
-                        <ScholarlyMarkdown content={cb.core_thesis} variant="sidebar" onJumpPage={jumpFromEssay} />
-                        {cb.argument_steps.length > 0 && (
-                          <details className="text-xs">
-                            <summary className="cursor-pointer text-[var(--accent-gold)]">展开论证与回读问题</summary>
-                            {cb.argument_steps.map((step, i) => <ScholarlyMarkdown key={i}
-                              content={step} variant="sidebar" onJumpPage={jumpFromEssay} />)}
-                          </details>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
 
             </aside>
+          </div>
+        ) : null}
+
+        {activeTab === "chapters" ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <aside
+              className="lg:col-span-3 border p-3 max-h-40 lg:sticky lg:top-16 lg:max-h-[calc(100vh-5.5rem)] flex flex-col"
+              style={{
+                borderColor: "var(--border-hairline)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              <h3
+                className="font-editorial text-sm font-semibold border-b pb-2 shrink-0"
+                style={{ borderColor: "var(--border-hairline)" }}
+              >
+                章节目录 ({prelude.chapter_briefs.length})
+              </h3>
+              <nav className="overflow-y-auto pt-2 space-y-1 text-xs min-h-0 flex-1">
+                {prelude.chapter_briefs.map((cb) => {
+                  const selected = activeChapterId === cb.node_id;
+                  return (
+                    <button
+                      key={cb.node_id}
+                      type="button"
+                      onClick={() => {
+                        setActiveChapterId(cb.node_id);
+                        document
+                          .getElementById(`prelude-chapter-${cb.node_id}`)
+                          ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }}
+                      className="w-full text-left px-2 py-1.5 rounded-[2px] cursor-pointer flex items-baseline justify-between gap-2 transition-colors hover:bg-[var(--bg-surface)]"
+                      style={{
+                        backgroundColor: selected ? "var(--accent-gold-soft)" : undefined,
+                        color: selected ? "var(--text-primary)" : "var(--text-secondary)",
+                        fontWeight: selected ? 600 : 400,
+                      }}
+                    >
+                      <span className="min-w-0 truncate">{cb.title}</span>
+                      <span className="font-index text-[10.5px] shrink-0">
+                        p.{cb.start_page}
+                        {cb.end_page > cb.start_page ? `–${cb.end_page}` : ""}
+                      </span>
+                    </button>
+                  );
+                })}
+              </nav>
+            </aside>
+
+            <div className="lg:col-span-9 space-y-4">
+              {prelude.chapter_briefs.length === 0 ? (
+                <div
+                  className="border p-10 text-center text-sm"
+                  style={{
+                    borderColor: "var(--border-hairline)",
+                    backgroundColor: "var(--bg-elevated)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  暂无章节导读。
+                </div>
+              ) : (
+                prelude.chapter_briefs.map((cb) => (
+                  <section
+                    key={cb.node_id}
+                    id={`prelude-chapter-${cb.node_id}`}
+                    className="scroll-mt-20 border p-5 space-y-3"
+                    style={{
+                      borderColor: "var(--border-hairline)",
+                      backgroundColor: "var(--bg-elevated)",
+                    }}
+                  >
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5"
+                      style={{ borderColor: "var(--border-hairline)" }}
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <h3 className="font-editorial text-lg font-semibold break-words">
+                          {cb.title}
+                        </h3>
+                        <p className="font-index text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          第 {cb.start_page}
+                          {cb.end_page > cb.start_page ? `–${cb.end_page}` : ""} 页
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <PageAnchor pageNum={cb.start_page} onJump={(p) => jumpToPage(p)} />
+                        {cb.key_pages
+                          .filter((pg) => pg !== cb.start_page)
+                          .slice(0, 4)
+                          .map((pg) => (
+                            <PageAnchor key={pg} pageNum={pg} onJump={(p) => jumpToPage(p)} />
+                          ))}
+                      </div>
+                    </div>
+
+                    <ScholarlyMarkdown
+                      content={cb.core_thesis}
+                      variant="editorial"
+                      onJumpPage={jumpFromEssay}
+                    />
+
+                    {cb.argument_steps.length > 0 && (
+                      <div
+                        className="border-t pt-3 space-y-1.5"
+                        style={{ borderColor: "var(--border-hairline)" }}
+                      >
+                        <div className="text-xs font-semibold" style={{ color: "var(--accent-gold)" }}>
+                          论证推进与回读问题
+                        </div>
+                        <ol className="list-decimal pl-5 space-y-1.5 text-sm">
+                          {cb.argument_steps.map((step, i) => (
+                            <li key={i}>
+                              <ScholarlyMarkdown
+                                content={step}
+                                variant="sidebar"
+                                onJumpPage={jumpFromEssay}
+                              />
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    )}
+
+                    {(cb.polemical_targets.length > 0 || cb.key_terms.length > 0) && (
+                      <div
+                        className="border-t pt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs"
+                        style={{
+                          borderColor: "var(--border-hairline)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {cb.polemical_targets.length > 0 && (
+                          <span>
+                            <strong style={{ color: "var(--text-primary)" }}>交锋对象：</strong>
+                            {cb.polemical_targets.join("、")}
+                          </span>
+                        )}
+                        {cb.key_terms.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {cb.key_terms.map((term) => (
+                              <span
+                                key={term}
+                                className="font-term text-[11px] border px-1.5 py-0.5 rounded-[2px]"
+                                style={{
+                                  borderColor: "var(--border-hairline)",
+                                  backgroundColor: "var(--bg-surface)",
+                                }}
+                              >
+                                {term}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                ))
+              )}
+            </div>
           </div>
         ) : null}
 

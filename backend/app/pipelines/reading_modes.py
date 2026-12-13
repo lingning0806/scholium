@@ -67,6 +67,13 @@ COMMON = (
     "只依据选段时，不将篇外学说、后文答案或设想的动机写成作者在这里的结论。"
 )
 
+GUIDE_COMMON = (
+    "只依据提供的文本与材料，尊重篇幅和材料范围。去掉寒暄和总结套话，保持自然可读的 Markdown 排版与分段换行。"
+    "句中用【原文】指作者明说，用【解释】注明谁在重构，用【推断】标出补入的前提或假说。"
+    "这些是行内标记，不是三栏模板。证据不足时写“待核实”并说缺什么。"
+    "只依据选段时，不将篇外学说、后文答案或设想的动机写成作者在这里的结论。"
+)
+
 
 def source_rules(*, terms: bool, library: bool) -> str:
     rules = [
@@ -157,13 +164,25 @@ def qa_instruction(mode: ReadingMode, previous: ReadingMode | None) -> str:
 
 def guide_instruction(stage: str) -> str:
     target = {
-        "article": "论文的 reading_map_md 要带读者经历核心论题的形成。逐节微导读说明转折的必要性，末步给出具体回读问题。",
-        "chapter": "把章内难题和转折写入 core_thesis；argument_steps 用原有数组逐步推进，末步给出回读问题。",
-        "reduce": "reading_map_md 应沿同一难题贯穿章节，交代后章怎样回应前章的遗留问题。"
-                  "微导读是二次概括，未见原句不要当成直接引语。",
+        "article": (
+            "论文的 reading_map_md 要带读者经历核心论题的形成；"
+            "reading_map_md 与 context_memo_md 用清晰的二级标题（##）划分阶段或维度，"
+            "每个自然段控制在约 120-240 字并用空行分段，必要时用短列表或引用块突出关键转折。"
+            "逐节微导读说明转折的必要性，末步给出具体回读问题。"
+        ),
+        "chapter": (
+            "把章内核心难题和关键转折精炼写入 core_thesis（120-260 字，1-2 个短自然段并用空行分段，"
+            "避免把全章细节都塞进 core_thesis）；逐步推进写入 argument_steps 数组，末步给出回读问题。"
+        ),
+        "reduce": (
+            "reading_map_md 应沿同一难题贯穿章节，交代后章怎样回应前章的遗留问题；"
+            "reading_map_md 与 context_memo_md 用清晰的二级标题（##）划分阶段或维度，"
+            "每个自然段控制在约 120-240 字并用空行分段，必要时用短列表或引用块突出跨章呼应与关键转折。"
+            "微导读是二次概括，未见原句不要当成直接引语。"
+        ),
     }[stage]
     return (
-        "\n本轮阅读模式：导读。" + COMMON + GUIDE + target
+        "\n本轮阅读模式：导读。" + GUIDE_COMMON + GUIDE + target
         + "仅在既定 JSON 字段内写作，不加外层模式标签或新字段。"
         "直接引语请用「原文短语」[[p:N]]，意译只标页码。不足以确认的语境线索明确标为待核实。"
     )

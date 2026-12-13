@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { EvidenceTier } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "./EvidenceBadge";
+import { formatDisplayMarkdown } from "./markdownFormat";
 
 const TOKEN_RE =
   /(\[\[p:\d+\]\]|\[原书页码实证\]|\[原书实证(?:\s*p\.\d+)?\]|\[本地库原典实查\]|\[术语库命中\]|\[外部背景\/模型解释\])/g;
@@ -101,6 +102,7 @@ export function ScholarlyMarkdown({
       : variant === "sidebar"
         ? "sidebar-prose"
         : "qa-prose";
+  const displayContent = formatDisplayMarkdown(content);
   return (
     <div className={cls}>
       <ReactMarkdown
@@ -125,7 +127,7 @@ export function ScholarlyMarkdown({
           h3: ({ children }) => <h3>{renderWithScholarlyNodes(children, onJumpPage)}</h3>,
         }}
       >
-        {content}
+        {displayContent}
       </ReactMarkdown>
     </div>
   );
