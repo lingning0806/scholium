@@ -55,6 +55,7 @@ def build_chapter_chunks(
     pages_doc: PagesDocument,
     max_chunk_tokens: int = 15000,
     max_chunk_bytes: int = 130_000,
+    selected_node_ids: list[str] | None = None,
 ) -> list[ChapterChunk]:
     """按一级目录节点切分章节；超大章自动按页边界拆分为多块，保留 [PAGE N] 标记。"""
     pages_by_num = {p.page_num: p for p in pages_doc.pages}
@@ -69,7 +70,10 @@ def build_chapter_chunks(
     ]
 
     chunks: list[ChapterChunk] = []
+    selected = set(selected_node_ids or [])
     for node in top_nodes:
+        if selected and node.node_id not in selected:
+            continue
         node_pages = [
             pages_by_num[n]
             for n in range(node.start_page, min(node.end_page, pages_doc.page_count) + 1)
@@ -131,6 +135,8 @@ def build_chapter_chunks(
                     est_tokens=estimate_tokens(joined),
                 )
             )
+    if selected and not chunks:
+        raise ValueError("所选章节没有匹配的一级目录或有效正文页")
     return chunks
 
 
@@ -141,6 +147,7 @@ def build_monograph_batches(
     max_batch_tokens: int = 15_000,
     max_batch_bytes: int = 120_000,
     max_chapters_per_batch: int = 6,
+    selected_node_ids: list[str] | None = None,
 ) -> list[ChapterBatch]:
     """将相邻短小章节自动合并成批（超长章节自动拆批），兼顾导读速度与跨节连贯性。"""
     chunks = build_chapter_chunks(
@@ -148,6 +155,7 @@ def build_monograph_batches(
         pages_doc,
         max_chunk_tokens=max_batch_tokens,
         max_chunk_bytes=max_batch_bytes,
+        selected_node_ids=selected_node_ids,
     )
     if not chunks:
         return []
@@ -204,7 +212,7 @@ def build_monograph_batches(
             or len(cur_nodes) >= max_chapters_per_batch
         )
         # 已被拆片的超大章（含 #part）独立成批
-        is_split_part = "#" in ch.chunk_id
+        is_split_part = "#part" in ch.chunk_id
         if would_exceed or (bool(cur_parts) and is_split_part):
             _flush(len(batches) + 1)
             cur_nodes = []
@@ -223,6 +231,7 @@ def build_monograph_batches(
 
         if is_split_part:
             _flush(len(batches) + 1)
+            batches[-1].batch_id = ch.chunk_id
             cur_nodes = []
             cur_parts = []
             cur_tokens = 0

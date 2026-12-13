@@ -8,6 +8,9 @@ import stat
 import tempfile
 import time
 import zipfile
+import zlib
+from threading import Lock
+from pathlib import PureWindowsPath
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar
@@ -87,6 +90,34 @@ def atomic_write_json(target: Path, data: object) -> None:
         payload = data
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     atomic_write_text(target, text)
+
+
+ZIP_LIMIT = 200 * 1024 * 1024
+# Serialize publication of both PDF imports and restored packs in the desktop server.
+IMPORT_LOCK = Lock()
+
+
+def validate_book_id(book_id: str) -> None:
+    if not re.fullmatch(r"[\w-][\w.-]*", book_id) or ".." in book_id:
+        raise ValueError("非法书包 ID")
+
+
+def _member_parts(info: zipfile.ZipInfo) -> list[str]:
+    name = info.orig_filename
+    parts = name.removesuffix("/").split("/")
+    kind = stat.S_IFMT(info.external_attr >> 16)
+    if (name != info.filename or "\\" in name or ":" in name
+            or any(not part or part.casefold() == ".env" or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+                   or any(ord(c) < 32 for c in part) for part in parts)
+            or kind not in (0, stat.S_IFDIR if info.is_dir() else stat.S_IFREG)
+            or info.external_attr & 0x400 or info.flag_bits & 1
+            or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            or not parts[0].endswith(".bookpack") or (len(parts) == 1 and not info.is_dir())):
+        raise ValueError("书包 ZIP 含非法路径、链接、特殊文件或不支持的格式")
+    validate_book_id(parts[0].removesuffix(".bookpack"))
+    if any(p.casefold().endswith(".pdf") or p.casefold() == "ai_config.json" for p in parts):
+        raise ValueError("书包 ZIP 禁止包含 PDF 或 ai_config.json")
+    return parts
 
 
 class BackupConflict(Exception):
@@ -177,11 +208,12 @@ class PackStore:
             raise FileNotFoundError(f"未找到伴生包: {book_id}")
         return BookManifest.model_validate_json(path.read_text(encoding="utf-8"))
 
-    def save_manifest(self, manifest: BookManifest) -> None:
+    def save_manifest(self, manifest: BookManifest, *, update_index: bool = True) -> None:
         manifest.updated_at = utc_now_iso()
         pdir = self.ensure_pack_layout(manifest.book_id)
         atomic_write_json(pdir / "manifest.json", manifest)
-        self.rebuild_index()
+        if update_index:
+            self.rebuild_index()
 
     def delete_pack(self, book_id: str) -> None:
         """仅删除 .bookpack/ 目录，严禁触碰原始 PDF 文件。"""
@@ -342,6 +374,9 @@ class PackStore:
         return PreludeBundle(
             ocr_sources=manifest.prelude_state.ocr_sources,
             book_id=book_id,
+            **manifest.prelude_state.model_dump(include={
+                "scope", "covered_node_ids", "selected_node_ids", "completed_batches", "total_batches"
+            }),
             status=manifest.prelude_state.status,
             profile_used=manifest.prelude_state.profile_used,
             reading_map_md=rm_path.read_text(encoding="utf-8") if rm_path.is_file() else "",
@@ -396,16 +431,105 @@ class PackStore:
         atomic_write_json(pdir / "workspace" / "highlights.json", items)
 
     def export_pack_zip(self, book_id: str, dest_zip: Path) -> Path:
-        pdir = self.pack_dir(book_id)
-        before = _snapshot(pdir)
-        if pdir / "manifest.json" not in before:
-            raise FileNotFoundError("未找到书包清单")
-        if self.get_manifest(book_id).book_id != book_id:
-            raise BackupConflict("书包清单与目录不符，请先核对书目。")
+        return self.export_packs_zip([book_id], dest_zip)
+
+    def export_packs_zip(self, book_ids: list[str], dest_zip: Path) -> Path:
+        snapshots = {}
+        for book_id in book_ids:
+            pdir = self.pack_dir(book_id)
+            snapshots[pdir] = _snapshot(pdir)
+            if pdir / "manifest.json" not in snapshots[pdir]:
+                raise FileNotFoundError("未找到书包清单")
+            if self.get_manifest(book_id).book_id != book_id:
+                raise BackupConflict("书包清单与目录不符，请先核对书目。")
         dest_zip.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
-            for path in sorted(before):
-                zf.write(path, f"{pdir.name}/{path.relative_to(pdir).as_posix()}")
-        if before != _snapshot(pdir):
+            for pdir, before in snapshots.items():
+                for path in sorted(before):
+                    zf.write(path, path.relative_to(self.root).as_posix())
+        if any(before != _snapshot(root) for root, before in snapshots.items()):
             raise BackupConflict("备份期间书包内容有变化，请等保存或识别完成后重试。")
         return dest_zip
+
+    def import_pack_zip(self, zip_path: Path) -> list[LibraryBookItem]:
+        if zip_path.stat().st_size > ZIP_LIMIT:
+            raise ValueError("书包 ZIP 超过 200 MB")
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.root, prefix=".restore-") as temp:
+            stage = PackStore(self.settings.model_copy(update={"data_dir": Path(temp)}))
+            try:
+                with zipfile.ZipFile(zip_path) as archive:
+                    members = archive.infolist()
+                    if not 1 <= len(members) <= 5000 or sum(m.file_size for m in members) > ZIP_LIMIT:
+                        raise ValueError("书包为空或超过 5000 个文件、200 MB 解压限制")
+                    paths = [_member_parts(m) for m in members]
+                    seen = set()
+                    remaining = ZIP_LIMIT
+                    for info, parts in zip(members, paths):
+                        key = info.filename.casefold()
+                        if key in seen:
+                            raise ValueError("书包 ZIP 含重复路径")
+                        seen.add(key)
+                        path = stage.root.joinpath(*parts)
+                        if info.is_dir():
+                            path.mkdir(parents=True, exist_ok=True)
+                            continue
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        with archive.open(info) as src, path.open("xb") as dest:
+                            while block := src.read(65536):
+                                remaining -= len(block)
+                                if remaining < 0:
+                                    raise ValueError("解压超过 200 MB")
+                                dest.write(block)
+            except (zipfile.BadZipFile, zlib.error, RuntimeError, OSError, EOFError, UnicodeError, OverflowError) as exc:
+                raise ValueError("书包 ZIP 损坏或路径无效") from exc
+
+            incoming = {}
+            try:
+                for folder in stage.root.iterdir():
+                    bid = folder.name.removesuffix(".bookpack")
+                    manifest = stage.get_manifest(bid)
+                    if manifest.book_id != bid:
+                        raise ValueError("清单与目录不符")
+                    for doc in (manifest.primary_doc, manifest.companion_doc):
+                        if doc and (not doc.abs_path.lower().endswith(".pdf")
+                                    or doc.abs_path.startswith(("//", "\\")) or "\x00" in doc.abs_path):
+                            raise ValueError("原件路径非法")
+                    reading = stage.get_reading_state(bid)
+                    if not 1 <= reading.last_page <= max(1, manifest.primary_doc.page_count) or not 0 < reading.zoom < float("inf"):
+                        raise ValueError("阅读进度不合法")
+                    if (folder / "primary/pages.json").exists():
+                        stage.get_pages(bid)
+                    incoming[bid] = manifest.primary_doc.sha256.casefold()
+            except (OSError, ValueError, ProgressBlocked) as exc:
+                raise ValueError("书包清单、原件路径、阅读进度或逐页文本无效") from exc
+
+            with IMPORT_LOCK:
+                fingerprints = set()
+                names = set()
+                for folder in self.root.glob("*.bookpack"):
+                    if folder.name.removesuffix(".bookpack") in incoming:
+                        raise BackupConflict("书架中已存在同名或同指纹书包，未覆盖现有数据")
+                    names.add(folder.name.casefold())
+                    try:
+                        current = self.get_manifest(folder.name.removesuffix(".bookpack"))
+                    except (OSError, ValueError) as exc:
+                        raise BackupConflict("无法核对已有书包指纹，未覆盖现有数据") from exc
+                    fingerprints.add(current.primary_doc.sha256.casefold())
+                for bid, digest in incoming.items():
+                    target = self.pack_dir(bid)
+                    if target.name.casefold() in names or digest in fingerprints or os.path.lexists(target):
+                        raise BackupConflict("书架中已存在同名或同指纹书包，未覆盖现有数据")
+                    fingerprints.add(digest)
+                    names.add(target.name.casefold())
+                moved = []
+                try:
+                    for bid in incoming:
+                        stage.pack_dir(bid).rename(self.pack_dir(bid))
+                        moved.append(bid)
+                    self.rebuild_index()
+                except Exception:
+                    for bid in reversed(moved):
+                        self.pack_dir(bid).rename(stage.pack_dir(bid))
+                    raise
+                return [item for item in self.list_books() if item.book_id in incoming]

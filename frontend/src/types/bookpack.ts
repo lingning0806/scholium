@@ -38,8 +38,8 @@ export interface BookManifest {
     strategy?: string | null;
     updated_at?: string | null;
   };
-  prelude_state: {
-    status: "idle" | "running" | "ready" | "error";
+  prelude_state: PreludeCoverage & {
+    status: "idle" | "running" | "paused" | "ready" | "error";
     profile_used?: "article" | "monograph" | null;
     provider?: string | null;
     model?: string | null;
@@ -59,7 +59,7 @@ export interface LibraryBookItem {
   language: string;
   page_count: number;
   profile: "auto" | "article" | "monograph";
-  prelude_status: "idle" | "running" | "ready" | "error";
+  prelude_status: "idle" | "running" | "paused" | "ready" | "error";
   prelude_profile_used?: "article" | "monograph" | null;
   last_page: number;
   source_abs_path: string;
@@ -147,11 +147,19 @@ export interface CitationEntry {
   evidence_tier: EvidenceTier;
 }
 
-export interface PreludeBundle {
+interface PreludeCoverage {
+  scope?: "full" | "partial";
+  covered_node_ids?: string[];
+  selected_node_ids?: string[];
+  completed_batches?: number;
+  total_batches?: number;
+}
+
+export interface PreludeBundle extends PreludeCoverage {
   ocr_sources?: Record<number, OcrSource>;
   stale_ocr?: number[];
   book_id: string;
-  status: "idle" | "running" | "ready" | "error";
+  status: "idle" | "running" | "paused" | "ready" | "error";
   profile_used?: "article" | "monograph" | null;
   reading_map_md: string;
   context_memo_md: string;

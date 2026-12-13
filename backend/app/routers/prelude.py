@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
+from app.ingest.chunker import build_chapter_chunks
 from app.llm.router import resolve_provider
 from app.pipelines.ocr_book import reading_copy
 from app.pipelines.page_repair import RepairConflict, check_source
@@ -27,9 +28,51 @@ class _PreludeJob:
     events: list[PreludeProgressEvent] = field(default_factory=list)
     subscribers: list[asyncio.Queue] = field(default_factory=list)
     finished: bool = False
+    pause_requested: bool = False
+    immediate_stop: bool = False
+
+    def publish(self, event: PreludeProgressEvent):
+        self.events.append(event)
+        for queue in self.subscribers:
+            queue.put_nowait(event)
 
 
 _PRELUDE_JOBS: dict[str, _PreludeJob] = {}
+
+
+def is_running(book_id: str) -> bool:
+    job = _PRELUDE_JOBS.get(book_id)
+    return job is not None and not job.task.done()
+
+
+def visible_status(book_id: str, status: str) -> str:
+    if status == "running" and not is_running(book_id):
+        return "paused"
+    return status
+
+
+class PauseRequest(BaseModel):
+    immediate: bool = False
+
+
+@router.post("/{book_id}/prelude/pause")
+async def pause_prelude(book_id: str, req: PauseRequest):
+    job = _PRELUDE_JOBS.get(book_id)
+    if not job or job.task.done():
+        raise HTTPException(409, "当前没有正在生成的导读")
+    job.pause_requested = True
+    if req.immediate:
+        job.immediate_stop = True
+        job.task.cancel()
+        try:
+            await job.task
+        except asyncio.CancelledError:
+            pass
+    else:
+        last = job.events[-1] if job.events else PreludeProgressEvent("", "", 0)
+        job.publish(PreludeProgressEvent("pausing", "本批完成后将暂停（当前已落盘章节将保留）…",
+                                        last.progress, last.completed_chapters, last.total_chapters))
+    return {"stage": "paused" if req.immediate else "pausing"}
 
 
 def get_store(settings: Settings = Depends(get_settings)) -> PackStore:
@@ -40,6 +83,7 @@ class GeneratePreludeRequest(BaseModel):
     profile: Literal["auto", "article", "monograph"] | None = None
     provider: str | None = None
     model: str | None = None
+    chapter_node_ids: list[str] | None = None
     force: bool = False
     include_ocr: bool = False
     reviewed_only: bool = False
@@ -49,6 +93,7 @@ class GeneratePreludeRequest(BaseModel):
 def get_prelude(book_id: str, store: PackStore = Depends(get_store)) -> PreludeBundle:
     try:
         bundle = store.get_prelude_bundle(book_id)
+        bundle.status = visible_status(book_id, bundle.status)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -73,15 +118,22 @@ async def generate_prelude(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    state = manifest.prelude_state
+    if visible_status(book_id, state.status) == "paused" and not req.force:
+        if req.chapter_node_ids is None:
+            req.chapter_node_ids = state.selected_node_ids or None
+        if req.profile is None:
+            req.profile = state.profile_used
+
     if not manifest.primary_doc.has_text_layer and not req.include_ocr:
         raise HTTPException(409, "扫描件没有可用于导读的原文，请在精读台按页识别。")
 
-    existing_job = _PRELUDE_JOBS.get(book_id)
-    if existing_job is not None and not existing_job.task.done():
+    if is_running(book_id):
         return {"started": False, "already_running": True, "book_id": book_id}
 
     if (
-        not req.force
+        not req.chapter_node_ids
+        and not req.force
         and manifest.prelude_state.status == "ready"
         and req.profile is None
     ):
@@ -104,16 +156,21 @@ async def generate_prelude(
 
     # Resolve before starting a background job or changing an existing prelude.
     try:
+        if req.chapter_node_ids:
+            build_chapter_chunks(store.get_toc(book_id), snapshot[0] if snapshot else store.get_pages(book_id),
+                                 selected_node_ids=req.chapter_node_ids)
         provider = resolve_provider(settings, "prelude", req.provider, req.model)
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(422, str(exc)) from exc
 
-    job = _PreludeJob(task=asyncio.create_task(asyncio.sleep(0)))  # placeholder replaced below
-
+    if is_running(book_id):
+        return {"started": False, "already_running": True, "book_id": book_id}
     async def on_progress(ev: PreludeProgressEvent) -> None:
-        job.events.append(ev)
-        for q in list(job.subscribers):
-            await q.put(ev)
+        job.publish(ev)
+        if ev.stage in ("map", "reduce", "verify"):
+            await asyncio.sleep(0)
+            if job.pause_requested:
+                raise asyncio.CancelledError
 
     async def runner() -> None:
         try:
@@ -124,6 +181,7 @@ async def generate_prelude(
                 profile_override=req.profile,
                 provider=provider,
                 force=req.force,
+                chapter_node_ids=req.chapter_node_ids,
                 on_progress=on_progress,
                 snapshot=snapshot,
             )
@@ -132,9 +190,9 @@ async def generate_prelude(
             for q in list(job.subscribers):
                 await q.put(None)
 
-    job.task.cancel()
-    job.task = asyncio.create_task(runner())
+    job = _PreludeJob(task=asyncio.create_task(runner()))
     _PRELUDE_JOBS[book_id] = job
+    await asyncio.sleep(0)  # Enter the runner before accepting cancellation.
     return {"started": True, "book_id": book_id}
 
 
@@ -150,15 +208,17 @@ async def stream_prelude_progress(
 
     async def event_generator():
         job = _PRELUDE_JOBS.get(book_id)
-        if job is None:
+        if job is None or (job.task.done() and manifest.prelude_state.status == "running"):
+            manifest.prelude_state.status = visible_status(book_id, manifest.prelude_state.status)
             payload = {
                 "stage": "done" if manifest.prelude_state.status == "ready" else manifest.prelude_state.status,
                 "message": "导读已就绪"
                 if manifest.prelude_state.status == "ready"
+                else "导读已暂停" if manifest.prelude_state.status == "paused"
                 else (manifest.prelude_state.error_message or "尚未启动导读生成"),
                 "progress": 1.0 if manifest.prelude_state.status == "ready" else 0.0,
-                "completed_chapters": 0,
-                "total_chapters": 0,
+                "completed_chapters": manifest.prelude_state.completed_batches,
+                "total_chapters": manifest.prelude_state.total_batches,
             }
             yield f"event: progress\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
             return

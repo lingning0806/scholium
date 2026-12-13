@@ -100,7 +100,12 @@ class PreludeBundle(BaseModel):
     """前置导读完整聚合响应。"""
 
     book_id: str
-    status: Literal["idle", "running", "ready", "error"]
+    scope: Literal["full", "partial"] = "full"
+    covered_node_ids: list[str] = Field(default_factory=list)
+    selected_node_ids: list[str] = Field(default_factory=list)
+    completed_batches: int = 0
+    total_batches: int = 0
+    status: Literal["idle", "running", "paused", "ready", "error"]
     profile_used: Literal["article", "monograph"] | None = None
     reading_map_md: str = ""
     context_memo_md: str = ""

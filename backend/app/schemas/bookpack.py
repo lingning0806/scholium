@@ -58,7 +58,12 @@ class OcrSource(BaseModel):
 
 class PreludeState(BaseModel):
     ocr_sources: dict[int, OcrSource] = Field(default_factory=dict)
-    status: Literal["idle", "running", "ready", "error"] = "idle"
+    scope: Literal["full", "partial"] = "full"
+    covered_node_ids: list[str] = Field(default_factory=list)
+    selected_node_ids: list[str] = Field(default_factory=list)
+    completed_batches: int = 0
+    total_batches: int = 0
+    status: Literal["idle", "running", "paused", "ready", "error"] = "idle"
     profile_used: Literal["article", "monograph"] | None = None
     provider: str | None = None
     model: str | None = None
@@ -94,7 +99,7 @@ class LibraryBookItem(BaseModel):
     language: str
     page_count: int
     profile: Literal["auto", "article", "monograph"]
-    prelude_status: Literal["idle", "running", "ready", "error"]
+    prelude_status: Literal["idle", "running", "paused", "ready", "error"]
     prelude_profile_used: Literal["article", "monograph"] | None = None
     last_page: int = 1
     progress_blocked: bool = False

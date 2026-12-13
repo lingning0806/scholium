@@ -11,19 +11,20 @@ import { EditorialCheckbox, EditorialSelect } from "../common/EditorialControls"
 
 const STATUS_LABELS: Record<LibraryBookItem["prelude_status"], string> = {
   idle: "待生成导读",
+  paused: "已暂停",
   running: "导读生成中",
   ready: "导读就绪",
   error: "生成异常",
 };
 
-function PackBackup({ bookId }: { bookId: string }) {
+function PackBackup({ bookId, ids }: { bookId?: string; ids?: string[] }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function download() {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch(api.exportPackUrl(bookId), { cache: "no-store" });
+      const response = ids ? await api.exportPacks(ids) : await fetch(api.exportPackUrl(bookId!), { cache: "no-store" });
       if (!response.ok || !response.headers.get("Content-Type")?.startsWith("application/zip")) {
         const problem = await response.json().catch(() => null);
         setError(problem?.detail || "未能生成书包备份，请检查本地服务。");
@@ -31,7 +32,7 @@ function PackBackup({ bookId }: { bookId: string }) {
       }
       const a = document.createElement("a");
       a.href = URL.createObjectURL(await response.blob());
-      a.download = bookId + ".bookpack.zip";
+      a.download = ids ? "scholium-bookpacks-backup.zip" : bookId + ".bookpack.zip";
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30000);
     } catch {
@@ -41,9 +42,9 @@ function PackBackup({ bookId }: { bookId: string }) {
     }
   }
   return <>
-    <button type="button" disabled={busy} onClick={download}
-      className="inline-flex gap-1 items-center underline cursor-pointer">
-      <Download size={14}/>{busy ? "正在备份…" : "导出书包备份"}
+    <button type="button" disabled={busy || (!!ids && (!ids.length || ids.length > 50))} onClick={download}
+      className="inline-flex gap-1 items-center underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+      <Download size={14}/>{busy ? "正在备份…" : ids ? "批量导出备份" : "导出书包备份"}
     </button>
     <div className="basis-full order-last leading-relaxed">
       <p>书包 ZIP 含本机原件路径、已提取的正文、问答和批注，请妥善保管。</p>
@@ -207,6 +208,60 @@ export function LibraryView() {
     }
   };
 
+  const [selected, setSelected] = useState<string[]>([]);
+  const [managing, setManaging] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [missing, setMissing] = useState<string[]>([]);
+  const backupInput = useRef<HTMLInputElement>(null);
+  const ids = books.map(b => b.book_id).filter(id => selected.includes(id));
+  const all = books.length > 0 && ids.length === books.length;
+
+  async function restore(file: File) {
+    setManaging(true);
+    setNotice("正在校验书包…");
+    try {
+      const restored = await api.importPack(file);
+      const absent = restored.filter(b => !b.source_exists).map(b => b.book_id);
+      const updated = await api.listBooks().catch(() => null);
+      if (!updated) {
+        setNotice("备份已恢复，书目刷新失败，请重新打开书架。");
+        return;
+      }
+      flushSync(() => {
+        setBooks(updated);
+        setMissing(absent);
+        setSelected([]);
+      });
+      setNotice(`已恢复 ${restored.length} 本。` + (absent.length ?
+        `${absent.length} 本未找到原件，请前往「书库巡检」关联同版 PDF。` : ""));
+      if (absent.length) locateBook(absent[0]);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "恢复失败，请检查 ZIP。");
+    } finally {
+      setManaging(false);
+    }
+  }
+
+  async function removeSelected() {
+    if (!window.confirm(`确认移除选中的 ${ids.length} 本书包及其中的导读、问答、OCR 和批注？绝不修改或删除原始 PDF，仅移除本地书包。`)) return;
+    setManaging(true);
+    let removed = 0;
+    try {
+      for (const id of ids) {
+        await api.deleteBook(id);
+        discardNoteDrafts(id);
+        removed++;
+      }
+      setNotice(`已移除 ${removed} 本书包。`);
+    } catch (error) {
+      setNotice(`已移除 ${removed} 本，操作中止。` + (error instanceof Error ? error.message : "请刷新书架。"));
+    } finally {
+      setSelected(ids.slice(removed));
+      await loadData();
+      setManaging(false);
+    }
+  }
+
   const handleDelete = async (book: LibraryBookItem) => {
     const ok = window.confirm(
       `确认移除《${book.title}》的书包？导读、问答、OCR、批注和未保存笔记将一并移除。\n原始 PDF 文件不会被修改或删除。${book.local_copy ? "书库中的 PDF 副本也会保留。" : ""}`
@@ -215,6 +270,7 @@ export function LibraryView() {
     try {
       await api.deleteBook(book.book_id);
       discardNoteDrafts(book.book_id);
+      setSelected(current => current.filter(id => id !== book.book_id));
       setDetails("");
       await loadData();
     } catch (err) {
@@ -292,6 +348,34 @@ export function LibraryView() {
         </p>}
         {progressError && <p role="alert" className="mb-4 text-sm text-[var(--accent-vermilion)]">{progressError}</p>}
         <div id="library-management">
+          {manage && <>
+            <fieldset disabled={managing} className="min-w-0 space-y-3 my-4 p-4 border border-[var(--border-hairline)] text-xs">
+              <legend className="px-2 font-semibold">批量管理与备份恢复</legend>
+              <div className="flex flex-wrap gap-4 items-center">
+                {!!books.length && <>
+                  <button type="button" className="underline cursor-pointer" onClick={() => setSelected(all ? [] : books.map(b => b.book_id))}>
+                    {all ? "取消全选" : "全选"} · 已选 {ids.length} 本
+                  </button>
+                  <PackBackup ids={ids}/>
+                  <button type="button" className="underline cursor-pointer text-[var(--accent-vermilion)] disabled:opacity-50 disabled:cursor-not-allowed"
+                    disabled={!ids.length} onClick={removeSelected}>批量移除书包</button>
+                  {ids.length > 50 && <span>单次最多导出 50 本</span>}
+                </>}
+                <input hidden type="file" ref={backupInput} accept=".zip,.bookpack.zip,application/zip"
+                  onChange={e => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (file) void restore(file);
+                  }}/>
+                <button type="button" className="underline cursor-pointer" onClick={() => backupInput.current?.click()}>恢复书包备份</button>
+              </div>
+              <p className="leading-relaxed text-[var(--text-secondary)]">
+                ① 导入书包 ZIP 恢复目录、导读、问答与批注。<br/>
+                ② 若原 PDF 不可见，按提示关联同版 PDF。个人词库 JSON 可在阅读页「术语速查 → 个人词库」单独导入。
+              </p>
+              {notice && <p role="status" className="break-all">{notice}</p>}
+            </fieldset>
+          </>}
           <LibraryHealth expanded={manage} onExpand={() => setManage(true)} onLocate={locateBook} onRelink={refreshBooks} />
           {manage && <details className="text-xs text-[var(--text-secondary)] my-4">
             <summary className="cursor-pointer mb-2">外部只读资料</summary>
@@ -436,8 +520,16 @@ export function LibraryView() {
                       outline: located === book.book_id ? "2px solid var(--accent-gold)" : undefined,
                       outlineOffset: "-2px" }}
                   >
+                    {manage && <input type="checkbox" aria-label={`选择《${book.title}》`} disabled={managing}
+                      checked={ids.includes(book.book_id)} onChange={e => setSelected(e.target.checked ?
+                        [...ids, book.book_id] : ids.filter(id => id !== book.book_id))}/>}
                     <div className="space-y-1.5 min-w-0 flex-1 basis-72">
-                      {located === book.book_id && (
+                      {manage && missing.includes(book.book_id) && !book.source_exists &&
+                        <button className="text-xs underline text-[var(--accent-gold)]"
+                          onClick={() => document.getElementById("library-inspection")?.focus()}>
+                          原件缺失 · 前往书库巡检，关联同版 PDF
+                        </button>}
+                      {located === book.book_id && !(missing.includes(book.book_id) && !book.source_exists) && (
                         <button className="text-xs underline cursor-pointer" style={{ color: "var(--accent-gold)" }}
                           onClick={() => {
                             setLocated("");

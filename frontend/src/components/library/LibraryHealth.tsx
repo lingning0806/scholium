@@ -100,8 +100,8 @@ export function LibraryHealth({ expanded, onExpand, onLocate, onRelink }: {
       <div hidden={!expanded}>
       <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div className="space-y-1">
-          <h2 className="flex items-center gap-2 text-base font-editorial font-semibold">
-            <Activity size={17} style={{ color: "var(--accent-gold)" }} />书库健康检查
+          <h2 id="library-inspection" tabIndex={-1} className="flex items-center gap-2 text-base font-editorial font-semibold">
+            <Activity size={17} style={{ color: "var(--accent-gold)" }} />书库健康巡检
           </h2>
           <p style={{ color: "var(--text-secondary)" }}>
             {run?.run_id ? `共 ${rows.length} 本 · 可修复 ${rows.filter(r => r.eligible).length} · 暂不可修复 ${rows.filter(r => r.state === "blocked").length} · 失败 ${failed.length}`

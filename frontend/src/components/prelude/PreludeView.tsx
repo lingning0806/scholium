@@ -31,7 +31,7 @@ export function PreludeView() {
   const {
     theme,
     toggleTheme,
-    manifest,
+    manifest, toc,
     prelude,
     threads,
     panes,
@@ -46,7 +46,9 @@ export function PreludeView() {
 
   const [reviewedOnly, setReviewedOnly] = useState(false);
   const [includeOcr, setIncludeOcr] = useState(false);
-  useEffect(() => setIncludeOcr(false), [manifest?.book_id]);
+  useEffect(() => {
+    setIncludeOcr(prelude?.status === "paused" && !!Object.keys(prelude.ocr_sources ?? {}).length);
+  }, [manifest?.book_id]);
   const [settings, setSettings] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState("");
@@ -62,16 +64,19 @@ export function PreludeView() {
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const bookId = manifest?.book_id;
+  const [selection, setSelection] = useState<string[] | null>(null);
+  useEffect(() => setSelection(null), [bookId]);
   const isRunning =
     manifest?.prelude_state.status === "running" ||
     (streamProgress !== null &&
+      streamProgress.stage !== "paused" &&
       streamProgress.stage !== "done" &&
       streamProgress.stage !== "error");
 
   useEffect(() => {
     if (!bookId) return;
     if (manifest?.prelude_state.status !== "running") {
-      if (manifest?.prelude_state.status === "ready" || manifest?.prelude_state.status === "error") setStreamProgress(null);
+      setStreamProgress(null);
       return;
     }
 
@@ -80,7 +85,7 @@ export function PreludeView() {
       try {
         const data = JSON.parse((evt as MessageEvent).data) as ProgressState;
         setStreamProgress(data);
-        if (data.stage === "done" || data.stage === "error") {
+        if (data.stage === "paused" || data.stage === "done" || data.stage === "error") {
           es.close();
           void refreshPrelude(bookId);
         }
@@ -123,14 +128,33 @@ export function PreludeView() {
     }
   };
 
+  const nodes = toc?.nodes.length ? toc.nodes : [{
+    node_id: "ch-01", title: "全书正文", start_page: 1, end_page: manifest.primary_doc.page_count,
+  }];
+  const covered = new Set(prelude.scope === "partial" || prelude.covered_node_ids?.length
+    ? prelude.covered_node_ids : prelude.chapter_briefs.map(b => b.node_id));
+  const paused = prelude.status === "paused";
+  const chosen = paused ? (prelude.selected_node_ids?.length ? prelude.selected_node_ids : null) : selection;
+  const pausing = streamProgress?.stage === "pausing";
+  async function pause() {
+    if (!bookId) return;
+    try {
+      await api.pausePrelude(bookId, pausing);
+    } catch (error) {
+      setErrMsg(error instanceof Error ? error.message : "暂停失败");
+      await refreshPrelude(bookId);
+    }
+  }
+
   const startGenerate = async (force: boolean) => {
     setErrMsg(null);
     try {
       await api.generatePrelude(manifest.book_id, {
-        profile: profileChoice,
+        profile: paused ? prelude.profile_used ?? "monograph" : selection ? "monograph" : profileChoice,
+        chapter_node_ids: paused ? prelude.selected_node_ids : selection ?? undefined,
         provider: preset.provider,
         model: preset.model,
-        force,
+        force: force && !selection && !paused,
         include_ocr: includeOcr || undefined,
         reviewed_only: includeOcr && reviewedOnly || undefined,
       });
@@ -227,6 +251,9 @@ export function PreludeView() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 flex-1 basis-64">
               <h1 className="font-editorial text-2xl font-semibold break-words">{manifest.title}</h1>
+              {prelude.scope === "partial" && <p className="mt-1 text-[var(--accent-gold)]">
+                局部导读 · 已覆盖 {covered.size}/{nodes.length} 章
+              </p>}
               <p className="mt-1 text-[var(--text-secondary)] break-words">
                 {manifest.authors.length ? manifest.authors.join(", ") + " · " : ""}
                 全书 {manifest.primary_doc.page_count} 页
@@ -235,7 +262,7 @@ export function PreludeView() {
               </p>
             </div>
             <div className="flex items-center gap-3 flex-wrap">
-              {hasGuide && <button type="button" aria-expanded={settings} aria-controls="guide-options"
+              {hasGuide && !paused && <button type="button" aria-expanded={settings} aria-controls="guide-options"
                 className="flex items-center gap-1 cursor-pointer text-[var(--text-secondary)] py-2 hover:underline"
                 onClick={() => setSettings(!settings)}>
                 <Settings2 size={14}/>导读设置
@@ -249,7 +276,7 @@ export function PreludeView() {
               </button>
             </div>
           </div>
-          <div id="guide-options" hidden={hasGuide && !settings}>
+          <div id="guide-options" hidden={hasGuide && !settings && !paused}>
             <div className="space-y-3 border border-[var(--border-hairline)] p-4 bg-[var(--bg-elevated)]">
             {!hasGuide && !isRunning && <div className="space-y-1">
               <h2 className="font-editorial font-semibold text-lg">前置导读</h2>
@@ -257,7 +284,32 @@ export function PreludeView() {
                 ? "先了解作者提出的问题和关键段落，也可以直接进入正文。"
                 : "先在精读台识别书页，再勾选下方选项，用已识别的文字生成导读。"}</p>
             </div>}
+            {paused && <p role="status" className="text-[var(--text-secondary)]">
+              已暂停 · 已完成 {prelude.completed_batches ?? 0}/{prelude.total_batches ?? 0} 批
+            </p>}
+            <details>
+              <summary className="cursor-pointer py-1">导读范围：{chosen ? `按章节选择 · ${chosen.length} 章` : "全书"}</summary>
+              <fieldset disabled={isRunning || paused} className="min-w-0 space-y-2 py-2">
+                {paused && <p className="text-[var(--text-secondary)]">暂停期间已锁定当前范围；点击下方「继续导读」可接续剩余批次。</p>}
+                <div className="flex flex-wrap gap-3">
+                  <button type="button" className="underline cursor-pointer" onClick={() => setSelection(null)}>全书</button>
+                  <button type="button" className="underline cursor-pointer" onClick={() => setSelection(selection ?? [])}>按章节选择</button>
+                  <button type="button" className="cursor-pointer" onClick={() => setSelection(nodes.map(n => n.node_id))}>全选</button>
+                  <button type="button" className="cursor-pointer" onClick={() => setSelection(nodes.map(n => n.node_id).filter(id => !covered.has(id)))}>仅选未生成</button>
+                  <button type="button" className="cursor-pointer" onClick={() => setSelection([])}>清空</button>
+                </div>
+                <div className="max-h-56 overflow-y-auto space-y-2">
+                  {nodes.map(n => <label key={n.node_id} className="flex items-start gap-2 break-all">
+                    <input type="checkbox" checked={chosen?.includes(n.node_id) ?? paused}
+                      onChange={e => setSelection(e.target.checked ? [...(selection ?? []), n.node_id] :
+                        (selection ?? []).filter(id => id !== n.node_id))}/>
+                    <span>{n.title} · 第 {n.start_page}–{n.end_page} 页 {covered.has(n.node_id) && " · 已生成"}</span>
+                  </label>)}
+                </div>
+              </fieldset>
+            </details>
             <div className="flex flex-wrap items-center gap-2">
+              {chosen || paused ? <span>{paused && prelude.profile_used === "article" ? "论文导读" : "专著导读"}</span> :
               <EditorialSelect
                 value={profileChoice}
                 options={[
@@ -270,7 +322,7 @@ export function PreludeView() {
                 }
                 compact
                 placement="down"
-              />
+              />}
               {offlineTrial ? <span>离线模拟</span> : <EditorialSelect
                 value={selectedPresetId}
                 options={[
@@ -288,7 +340,7 @@ export function PreludeView() {
               />}
               <button
                 type="button"
-                disabled={(!manifest.primary_doc.has_text_layer && !includeOcr) || isRunning || preset.provider === "disabled" || (preset.provider === "gemini" && !geminiConfigured)}
+                disabled={(!paused && selection?.length === 0) || (!manifest.primary_doc.has_text_layer && !includeOcr) || isRunning || preset.provider === "disabled" || (preset.provider === "gemini" && !geminiConfigured)}
                 onClick={() => startGenerate(manifest.prelude_state.status === "ready")}
                 className="inline-flex items-center gap-1 border px-2.5 py-1 rounded-[2px] cursor-pointer disabled:opacity-50"
                 style={{
@@ -296,7 +348,7 @@ export function PreludeView() {
                   backgroundColor: "var(--bg-surface)",
                 }}
               >
-                {manifest.prelude_state.status === "ready" ? (
+                {paused ? "继续导读" : selection ? "生成所选章节导读" : manifest.prelude_state.status === "ready" ? (
                   <>
                     <RefreshCw size={12} /> 重新生成导读
                   </>
@@ -356,10 +408,16 @@ export function PreludeView() {
               </p>
             ) : null}
 
+          {isRunning && <div className="flex flex-wrap items-center gap-3">
+            {pausing && <span role="status">本批完成后暂停…</span>}
+            <button type="button" className="cursor-pointer border border-[var(--border-hairline)] px-2 py-1" onClick={pause}>
+              {pausing ? "立即停止" : "暂停"}
+            </button>
+          </div>}
           {isRunning && !streamProgress && <p role="status">正在生成导读…</p>}
           {isRunning && streamProgress ? (
             <div className="space-y-1.5 pt-1">
-              <div className="flex justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
+              <div className="flex flex-wrap justify-between gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
                 <span>{streamProgress.message}</span>
                 <span className="font-index">{Math.round(streamProgress.progress * 100)}%</span>
               </div>

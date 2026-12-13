@@ -12,7 +12,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
@@ -33,8 +33,9 @@ from app.schemas.bookpack import (
     ReadingState,
     TocDocument,
 )
+from app.routers.prelude import is_running, visible_status
 from app.storage.health_journal import HealthJournal
-from app.storage.pack_store import BackupConflict, PackStore, ProgressBlocked, utc_now_iso
+from app.storage.pack_store import ZIP_LIMIT, validate_book_id, BackupConflict, PackStore, ProgressBlocked, utc_now_iso
 
 router = APIRouter(prefix="/api/v1/books", tags=["books"])
 
@@ -67,7 +68,10 @@ class SearchHit(BaseModel):
 
 @router.get("", response_model=list[LibraryBookItem])
 def list_books(store: PackStore = Depends(get_store)) -> list[LibraryBookItem]:
-    return store.list_books()
+    items = store.list_books()
+    for item in items:
+        item.prelude_status = visible_status(item.book_id, item.prelude_status)
+    return items
 
 
 def _import_error(error: OSError) -> HTTPException:
@@ -172,7 +176,10 @@ async def import_file(request: Request, profile: Literal["auto", "article", "mon
 @router.get("/{book_id}", response_model=BookManifest)
 def get_book(book_id: str, store: PackStore = Depends(get_store)) -> BookManifest:
     try:
-        return store.get_manifest(book_id)
+        manifest = store.get_manifest(book_id)
+        state = manifest.prelude_state
+        state.status = visible_status(book_id, state.status)
+        return manifest
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -180,6 +187,8 @@ def get_book(book_id: str, store: PackStore = Depends(get_store)) -> BookManifes
 @router.delete("/{book_id}")
 def delete_book(book_id: str, store: PackStore = Depends(get_store)) -> dict:
     """仅删除 .bookpack/ 伴生包，绝对不触碰原始 PDF 文件。"""
+    if is_running(book_id):
+        raise HTTPException(409, "请先暂停导读，再移除书包。")
     try:
         store.delete_pack(book_id)
     except (BackupConflict, ValueError) as exc:
@@ -195,10 +204,56 @@ def export_bookpack(
     background_tasks: BackgroundTasks,
     store: PackStore = Depends(get_store),
 ) -> FileResponse:
-    tmp = tempfile.TemporaryDirectory(prefix="scholium-export-")
     try:
         name = store.pack_dir(book_id).name + ".zip"
-        zip_path = store.export_pack_zip(book_id, Path(tmp.name) / name)
+    except ValueError as exc:
+        raise HTTPException(422, "非法书包 ID") from exc
+    return _export(store, [book_id], background_tasks, name)
+
+
+class ExportPacksRequest(BaseModel):
+    book_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+@router.post("/export-packs")
+def export_packs(req: ExportPacksRequest, background_tasks: BackgroundTasks,
+                 store: PackStore = Depends(get_store)) -> FileResponse:
+    ids = list(dict.fromkeys(req.book_ids))
+    try:
+        for bid in ids:
+            validate_book_id(bid)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _export(store, ids, background_tasks, "scholium-bookpacks-backup.zip")
+
+
+@router.post("/import-pack")
+async def import_pack(request: Request, store: PackStore = Depends(get_store)) -> list[dict]:
+    _require_local(request)
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/zip":
+        raise HTTPException(415, "请上传 application/zip 书包备份")
+    with tempfile.TemporaryDirectory(prefix="scholium-upload-") as tmp:
+        path = Path(tmp) / "backup.zip"
+        try:
+            with path.open("wb") as dest:
+                async for chunk in request.stream():
+                    if dest.tell() + len(chunk) > ZIP_LIMIT:
+                        raise HTTPException(413, "书包 ZIP 超过 200 MB")
+                    dest.write(chunk)
+            items = await run_in_threadpool(store.import_pack_zip, path)
+            return [item.model_dump(include={"book_id", "title", "source_exists"}) for item in items]
+        except BackupConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ClientDisconnect as exc:
+            raise HTTPException(400, "备份上传中断") from exc
+
+
+def _export(store: PackStore, ids: list[str], background_tasks: BackgroundTasks, name: str) -> FileResponse:
+    tmp = tempfile.TemporaryDirectory(prefix="scholium-export-")
+    try:
+        zip_path = store.export_packs_zip(ids, Path(tmp.name) / name)
         response = FileResponse(zip_path, media_type="application/zip", filename=name,
                                 headers={"Cache-Control": "no-store"})
     except Exception as exc:

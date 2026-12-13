@@ -119,6 +119,13 @@ export const api = {
     apiJson<{ deleted: boolean }>(`/books/${bookId}`, { method: "DELETE" }),
   pdfUrl: (bookId: string, slot: "primary" | "companion" = "primary") =>
     `${API_BASE}/books/${bookId}/pdf?slot=${slot}`,
+  importPack: (file: File) =>
+    apiJson<Pick<LibraryBookItem, "book_id" | "title" | "source_exists">[]>("/books/import-pack", {
+      method: "POST", headers: { "Content-Type": "application/zip" }, body: file,
+    }),
+  exportPacks: (book_ids: string[]) => fetch(API_BASE + "/books/export-packs", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ book_ids }),
+  }),
   exportPackUrl: (bookId: string) => `${API_BASE}/books/${bookId}/export-pack`,
   getToc: (bookId: string) => apiJson<TocDocument>(`/books/${bookId}/toc`),
   reparseToc: (bookId: string) =>
@@ -182,6 +189,10 @@ export const api = {
       `/books/${bookId}/citations/reverify`, { method: "POST" }
     ),
   getPrelude: (bookId: string) => apiJson<PreludeBundle>(`/books/${bookId}/prelude`),
+  pausePrelude: (bookId: string, immediate: boolean) =>
+    apiJson<{stage: string}>(`/books/${bookId}/prelude/pause`, {
+      method: "POST", body: JSON.stringify({ immediate }),
+    }),
   generatePrelude: (
     bookId: string,
     payload: {
@@ -189,6 +200,7 @@ export const api = {
       provider?: string;
       model?: string;
       force?: boolean;
+      chapter_node_ids?: string[];
       include_ocr?: boolean;
       reviewed_only?: boolean;
     }

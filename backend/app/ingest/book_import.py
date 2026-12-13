@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
-from threading import Lock
 
 import pymupdf
 from fastapi import HTTPException
@@ -14,11 +13,8 @@ from app.pipelines.source_relink import update_source_path
 from app.ingest.pdf_extractor import compute_sha256, extract_pdf_book
 from app.pipelines.page_repair import ChangedPDF, MissingPDF, RepairConflict, check_source
 from app.schemas.bookpack import BookManifest, ReadingState
-from app.storage.pack_store import PackStore
+from app.storage.pack_store import PackStore, IMPORT_LOCK
 
-# The desktop server has one process. Serialize extraction and publication, not
-# browser transfers. Two simultaneous paths to one PDF must share a single pack.
-_import_lock = Lock()
 
 
 def local_digest(path: Path) -> str:
@@ -53,7 +49,7 @@ def import_pdf(store: PackStore, path: Path, digest: str, profile: str,
                title: str | None, *, filename: str | None = None,
                starter_guide: str | None = None) -> tuple[BookManifest, bool]:
     destination = store.local_pdf(digest) if filename else path
-    with _import_lock:
+    with IMPORT_LOCK:
         existing = store.find_by_sha256(digest)
         if existing:
             if filename:

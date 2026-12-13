@@ -176,3 +176,92 @@ def test_failed_progress_replace_keeps_last_commit(local, tmp_path, monkeypatch)
     assert path.read_bytes() == before and not list(path.parent.glob("*.tmp"))
     store.save_reading_state(bid, ReadingState(zoom=1.3))
     assert store.get_reading_state(bid).zoom == 1.3
+
+
+def restore(client, data):
+    return client.post("http://127.0.0.1/api/v1/books/import-pack", content=data,
+                       headers={"Content-Type":"application/zip"})
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_restore_backup(local, count):
+    base = "/api/v1/books"
+    docs = [sample("Sample text number %d" % i) for i in range(count)]
+    books = [send(local, doc).raise_for_status().json() for doc in docs]
+    ids = [book["book_id"] for book in books]
+    if count == 1:
+        response = local.get(base+"/"+ids[0]+"/export-pack")
+    else:
+        response = local.post(base+"/export-packs", json={"book_ids": ids+ids})
+        assert "scholium-bookpacks-backup.zip" in response.headers["content-disposition"]
+    data = response.raise_for_status().content
+    with ZipFile(io.BytesIO(data)) as archive:
+        assert len(set(archive.namelist())) == len(archive.namelist())
+        assert not any(n.lower().endswith((".pdf","ai_config.json")) for n in archive.namelist())
+    assert restore(local, data).status_code == 409
+    for bid in ids:
+        local.delete(base+"/"+bid).raise_for_status()
+    result = restore(local, data).raise_for_status().json()
+    assert {b["book_id"] for b in result if b["source_exists"]} == set(ids)
+    for book, doc in zip(books, docs):
+        assert Path(book["manifest"]["primary_doc"]["abs_path"]).read_bytes() == doc
+    duplicate = books[0]["manifest"]
+    duplicate["book_id"] = "different"
+    buf = io.BytesIO()
+    with ZipFile(buf, "w") as z:
+        z.writestr("different.bookpack/manifest.json", json.dumps(duplicate))
+    assert restore(local, buf.getvalue()).status_code == 409
+    assert len(local.get(base).json()) == count
+
+
+@pytest.mark.parametrize("name", ["../out", "/out", "C:/out", "bad\\path", "sub/AI_config.JSON",
+                                 "sub/hidden.PDF", "workspace/reading_state.json", "primary/pages.json", "link"])
+def test_restore_rejects_unsafe_archive(local, tmp_path, name):
+    from zipfile import ZipInfo
+    book = send(local, sample()).json()["manifest"]
+    book["book_id"] = "temp"
+    buf = io.BytesIO()
+    with ZipFile(buf, "w") as z:
+        z.writestr("temp.bookpack/manifest.json", json.dumps(book))
+        member = ZipInfo("temp.bookpack/" + name)
+        if name == "link":
+            member.external_attr = 0o120777 << 16
+        z.writestr(member, b"bad")
+    assert restore(local, buf.getvalue()).status_code == 422
+    assert not (tmp_path/"packs/temp.bookpack").exists()
+
+
+def test_backup_limits_and_local_guard(local, monkeypatch):
+    from app.routers import books
+    from app.storage import pack_store
+    base = "/api/v1/books"
+    assert local.post(base+"/import-pack", content=b"bad").status_code == 403
+    for ids in ([], ["../other"], ["bad/segment"], ["a"] * 51):
+        assert local.post(base+"/export-packs", json={"book_ids":ids}).status_code == 422
+    monkeypatch.setattr(books, "ZIP_LIMIT", 1024)
+    assert restore(local, b"0" * 1025).status_code == 413
+    import zipfile
+    buf = io.BytesIO()
+    with ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("test.bookpack/manifest.json", b"0" * 4096)
+    monkeypatch.setattr(pack_store, "ZIP_LIMIT", 1024)
+    assert "解压" in restore(local, buf.getvalue()).json()["detail"]
+
+
+def test_old_pack_without_source_or_coverage(local, tmp_path):
+    book = send(local, sample()).json()["manifest"]
+    bid = book["book_id"]
+    base = "/api/v1/books/" + bid
+    data = local.get(base+"/export-pack").raise_for_status().content
+    local.delete(base).raise_for_status()
+    book["primary_doc"]["abs_path"] = str(tmp_path / "unavailable.pdf")
+    for key in ("scope", "selected_node_ids", "covered_node_ids", "completed_batches", "total_batches"):
+        book["prelude_state"].pop(key)
+    buf = io.BytesIO()
+    with ZipFile(io.BytesIO(data)) as original, ZipFile(buf, "w") as archive:
+        for name in original.namelist():
+            archive.writestr(name, json.dumps(book) if name.endswith("/manifest.json") else original.read(name))
+    assert restore(local, buf.getvalue()).raise_for_status().json()[0]["source_exists"] is False
+    bundle = local.get(base+"/prelude").raise_for_status().json()
+    assert bundle["scope"] == "full" and bundle["selected_node_ids"] == []
+    assert local.get(base+"/toc").is_success

@@ -3,6 +3,7 @@ from __future__ import annotations
 from app.pipelines.ocr_book import RULES, Sources, mark_prelude, marked_pages, safe_labels
 
 import asyncio
+import hashlib
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal
 
@@ -25,6 +26,7 @@ from app.pipelines.verifier import (
     verify_glossary,
 )
 from app.schemas.bookpack import (
+    BookManifest,
     EvidenceTier,
     PagesDocument,
     StructureChapterItem,
@@ -38,7 +40,7 @@ from app.schemas.prelude import (
     PreludeBundle,
 )
 from app.storage.assets_readonly import ReadonlyAssetsGateway
-from app.storage.pack_store import PackStore, utc_now_iso
+from app.storage.pack_store import PackStore, atomic_write_json, utc_now_iso
 
 
 class ChapterBriefDraft(BaseModel):
@@ -203,15 +205,22 @@ async def run_prelude_pipeline(
     on_progress: ProgressCallback | None = None,
     provider: LLMProvider | None = None,
     snapshot: tuple[PagesDocument, Sources] | None = None,
+    chapter_node_ids: list[str] | None = None,
 ) -> PreludeBundle:
     manifest = store.get_manifest(book_id)
     toc: TocDocument = store.get_toc(book_id, slot="primary")
     pages_doc, sources = snapshot or (store.get_pages(book_id, slot="primary"), {})
     prompt_pages = marked_pages(pages_doc, sources)
-    isolate = bool(sources or manifest.prelude_state.ocr_sources)
+    isolate = sources != manifest.prelude_state.ocr_sources
 
-    requested = profile_override or manifest.profile
+    state = manifest.prelude_state
+    requested = "monograph" if chapter_node_ids else profile_override or manifest.profile
+    state.selected_node_ids = list(chapter_node_ids or [])
+    state.completed_batches = state.total_batches = 0
     actual_profile = decide_profile(requested, pages_doc)
+    if actual_profile == "article":
+        state.scope = "full"
+        state.covered_node_ids = []
     llm = provider or resolve_provider(
         settings,
         role="prelude",
@@ -224,7 +233,8 @@ async def run_prelude_pipeline(
     manifest.prelude_state.provider = llm.provider_name
     manifest.prelude_state.model = llm.model
     manifest.prelude_state.error_message = None
-    store.save_manifest(manifest)
+    if actual_profile == "article":
+        store.save_manifest(manifest)
 
     async def emit(
         stage: str, msg: str, prog: float, done_ch: int = 0, total_ch: int = 0
@@ -250,15 +260,19 @@ async def run_prelude_pipeline(
             briefs, glossary, citations, reading_map_md, context_memo_md, book_summary, total_usage = result
         else:
             result = await _run_monograph_pipeline(
-                book_id, manifest.title, toc, prompt_pages, store, llm, assets, force or isolate, emit, bool(sources), isolate
+                book_id, manifest.title, toc, prompt_pages, store, llm, assets, force, emit,
+                manifest, chapter_node_ids, sources, isolate
             )
             briefs, glossary, citations, reading_map_md, context_memo_md, book_summary, total_usage = result
 
+        if actual_profile == "article":
+            state.covered_node_ids = list(dict.fromkeys(b.node_id for b in briefs))
         await emit("verify", "正在执行页码实证核查、术语库对齐与本地原典回查…", 0.92)
         page_count = pages_doc.page_count
         verified_briefs = verify_chapter_briefs(briefs, page_count)
-        verified_glossary = verify_glossary(glossary, pages_doc, assets=assets)
-        verified_citations = extract_and_merge_citations(citations, pages_doc, assets=assets)
+        evidence = _covered_pages(pages_doc, toc, state.covered_node_ids) if state.scope == "partial" else pages_doc
+        verified_glossary = verify_glossary(glossary, evidence, assets=assets)
+        verified_citations = extract_and_merge_citations(citations, evidence, assets=assets)
         verified_reading_map = normalize_and_verify_page_anchors(
             reading_map_md, page_count
         )
@@ -272,6 +286,10 @@ async def run_prelude_pipeline(
         book_summary = safe_labels(book_summary, sources)
 
         # 保存所有导读产物与轻量 structure_map.json
+        if actual_profile == "monograph":
+            previous = {card.node_id: card for card in store.get_chapter_briefs(book_id)}
+            active = set(state.selected_node_ids or state.covered_node_ids)
+            verified_briefs = [b if b.node_id in active else previous.get(b.node_id, b) for b in verified_briefs]
         store.save_chapter_briefs(book_id, verified_briefs)
         store.save_glossary(book_id, verified_glossary)
         store.save_citations(book_id, verified_citations)
@@ -289,6 +307,7 @@ async def run_prelude_pipeline(
                 role_summary=b.core_thesis[:180],
             )
             for b in verified_briefs
+            if actual_profile == "article" or b.node_id in state.covered_node_ids
         ]
         if not structure_items:
             structure_items = [
@@ -326,6 +345,13 @@ async def run_prelude_pipeline(
         await emit("done", "前置学术导读生成完成。", 1.0)
         return store.get_prelude_bundle(book_id)
 
+    except asyncio.CancelledError:
+        state.status = "paused"
+        store.save_manifest(manifest)
+        await emit("paused", "导读已暂停，已完成的章节已保留。",
+                   state.completed_batches / max(1, state.total_batches),
+                   state.completed_batches, state.total_batches)
+        return store.get_prelude_bundle(book_id)
     except Exception as exc:
         manifest.prelude_state.status = "error"
         manifest.prelude_state.error_message = str(exc)
@@ -406,6 +432,16 @@ async def _run_article_pipeline(
     )
 
 
+def _covered_pages(pages: PagesDocument, toc: TocDocument, ids: list[str]) -> PagesDocument:
+    """Keep absolute page numbers while excluding uncovered text from synthesis and verification."""
+    covered = {p for n in toc.nodes if n.node_id in ids
+               for p in range(n.start_page, min(n.end_page, pages.page_count) + 1)}
+    return pages.model_copy(update={"pages": [
+        p if p.page_num in covered else p.model_copy(update={"text": "", "blocks": []})
+        for p in pages.pages
+    ]})
+
+
 async def _run_monograph_pipeline(
     book_id: str,
     title: str,
@@ -416,10 +452,14 @@ async def _run_monograph_pipeline(
     assets: ReadonlyAssetsGateway,
     force: bool,
     emit,
-    with_ocr: bool = False,
-    isolate: bool = False,
+    manifest: BookManifest,
+    selected: list[str] | None,
+    sources: Sources,
+    isolate: bool,
 ):
-    batches: list[ChapterBatch] = build_monograph_batches(toc, pages_doc)
+    with_ocr = bool(sources)
+    state = manifest.prelude_state
+    batches = build_monograph_batches(toc, pages_doc, selected_node_ids=selected)
     if not batches:
         batches = [
             ChapterBatch(
@@ -433,43 +473,44 @@ async def _run_monograph_pipeline(
             )
         ]
 
-    existing_briefs = {} if force else {b.node_id: b for b in store.get_chapter_briefs(book_id)}
-    total_batches = len(batches)
+    order = [n.node_id for n in toc.nodes] or ["ch-01"]
+    last_batch = {node.node_id: i for i, batch in enumerate(batches, 1)
+                  for node in batch.chapter_nodes}
+    state.selected_node_ids = list(last_batch) if selected else []
+    state.total_batches = total_batches = len(batches)
     usage = LLMUsage()
+    cards = {} if force and not selected else {b.node_id: b for b in store.get_chapter_briefs(book_id)}
+    if force and not selected:
+        store.save_chapter_briefs(book_id, [])
+    # Keep unrelated cards on disk, but never send stale OCR evidence to a new prompt.
+    preserved = {nid: card for nid, card in cards.items()
+                 if nid not in order or (nid not in last_batch and (
+                     isolate or (state.scope == "partial" and nid not in state.covered_node_ids)
+                 ))}
+    cards = {nid: card for nid, card in cards.items() if nid not in preserved}
+    if isolate:
+        cards.clear()
+    # A split chapter becomes covered only after its final part is committed.
+    for batch in batches:
+        if "#part" in batch.batch_id:
+            cards.pop(batch.chapter_nodes[0].node_id, None)
+    state.ocr_sources = sources
 
-    # Map 阶段：按自动合批单元精读并支持断点续跑
+    def checkpoint(done: int) -> None:
+        state.completed_batches = done
+        state.covered_node_ids = [nid for nid in order if nid in cards]
+        state.scope = "partial" if len(state.covered_node_ids) < len(order) else "full"
+        store.save_manifest(manifest, update_index=done == 0)
+
+    checkpoint(0)
     chunk_results: dict[str, list[ChapterBriefDraft]] = {}
     for idx, batch in enumerate(batches, start=1):
         batch_node_ids = [n.node_id for n in batch.chapter_nodes] or ["ch-01"]
-        is_single_split = len(batch_node_ids) == 1 and "#part" in batch.batch_id
-        all_cached = (
-            not force
-            and not is_single_split
-            and all(nid in existing_briefs for nid in batch_node_ids)
-        )
-        if all_cached:
-            for nid in batch_node_ids:
-                b = existing_briefs[nid]
-                chunk_results.setdefault(nid, []).append(
-                    ChapterBriefDraft(
-                        node_id=b.node_id,
-                        title=b.title,
-                        start_page=b.start_page,
-                        end_page=b.end_page,
-                        core_thesis=b.core_thesis,
-                        argument_steps=b.argument_steps,
-                        polemical_targets=b.polemical_targets,
-                        key_terms=b.key_terms,
-                        key_pages=b.key_pages,
-                    )
-                )
-            await emit(
-                "map",
-                f"复用已缓存导读第 {idx}/{total_batches} 批（含 {len(batch_node_ids)} 节，p.{batch.start_page}–{batch.end_page}）",
-                0.1 + 0.55 * (idx / total_batches),
-                idx,
-                total_batches,
-            )
+        split = "#part" in batch.batch_id
+        if not force and not split and all(nid in cards for nid in batch_node_ids):
+            checkpoint(idx)
+            await emit("map", f"复用已缓存导读第 {idx}/{total_batches} 批",
+                       0.1 + 0.55 * idx / total_batches, idx, total_batches)
             continue
 
         await emit(
@@ -494,17 +535,28 @@ async def _run_monograph_pipeline(
             f"core_thesis、argument_steps（2-5步）、polemical_targets、key_terms、key_pages）。\n\n"
             f"本批原文：\n{batch.text_with_markers}"
         )
-        batch_out, u = await llm.complete_json(sys_prompt, prompt_text(user_prompt), ChapterBatchBriefOutput)
-        usage = _add_usage(usage, u)
-        for idx_d, draft in enumerate(batch_out.briefs):
-            if not draft.node_id and idx_d < len(batch_node_ids):
-                draft.node_id = batch_node_ids[idx_d]
+        # Split drafts are keyed by content, independent of selection or batch order.
+        digest = hashlib.sha256(batch.text_with_markers.encode()).hexdigest()
+        part = store.pack_dir(book_id) / "prelude" / "parts" / f"{digest}.json"
+        if split and not force and part.is_file():
+            batch_out = ChapterBatchBriefOutput.model_validate_json(part.read_bytes())
+        else:
+            batch_out, u = await llm.complete_json(sys_prompt, prompt_text(user_prompt), ChapterBatchBriefOutput)
+            usage = _add_usage(usage, u)
+        if sorted(b.node_id for b in batch_out.briefs) != sorted(batch_node_ids):
+            raise ValueError("本批导读返回的章节与所选目录不符，请重试")
+        if split:
+            atomic_write_json(part, batch_out)
+        for draft in batch_out.briefs:
             chunk_results.setdefault(draft.node_id, []).append(draft)
-
-        # 实时落盘当前累计 chapter_briefs，实现断点续跑
-        partial_briefs = _merge_chunk_drafts(chunk_results, toc)
-        if not isolate:
-            store.save_chapter_briefs(book_id, partial_briefs)
+        finished = {nid: chunk_results.pop(nid) for nid in batch_node_ids if last_batch.get(nid, idx) == idx}
+        merged = _merge_chunk_drafts(finished, toc)
+        mark_prelude(merged, [], [], sources)
+        cards.update((b.node_id, b) for b in merged)
+        in_progress = _merge_chunk_drafts(chunk_results, toc)
+        mark_prelude(in_progress, [], [], sources)
+        store.save_chapter_briefs(book_id, list((preserved | cards).values()) + in_progress)
+        checkpoint(idx)
         await emit(
             "map",
             f"已完成第 {idx}/{total_batches} 批（含 {len(batch_node_ids)} 节）",
@@ -513,10 +565,13 @@ async def _run_monograph_pipeline(
             total_batches,
         )
 
-    final_briefs = _merge_chunk_drafts(chunk_results, toc)
+    final_briefs = [cards[nid] for nid in order if nid in cards]
+    partial = state.scope == "partial"
+    if partial:
+        pages_doc = _covered_pages(pages_doc, toc, state.covered_node_ids)
 
     # Reduce 阶段：综合全部微导读卡 + 前言精选页 + 本地工具书实查
-    await emit("reduce", "正在融合本地工具书并综合全书论证弧线、语境备忘与术语体系…", 0.72, total_batches, total_batches)
+    await emit("reduce", "正在融合本地工具书并综合已覆盖章节的论证弧线、语境备忘与术语体系…", 0.72, total_batches, total_batches)
     extra_terms: list[str] = []
     for b in final_briefs:
         extra_terms.extend(b.key_terms)
@@ -559,11 +614,15 @@ async def _run_monograph_pipeline(
         f"4) `glossary`：全书核心术语表（12-30条，含 first_page 与 book_specific_sense，优先采用上方本地术语主库译名）；\n"
         f"5) `citations`：全书高频原典引文索引。"
     )
+    if partial:
+        constraint = "仅基于已选且已覆盖的章节综合《通读脉络》《语境备忘》《术语表》，严禁推测或补全未覆盖章节的内容。"
+        reduce_sys = reduce_sys.replace("全书", "已覆盖章节") + constraint
+        reduce_user = reduce_user.replace("全书", "已覆盖章节") + constraint
     reduced, u_red = await llm.complete_json(reduce_sys, prompt_text(reduce_user), ReduceGlobalOutput)
     usage = _add_usage(usage, u_red)
 
     return (
-        final_briefs,
+        final_briefs + list(preserved.values()),
         reduced.glossary,
         reduced.citations,
         reduced.reading_map_md,
