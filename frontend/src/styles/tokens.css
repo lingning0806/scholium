@@ -2,7 +2,10 @@
 
 :root,
 [data-theme="paper"] {
-  --bg-canvas: #f7f3eb;
+  --bg-canvas: #f6f2ea;
+  --reader-desk: #e9e4da;
+  --citation-wash: rgba(202, 154, 54, .20);
+  --citation-line: rgba(143, 95, 30, .47);
   --bg-surface: #efe9dc;
   --bg-elevated: #fcf9f2;
   --bg-paper-page: #f8f4eb;
@@ -22,15 +25,18 @@
   --border-hairline: #d6cdbb;
   --border-heavy: #2a2621;
 
-  --pdf-page-shadow: 0 2px 10px rgba(29, 27, 24, 0.08);
+  --pdf-page-shadow: 0 1px 2px rgba(55, 43, 25, .08), 0 5px 16px rgba(55, 43, 25, .07);
   --selection-bg: rgba(150, 111, 45, 0.28);
 }
 
 [data-theme="dark"] {
-  --bg-canvas: #0b172a;
+  --bg-canvas: #0c1727;
+  --reader-desk: #09121e;
+  --citation-wash: rgba(235, 189, 104, .17);
+  --citation-line: rgba(235, 189, 104, .53);
   --bg-surface: #0f2038;
   --bg-elevated: #142946;
-  --bg-paper-page: #15233a;
+  --bg-paper-page: #19283e;
   --bg-hover: #1a3357;
 
   --text-primary: #ece6dc;
@@ -47,7 +53,7 @@
   --border-hairline: #233856;
   --border-heavy: #c9b995;
 
-  --pdf-page-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  --pdf-page-shadow: 0 1px 2px rgba(0, 0, 0, .24), 0 6px 20px rgba(0, 0, 0, .26);
   --selection-bg: rgba(216, 184, 106, 0.34);
 }
 

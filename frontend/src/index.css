@@ -125,9 +125,9 @@ body,
   padding: 0;
 }
 
-/* 左侧微导读卡紧凑排印 */
+/* Chapter reading and contents share one pane. */
 .sidebar-prose {
-  font: max(12px, calc(var(--guide-size,16px) - 3.5px))/var(--guide-leading,1.85) var(--guide-font,var(--font-sans));
+  font: max(14px, calc(var(--guide-size,16px) - 2px))/var(--guide-leading,1.85) var(--guide-font,var(--font-sans));
   color: var(--text-secondary);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -163,8 +163,81 @@ body,
   animation: scholium-pulse 2.4s ease-out 1;
 }
 
-/* Narrow windows keep the full reading canvas and keyboard-accessible tools. */
+/* A plain page turn should not flash a red outline around the paper. */
+.scholium-pdf-page.scholium-jump-pulse {
+  animation: none;
+  box-shadow: var(--pdf-page-shadow);
+}
+.reader-nav-tab {
+  flex: 1;
+  padding: 11px 0 9px;
+  border-bottom: 2px solid transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.reader-nav-tab[aria-selected=true] {
+  font-weight: 600;
+  color: var(--text-primary);
+  border-color: var(--accent-gold);
+}
+.reader-toc-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 14px 7px 0;
+  font-size: 13px;
+  text-align: left;
+  color: var(--text-secondary);
+  border-left: 2px solid transparent;
+  cursor: pointer;
+}
+.reader-toc-row:hover { background: var(--bg-surface); }
+.reader-toc-row[data-active-toc] {
+  color: var(--text-primary);
+  font-weight: 600;
+  border-color: var(--accent-gold);
+  background: var(--accent-gold-soft);
+}
+.reader-toc-row[data-active-toc] .font-index { color: var(--accent-gold); }
+.reader-toc-row:focus-visible { outline-offset: -2px; }
+
+.citation-strip { color: var(--text-secondary); line-height: 1.5; }
+.citation-strip button { min-width: 26px; border-radius: 4px; color: var(--text-primary); }
+.citation-strip button:hover { background: var(--accent-gold-soft); }
+.citation-quote {
+  max-width: min(56%, 38em);
+  padding-left: 9px;
+  border-left: 2px solid var(--citation-line);
+}
 .reader-bar button { min-height: 27px; border-color: var(--border-hairline); }
+.reader-bar > div:last-child > button { border-color: transparent; }
+.reader-bar > div:last-child { gap: 4px; }
+.reader-bar > div:last-child > button:not(.type-trigger) { color: var(--text-secondary); }
+.reader-bar > div:last-child > button[aria-expanded=true] {
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold);
+}
+.reader-bar > div { white-space: nowrap; }
+.reader-bar > div:last-child > button:not(.type-trigger):hover { color: var(--text-primary); }
+.reader-bar > div:first-child > :not(span) { flex-shrink: 0; }
+.reader-bar input::placeholder { opacity: 1; color: var(--text-primary); }
+.qa-composer { container-type: inline-size; }
+.qa-selectors {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.qa-selectors > select { min-height: 30px; }
+.qa-selectors:has(.qa-last-mode) > select { grid-row: 2; grid-column: 1 / -1; }
+.qa-selectors > button[aria-haspopup] { grid-column: 3; grid-row: 1; }
+@container (max-width: 350px) {
+  .qa-selectors > select { grid-row: 2; grid-column: 1 / -1; }
+  .qa-selectors > label { grid-column: 1; }
+  .qa-selectors > button:not([aria-haspopup]) { grid-column: 1 / -1; }
+}
 .reader-bar button:hover { background: var(--bg-hover); }
 button:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent-gold);
@@ -178,6 +251,16 @@ button:focus-visible, summary:focus-visible {
 
 @media (max-width: 799px) {
   .reader-bar .tool-name { display: none; }
+}
+
+@media (max-width: 759px) {
+  .reader-bar { flex-wrap: wrap; padding: 5px 8px; gap: 5px; }
+  .reader-bar > div:last-child { justify-content: space-between; flex: 1 0 100%; }
+}
+@media (max-width: 460px) {
+  .reader-bar > div:first-child button { padding-inline: 4px; }
+  .reader-bar > div { gap: 3px; }
+  .reader-bar input { width: 34px; padding-inline: 2px; }
 }
 
 /* 细滚动条 */

@@ -48,6 +48,9 @@ interface PdfPageCanvasProps {
   onTextSelected: (popover: PopoverState) => void;
 }
 
+// PDF widths are in points. Bound the automatic mode only; manual zoom goes to 240%.
+const AUTO_ZOOM_LIMIT = 1.5;
+const AUTO_PAPER_WIDTH = 800;
 const noHighlights: HighlightItem[] = [];
 const PdfPageCanvas = memo(function PdfPageCanvas({
   scanBook,
@@ -74,7 +77,7 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const [natural, setNatural] = useState<{ w: number; h: number }>();
   const size = natural ?? { w: baseWidth, h: baseWidth * defaultRatio };
-  const zoom = fitWidth ? Math.min(2.4, fitWidth / size.w) : manualZoom;
+  const zoom = fitWidth ? Math.min(AUTO_ZOOM_LIMIT, Math.min(fitWidth, AUTO_PAPER_WIDTH) / size.w) : manualZoom;
   const original = useRef<HTMLCanvasElement | null>(null);
   const currentTone = useRef(tone);
 
@@ -255,14 +258,14 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
       ref={wrapperRef}
       data-page-num={pageNum}
       onMouseUp={handleMouseUp}
-      className={`scholium-pdf-page relative mx-auto my-5 border select-text ${
+      className={`scholium-pdf-page relative mx-auto mb-9 border select-text ${
         pulseWholePage ? "scholium-jump-pulse" : ""
       }`}
       style={{
         width: size.w * zoom,
         height: size.h * zoom,
         backgroundColor: "var(--bg-paper-page)",
-        borderColor: pulseWholePage ? "var(--accent-vermilion)" : "var(--border-hairline)",
+        borderColor: "var(--border-hairline)",
         boxShadow: "var(--pdf-page-shadow)",
       }}
     >
@@ -316,8 +319,8 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
             style={{
               left: x * 100 + "%", top: y * 100 + "%",
               width: (right - x) * 100 + "%", height: (bottom - y) * 100 + "%",
-              background: "var(--accent-vermilion-soft)",
-              outline: "1px solid var(--accent-vermilion)",
+              background: "var(--citation-wash)",
+              boxShadow: "inset 0 -1.5px var(--citation-line)",
             }}
           />
         ))}
@@ -337,7 +340,7 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
 
       {/* 页码角标 */}
       <div
-        className="pointer-events-none absolute -bottom-5 right-0 font-index text-[10.5px]"
+        className="pointer-events-none absolute -bottom-6 right-0 font-index text-[10.5px]"
         style={{ color: "var(--text-muted)" }}
       >
         PDF {pageNum}
@@ -566,7 +569,7 @@ export function PdfPane({
     const center = bbox ? (bbox[1] + bbox[3]) * page.height / 2 : 0;
     const x = bbox ? (bbox[0] + bbox[2]) * page.width / 2 : 0;
     container.scrollBy({
-      top: offset + Math.max(0, center - container.clientHeight / 2),
+      top: offset + Math.max(-16, center - container.clientHeight / 2),
       left: bbox ? page.left - container.getBoundingClientRect().left + x - container.clientWidth / 2 : 0,
       // Animating across hundreds of pages causes each intermediate window
       // to request OCR, decode bitmaps and repaint, even for a single jump.
@@ -690,10 +693,9 @@ export function PdfPane({
     )}
     {jump && selected && (
       <div role="group" aria-label="页内引文定位"
-        className="flex shrink-0 items-center justify-center gap-2 border-b px-2 py-1 text-xs whitespace-nowrap"
-        style={{ background: "var(--bg-elevated)", borderColor: "var(--border-hairline)" }}>
+        className="citation-strip flex shrink-0 items-center justify-center gap-2 px-3 py-2 text-xs whitespace-nowrap">
         {citation?.ocrRevision && <span>{citation.quality === "reviewed" ? "人工校订" : citation.quality === "low" ? "OCR · 低置信度" : "OCR · 待核对"}</span>}
-        <span className="min-w-0 max-w-[55%] truncate" title={phrase}>{phrase}</span>
+        <span className="citation-quote min-w-0 truncate" title={phrase}>{phrase}</span>
         {segments && <button className="cursor-pointer whitespace-nowrap underline"
           onClick={() => setChoice({ nonce: jump.nonce, index: onSecond ? 0 : 1 })}>
           {onSecond ? "返回" : "续见"}第 {onSecond ? start : start + 1} 页
@@ -714,8 +716,7 @@ export function PdfPane({
       onScroll={() => {
         if (popover) setPopover(null);
       }}
-      className="relative min-h-0 flex-1 overflow-auto px-4 py-2"
-      style={{ backgroundColor: "var(--bg-canvas)" }}
+      className="relative min-h-0 flex-1 overflow-auto overscroll-contain px-4 py-4"
     >
       {loadError ? (
         <div

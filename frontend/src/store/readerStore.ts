@@ -88,7 +88,8 @@ interface ReaderStore {
 
   setTheme: (theme: "paper" | "dark") => void;
   toggleTheme: () => void;
-  setViewMode: (mode: "library" | "prelude" | "reader") => void;
+  preludeChapterId: string | null;
+  setViewMode: (mode: "library" | "prelude" | "reader", chapterId?: string) => void;
   setLeftCollapsed: (v: boolean) => void;
   setRightCollapsed: (v: boolean) => void;
   setLeftWidth: (w: number) => void;
@@ -190,8 +191,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     document.documentElement.setAttribute("data-theme", next);
     set({ theme: next });
   },
-  setViewMode: (viewMode) => {
-    set({ viewMode });
+  preludeChapterId: null,
+  setViewMode: (viewMode, chapterId) => {
+    set({ viewMode, preludeChapterId: chapterId ?? null });
     if (viewMode !== "library") schedulePersist(get);
   },
   setLeftCollapsed: (leftCollapsed) => {
@@ -248,6 +250,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     const safePage = Math.max(1, Math.min(total, pageNum));
     set((s) => ({
       viewMode: "reader",
+      preludeChapterId: null,
       panes: {
         ...s.panes,
         [slot]: s.panes[slot]
@@ -344,6 +347,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       activeThreadId: readingState.active_thread_id || threads[0]?.thread_id || null,
       highlights,
       viewMode: nextView,
+      preludeChapterId: null,
       layoutMode: readingState.layout_mode || "single",
       leftCollapsed: readingState.left_collapsed,
       rightCollapsed: readingState.right_collapsed,

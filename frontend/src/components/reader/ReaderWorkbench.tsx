@@ -38,15 +38,16 @@ function ReadingTool({ label, short, icon: Icon, title, onClick }: {
   </button>;
 }
 
-function Divider({ side, value, change }: {
-  side: "left" | "right"; value: number; change: (n: number) => void;
+function Divider({ side, value, limit, change }: {
+  side: "left" | "right"; value: number; limit: number; change: (n: number) => void;
 }) {
   const start = useRef({ x: 0, width: 0 });
   const left = side === "left";
   const direction = left ? 1 : -1;
+  const resize = (n: number) => change(Math.min(limit, n));
   const reset = () => change(left ? 276 : 396);
   return <div role="separator" aria-label={left ? "目录宽度" : "伴读宽度"} aria-orientation="vertical"
-    aria-valuenow={value} aria-valuemin={left ? 210 : 300} aria-valuemax={left ? 420 : 560}
+    aria-valuenow={value} aria-valuemin={left ? 210 : 300} aria-valuemax={limit}
     tabIndex={0} title="拖动或用方向键调整，双击恢复默认宽度"
     className="w-1 cursor-col-resize hover:bg-[var(--accent-gold)] focus-visible:bg-[var(--accent-gold)] shrink-0 touch-none relative before:absolute before:-inset-x-1 before:inset-y-0 before:z-10"
     onDoubleClick={reset}
@@ -54,7 +55,7 @@ function Divider({ side, value, change }: {
       if (e.key === "Enter") reset();
       else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
-        change(value + direction * (e.key === "ArrowLeft" ? -16 : 16));
+        resize(value + direction * (e.key === "ArrowLeft" ? -16 : 16));
       }
     }}
     onPointerDown={e => {
@@ -64,7 +65,7 @@ function Divider({ side, value, change }: {
     }}
     onPointerMove={e => {
       if (e.currentTarget.hasPointerCapture(e.pointerId))
-        change(Math.round(start.current.width + direction * (e.clientX - start.current.x)));
+        resize(Math.round(start.current.width + direction * (e.clientX - start.current.x)));
     }}/>;
 }
 
@@ -131,9 +132,17 @@ export function ReaderWorkbench() {
     return () => window.removeEventListener("resize", resize);
   }, []);
   const stacked = width < 560;
-  const compact = width - leftWidth - (rightCollapsed ? 0 : rightWidth) < 530;
+  // In compact windows the two side panels share a slot. Keep their saved
+  // widths intact so that widening the window restores the preferred layout.
+  const compact = width < 1120;
   const hideLeft = focus || leftCollapsed || (compact && !showToc);
-  const sidebarWidth = Math.min(rightWidth, Math.max(300, width - (hideLeft ? 0 : leftWidth) - 256));
+  const hideRight = focus || rightCollapsed || (compact && !hideLeft);
+  const minimumDocument = Math.min(540, Math.floor(width / 2));
+  const remaining = width - minimumDocument;
+  const tocLimit = Math.min(420, Math.max(210, remaining - (hideRight ? 4 : 360 + 8)));
+  const tocWidth = Math.min(leftWidth, tocLimit);
+  const sidebarLimit = Math.min(560, Math.max(300, remaining - (hideLeft ? 4 : tocWidth + 8)));
+  const sidebarWidth = Math.min(rightWidth, sidebarLimit);
   const captureZoom = useRef<() => void>(null);
   const study = useRef<StudyHandle>(null);
   const changeScale = (step: number) => {
@@ -196,7 +205,7 @@ export function ReaderWorkbench() {
         <button type="button" className="cursor-pointer shrink-0 py-1 hover:underline"
           onClick={() => setFocus(false)}>退出沉浸 · Esc</button>
       </header> : <header
-        className="reader-bar border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs"
+        className="reader-bar border-b px-3 py-2 flex items-center justify-between gap-2 shrink-0 text-xs"
         style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -283,8 +292,8 @@ export function ReaderWorkbench() {
               <Minus size={12} />
             </button>
             <button type="button" className="px-1.5 cursor-pointer" aria-label="适合页宽"
-              title="按当前阅读区宽度排放页面" aria-pressed={fit} onClick={() => changeScale(0)}>
-              {fit ? "适宽 · " : ""}{Math.round(scale * 100)}%
+              title="恢复适读宽度，自动放大最多 150%，可用加号继续放大" aria-pressed={fit} onClick={() => changeScale(0)}>
+              {fit ? "适读 · " : ""}{Math.round(scale * 100)}%
             </button>
             <button
               type="button"
@@ -301,7 +310,7 @@ export function ReaderWorkbench() {
         <div className="flex items-center gap-2">
           {!!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
             title="本地识别、校订和页批注" onClick={() => {
-              if (stacked) setShowToc(false);
+              if (compact) setShowToc(false);
               setRightCollapsed(false);
               setActiveRightTab("marginalia");
             }}/>}
@@ -324,7 +333,7 @@ export function ReaderWorkbench() {
             aria-keyshortcuts="F8" onClick={() => setFocus(true)} className="border p-1 rounded-sm cursor-pointer">
             <Maximize2 size={13}/>
           </button>
-          <ReadingSettings pdf={{scale, fit, change:changeScale}} rightInset={rightCollapsed ? 0 : sidebarWidth}/>
+          <ReadingSettings pdf={{scale, fit, change:changeScale}} rightInset={hideRight || stacked ? 0 : sidebarWidth}/>
           <button
             type="button"
             aria-label="切换日夜主题"
@@ -338,10 +347,10 @@ export function ReaderWorkbench() {
           <button
             type="button"
             onClick={() => {
-              if (stacked && !hideLeft) { setShowToc(false); setRightCollapsed(false); }
+              if (compact && !hideLeft) { setShowToc(false); setRightCollapsed(false); }
               else setRightCollapsed(!rightCollapsed);
             }}
-            title="折叠/展开右栏" aria-label="伴读与笔记" aria-expanded={!rightCollapsed && (!stacked || hideLeft)}
+            title="折叠/展开右栏" aria-label="伴读与笔记" aria-expanded={!hideRight}
             className="border p-1 rounded-[2px] cursor-pointer"
             style={{ borderColor: "var(--border-hairline)" }}
           >
@@ -355,15 +364,15 @@ export function ReaderWorkbench() {
       <div className={"relative flex-1 flex overflow-hidden" + (stacked ? " flex-col" : "")}>
         {!hideLeft ? (
           <>
-            <div style={stacked ? {width:"100%", height:"30%"} : {width:leftWidth}} className="shrink-0 h-full min-w-0 overflow-hidden">
-              <TocSidebar />
+            <div style={stacked ? {width:"100%", height:"30%"} : {width:tocWidth}} className="shrink-0 h-full min-w-0 overflow-hidden">
+              <TocSidebar onShowTerms={()=>setShowToc(false)}/>
             </div>
-            {!stacked && <Divider side="left" value={leftWidth} change={setLeftWidth}/>}
+            {!stacked && <Divider side="left" value={tocWidth} limit={tocLimit} change={setLeftWidth}/>}
           </>
         ) : null}
 
         {/* 中栏：主读 PDF.js 阅读区（绝对主角） */}
-        <main className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
+        <main className="flex-1 flex flex-col min-w-0 overflow-hidden relative bg-[var(--reader-desk)]">
 
           {/* 浮动全书检索抽屉 */}
           {searchOpen && !focus ? (
@@ -438,11 +447,11 @@ export function ReaderWorkbench() {
             </div>
           ) : null}
           <PdfPane study={study} captureZoom={captureZoom} bookId={manifest.book_id} slot="primary" fit={fit}
-            onShowSidebar={() => setFocus(false)} onScale={setScale} tone={original ? "original" : theme} />
+            onShowSidebar={() => { setShowToc(false); setFocus(false); }} onScale={setScale} tone={original ? "original" : theme} />
         </main>
 
-        {!stacked && !focus && !rightCollapsed && <Divider side="right" value={sidebarWidth} change={setRightWidth}/>}
-        <div hidden={focus || rightCollapsed || (stacked && !hideLeft)}
+        {!stacked && !hideRight && <Divider side="right" value={sidebarWidth} limit={sidebarLimit} change={setRightWidth}/>}
+        <div hidden={hideRight}
           style={stacked ? {width:"100%",height:"55%"} : {width:sidebarWidth}}
           className="shrink-0 h-full min-w-0 overflow-hidden">
           <QaSidebar />

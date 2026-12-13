@@ -7,7 +7,7 @@ import {
   Sparkles,
   Sun,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { ModelAdvice, modelKey } from "../reader/ReadingModels";
 import { ReadingSettings } from "../common/ReadingSettings";
 import { TextRepair } from "../common/TextRepair";
@@ -40,7 +40,7 @@ export function PreludeView() {
   const {
     theme,
     toggleTheme,
-    manifest, toc,
+    manifest, toc, preludeChapterId,
     prelude,
     threads,
     panes,
@@ -61,7 +61,7 @@ export function PreludeView() {
   const [settings, setSettings] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState("");
-  const [activeTab, setActiveTab] = useState<PreludeTab>("reading_map");
+  const [activeTab, setActiveTab] = useState<PreludeTab>(preludeChapterId ? "chapters" : "reading_map");
   const [termQuery, setTermQuery] = useState("");
   const [chosenPreset, setSelectedPresetId] = useState<string | null>(null);
   const selectedPresetId = chosenPreset ?? modelPresets.find(p =>
@@ -79,9 +79,20 @@ export function PreludeView() {
   useEffect(() => {
     setSelection(null);
     setExpandedChapters(new Set());
-    setActiveChapterId(null);
-    setActiveTab("reading_map");
-  }, [bookId]);
+    setActiveChapterId(preludeChapterId);
+    setActiveTab(preludeChapterId ? "chapters" : "reading_map");
+  }, [bookId, preludeChapterId]);
+  useLayoutEffect(() => {
+    if (!preludeChapterId) return;
+    const entry = document.getElementById("prelude-nav-" + preludeChapterId);
+    if (entry?.parentElement) {
+      const nav = entry.parentElement;
+      nav.scrollTop += entry.getBoundingClientRect().top - nav.getBoundingClientRect().top - nav.clientHeight/2;
+    }
+    const chapter = document.getElementById("prelude-chapter-" + preludeChapterId);
+    chapter?.scrollIntoView({block:"start", behavior:"instant"});
+    chapter?.focus({preventScroll:true});
+  }, [preludeChapterId]);
   const isRunning =
     manifest?.prelude_state.status === "running" ||
     (streamProgress !== null &&
@@ -678,6 +689,8 @@ export function PreludeView() {
                   return (
                     <button
                       key={cb.node_id}
+                      id={"prelude-nav-" + cb.node_id}
+                      aria-current={selected ? "location" : undefined}
                       type="button"
                       onClick={() => {
                         setActiveChapterId(cb.node_id);
@@ -720,6 +733,7 @@ export function PreludeView() {
                   <section
                     key={cb.node_id}
                     id={`prelude-chapter-${cb.node_id}`}
+                    tabIndex={-1}
                     className="scroll-mt-20 border p-5 space-y-3"
                     style={{
                       borderColor: "var(--border-hairline)",

@@ -1,105 +1,86 @@
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ArrowRight, RefreshCw } from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useReaderStore } from "../../store/readerStore";
 import type { TocNode } from "../../types/bookpack";
 import { ScholarlyMarkdown } from "../common/ScholarlyMarkdown";
 
 function flattenToc(nodes: TocNode[]): TocNode[] {
-  const out: TocNode[] = [];
-  for (const n of nodes) {
-    out.push(n);
-    if (n.children?.length) {
-      out.push(...flattenToc(n.children));
-    }
-  }
-  return out;
+  return nodes.flatMap(node => [node, ...flattenToc(node.children ?? [])]);
 }
 
 function normalizeTitle(t: string): string {
   return t.replace(/\s+/g, "").toLowerCase();
 }
 
-function TocItem({
-  node,
-  currentPage,
-  onJump,
-}: {
-  node: TocNode;
-  currentPage: number;
-  onJump: (p: number) => void;
-}) {
-  const isCurrent = currentPage >= node.start_page && currentPage <= node.end_page;
-  return (
-    <div className="min-w-0">
-      <button
-        type="button"
-        onClick={() => onJump(node.start_page)}
-        title={node.title}
-        className="w-full text-left py-1.5 pr-2.5 flex items-baseline justify-between gap-2 text-xs transition-colors cursor-pointer min-w-0"
-        style={{
-          paddingLeft: `${Math.max(10, node.level * 12)}px`,
-          color: isCurrent ? "var(--text-primary)" : "var(--text-secondary)",
-          fontWeight: isCurrent ? 600 : 400,
-          backgroundColor: isCurrent ? "var(--accent-gold-soft)" : "transparent",
-          borderLeft: isCurrent
-            ? "2px solid var(--accent-gold)"
-            : "2px solid transparent",
-        }}
-      >
-        <span className="truncate min-w-0">{node.title}</span>
-        <span className="font-index text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
-          {node.start_page}
-        </span>
-      </button>
-      {node.children.map((child) => (
-        <TocItem
-          key={child.node_id}
-          node={child}
-          currentPage={currentPage}
-          onJump={onJump}
-        />
-      ))}
-    </div>
-  );
-}
+type Tab = "toc" | "chapter";
 
-export function TocSidebar() {
+export function TocSidebar({onShowTerms}: {onShowTerms: () => void}) {
   const {
-    activeBookId,
-    toc,
-    prelude,
-    panes,
-    jumpToPage,
-    reparseToc,
-    setViewMode,
-    setRightCollapsed,
-    setActiveRightTab,
+    activeBookId, toc, prelude, panes, jumpToPage, reparseToc, setViewMode,
+    setRightCollapsed, setActiveRightTab, setDictionaryQuery,
   } = useReaderStore();
   const [reparsing, setReparsing] = useState(false);
-  const [reparseHint, setReparseHint] = useState<string | null>(null);
-  const [briefOpen, setBriefOpen] = useState(true);
+  const [reparseHint, setReparseHint] = useState("");
+  const [tab, setTab] = useState<Tab>("toc");
   const currentPage = panes.primary.currentPage;
+  const nodes = useMemo(() => flattenToc(toc?.nodes ?? []), [toc]);
+  const containsPage = (n: {start_page: number; end_page: number}) =>
+    currentPage >= n.start_page && currentPage <= n.end_page;
+  const active = nodes.reduce<TocNode | undefined>((best, node) =>
+    containsPage(node) && (!best || node.level >= best.level) ? node : best, undefined);
+  const briefs = prelude?.chapter_briefs.filter(containsPage) ?? [];
+  // A chapter may cover many subsections. Keep its own title and range in that case.
+  const brief = briefs.find(b => b.node_id === active?.node_id) ??
+    briefs.sort((a,b) => (a.end_page-a.start_page) - (b.end_page-b.start_page))[0];
+  const matchingNode = brief && nodes.find(n=>n.node_id === brief.node_id);
+  const mismatch = matchingNode && normalizeTitle(matchingNode.title) !== normalizeTitle(brief.title);
 
-  const activeTocNode = useMemo(() => {
-    const flat = flattenToc(toc?.nodes ?? []);
-    let best: TocNode | null = null;
-    for (const node of flat) {
-      if (currentPage >= node.start_page && currentPage <= node.end_page) {
-        if (!best || node.level >= best.level) {
-          best = node;
-        }
-      }
-    }
-    return best;
-  }, [toc, currentPage]);
+  const list = useRef<HTMLDivElement>(null);
+  const row = useRef<HTMLButtonElement>(null);
+  const browsing = useRef(false);
+  const chapter = useRef<HTMLDivElement>(null);
 
-  const activeBrief = prelude?.chapter_briefs.find(
-    (b) => currentPage >= b.start_page && currentPage <= b.end_page
-  );
+  function browse() {
+    // Cancel a pending animation when a wheel, touch or scrollbar takes over.
+    const el = list.current;
+    if (el && !browsing.current) el.scrollTo({top:el.scrollTop, behavior:"instant"});
+    browsing.current = true;
+  }
 
-  const briefTitleMismatch =
-    Boolean(activeTocNode && activeBrief) &&
-    normalizeTitle(activeTocNode!.title) !== normalizeTitle(activeBrief!.title);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (tab !== "toc" || !el) return;
+    const reveal = (animate: boolean) => {
+      const button = row.current;
+      if (!button || browsing.current) return;
+      const bounds = el.getBoundingClientRect();
+      const item = button.getBoundingClientRect();
+      const delta = item.top < bounds.top ? item.top - bounds.top - 8 :
+        item.bottom > bounds.bottom ? item.bottom - bounds.bottom + 8 : 0;
+      if (delta) el.scrollBy({
+        // On long jumps leave context on both sides of the new section.
+        top: Math.abs(delta) >= el.clientHeight ? item.top - bounds.top - el.clientHeight * .4 : delta,
+        behavior: animate && Math.abs(delta) < el.clientHeight &&
+          !window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "smooth" : "instant",
+      });
+    };
+    reveal(true);
+    let height = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      if (height !== el.clientHeight) { height = el.clientHeight; reveal(false); }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [tab, currentPage, active?.node_id]);
+
+  useLayoutEffect(() => {
+    if (chapter.current) chapter.current.scrollTop = 0;
+  }, [brief?.node_id]);
+
+  function selectTab(next: Tab) {
+    browsing.current = false;
+    setTab(next);
+  }
 
   const jumpFromBrief = (pg: number, quote?: string) => {
     const ref = prelude?.inline_citations?.find(c => c.page_num === pg && c.requested_quote === quote);
@@ -108,169 +89,90 @@ export function TocSidebar() {
     } : undefined);
   };
 
-  const handleReparse = async () => {
+  async function handleReparse() {
     if (!activeBookId || reparsing) return;
     setReparsing(true);
-    setReparseHint(null);
     try {
       const next = await reparseToc(activeBookId);
-      setReparseHint(`已识别 ${next.nodes.length} 节`);
-      setTimeout(() => setReparseHint(null), 2600);
+      setReparseHint("已识别 " + flattenToc(next.nodes).length + " 节");
+      setTimeout(() => setReparseHint(""), 2600);
     } catch (err) {
       setReparseHint(err instanceof Error ? err.message : "重解析失败");
-    } finally {
-      setReparsing(false);
-    }
-  };
+    } finally { setReparsing(false); }
+  }
 
-  return (
-    <aside
-      className="h-full w-full min-w-0 flex flex-col border-r overflow-hidden"
-      style={{
-        borderColor: "var(--border-hairline)",
-        backgroundColor: "var(--bg-surface)",
-      }}
-    >
-      {/* 目录树 */}
-      <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden py-3">
-        <div className="px-3 pb-2 flex items-center justify-between gap-1 min-w-0">
-          <span
-            className="font-index text-[10.5px] uppercase tracking-wider truncate"
-            style={{ color: "var(--text-muted)" }}
-          >
-            目录 · CONTENTS
-          </span>
-          <button
-            type="button"
-            onClick={() => void handleReparse()}
-            disabled={reparsing || !activeBookId}
-            title="不修改原 PDF，重新识别章节目录"
-            className="p-1 rounded-[2px] border cursor-pointer disabled:opacity-40 flex items-center gap-1 text-[10px] font-index shrink-0"
-            style={{
-              borderColor: "var(--border-hairline)",
-              color: "var(--text-secondary)",
-              backgroundColor: "var(--bg-elevated)",
-            }}
-          >
-            <RefreshCw size={11} className={reparsing ? "animate-spin" : ""} />
-            {reparseHint ? <span>{reparseHint}</span> : null}
-          </button>
-        </div>
-        {toc?.nodes.length ? (
-          toc.nodes.map((n) => (
-            <TocItem
-              key={n.node_id}
-              node={n}
-              currentPage={currentPage}
-              onJump={(p) => jumpToPage(p)}
-            />
-          ))
-        ) : (
-          <div className="px-3 text-xs" style={{ color: "var(--text-muted)" }}>
-            无目录条目
-          </div>
-        )}
+  return <aside aria-label="章节导航"
+    className="h-full min-w-0 flex flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-elevated)]">
+    <div className="flex items-center border-b border-[var(--border-hairline)] px-2 gap-2 shrink-0">
+      <div role="tablist" aria-label="阅读导航" className="flex flex-1 text-xs"
+        onKeyDown={e=>{
+          if (!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
+          e.preventDefault();
+          const next = e.key === "Home" ? "toc" : e.key === "End" ? "chapter" : tab === "toc" ? "chapter" : "toc";
+          selectTab(next);
+          document.getElementById("nav-tab-"+next)?.focus({preventScroll:true});
+        }}>
+        {(["toc","chapter"] as const).map(id=>
+          <button key={id} role="tab" id={"nav-tab-"+id} aria-selected={tab===id}
+            aria-controls={"nav-panel-"+id} tabIndex={tab===id ? 0 : -1}
+            className="reader-nav-tab" onClick={()=>selectTab(id)}>
+            {id==="toc" ? "目录" : "本章导读"}
+          </button>)}
       </div>
+      {tab==="toc" && <button type="button" onClick={()=>void handleReparse()}
+        disabled={reparsing || !activeBookId} aria-label="重新识别章节目录"
+        title="不修改原 PDF，重新识别章节目录"
+        className="p-1.5 rounded-sm cursor-pointer disabled:opacity-40 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+        <RefreshCw size={13} className={reparsing ? "animate-spin" : ""}/>
+      </button>}
+    </div>
+    {reparseHint && <p role="status" className="text-xs break-words p-2">{reparseHint}</p>}
+    <div ref={list} id="nav-panel-toc" role="tabpanel" aria-labelledby="nav-tab-toc"
+      hidden={tab!=="toc"} className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-2"
+      onWheel={browse} onPointerDown={browse} onPointerLeave={()=>{browsing.current=false;}}
+      onKeyDown={browse} onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) browsing.current=false;}}>
+      {nodes.map(node => {
+        const current = node === active;
+        return <button key={node.node_id} ref={current ? row : undefined} type="button"
+          aria-current={current ? "location" : undefined} data-active-toc={current || undefined}
+          onClick={()=>{browsing.current=false; jumpToPage(node.start_page);}} title={node.title}
+          className="reader-toc-row"
+          style={{paddingLeft: 12 + Math.min(5,Math.max(0,node.level-1))*13}}>
+          <span className="truncate">{node.title}</span>
+          <span className="font-index text-[11px] shrink-0">{node.start_page}</span>
+        </button>;
+      })}
+      {!nodes.length && <p className="px-3 py-2 text-xs text-[var(--text-secondary)]">无目录条目</p>}
+    </div>
 
-      {/* 当前章微导读卡（随翻页联动，严格禁止横向溢出） */}
-      {activeBrief && <div
-        className={`border-t min-w-0 overflow-x-hidden ${briefOpen ? "max-h-[48%] overflow-y-auto" : "shrink-0"}`}
-        style={{
-          borderColor: "var(--border-hairline)",
-          backgroundColor: "var(--bg-elevated)",
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => setBriefOpen((v) => !v)}
-          className="w-full px-3 py-2 flex items-center justify-between gap-2 cursor-pointer"
-        >
-          <span
-            className="inline-flex items-center gap-1 font-index text-[10.5px] uppercase tracking-wider min-w-0 truncate"
-            style={{ color: "var(--accent-gold)" }}
-          >
-            {briefOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-            <span>当前章微导读卡</span>
-          </span>
-          <span className="font-index text-[10.5px] shrink-0" style={{ color: "var(--text-muted)" }}>
-            p.{currentPage}
-          </span>
+    <div id="nav-panel-chapter" role="tabpanel" aria-labelledby="nav-tab-chapter"
+      hidden={tab!=="chapter"} tabIndex={0} ref={chapter}
+      className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 text-sm leading-relaxed break-words">
+      {tab==="chapter" && <>
+        <button className="inline-flex gap-1.5 items-center text-xs cursor-pointer text-[var(--accent-gold)] hover:underline"
+          onClick={()=>setViewMode("prelude",brief?.node_id)}>
+          {brief ? "在导读台全宽查看" : "前往导读台"}<ArrowRight size={13}/>
         </button>
-
-        {briefOpen ? (
-          <div className="px-3 pb-3 space-y-2 min-w-0 break-words">
-                <div className="space-y-0.5 min-w-0">
-                  <div className="font-editorial text-[13.5px] font-semibold leading-snug break-words">
-                    {activeTocNode?.title || activeBrief.title}
-                  </div>
-                  {activeTocNode ? (
-                    <div className="font-index text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      p.{activeTocNode.start_page}–{activeTocNode.end_page}
-                    </div>
-                  ) : null}
-                </div>
-
-                <ScholarlyMarkdown
-                  variant="sidebar"
-                  content={activeBrief.core_thesis}
-                  onJumpPage={jumpFromBrief}
-                />
-                {activeBrief.argument_steps.length > 0 && (
-                  <details className="text-xs">
-                    <summary className="cursor-pointer text-[var(--accent-gold)]">展开论证与回读问题</summary>
-                    {activeBrief.argument_steps.map((step, i) => <ScholarlyMarkdown key={i}
-                      content={step} variant="sidebar" onJumpPage={jumpFromBrief} />)}
-                  </details>
-                )}
-
-                {activeBrief.polemical_targets.length > 0 ? (
-                  <div className="text-[11px] leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
-                    <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                      交锋对象：
-                    </span>
-                    {activeBrief.polemical_targets.join("、")}
-                  </div>
-                ) : null}
-
-                {activeBrief.key_terms.length > 0 ? (
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {activeBrief.key_terms.map((term) => (
-                      <button
-                        key={term}
-                        type="button"
-                        onClick={() => {
-                          setRightCollapsed(false);
-                          setActiveRightTab("glossary");
-                        }}
-                        className="font-term text-[10.5px] border px-1.5 py-0.5 rounded-[2px] cursor-pointer max-w-full truncate"
-                        style={{
-                          borderColor: "var(--border-hairline)",
-                          backgroundColor: "var(--bg-surface)",
-                        }}
-                      >
-                        {term}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-
-                {briefTitleMismatch ? (
-                  <button
-                    type="button"
-                    onClick={() => setViewMode("prelude")}
-                    className="w-full text-left border px-2 py-1 rounded-[2px] text-[10.5px] leading-snug cursor-pointer"
-                    style={{
-                      borderColor: "var(--border-hairline)",
-                      backgroundColor: "var(--bg-surface)",
-                      color: "var(--accent-gold)",
-                    }}
-                  >
-                    目录已更新，可前往导读台按新章节重新生成微导读卡 →
-                  </button>
-                ) : null}
+        {brief ? <article key={brief.node_id} className="mt-4 space-y-4">
+          <div>
+            <h2 className="font-editorial font-semibold text-lg">{brief.title}</h2>
+            <p className="font-index text-xs text-[var(--text-secondary)] mt-1">p.{brief.start_page}–{brief.end_page}</p>
           </div>
-        ) : null}
-      </div>}
-    </aside>
-  );
+          {mismatch && <p className="text-xs text-[var(--accent-vermilion)]">导读标题与当前目录不同，请对照原文核查。</p>}
+          <ScholarlyMarkdown variant="sidebar" content={brief.core_thesis} onJumpPage={jumpFromBrief}/>
+          {brief.argument_steps.length > 0 && <details>
+            <summary className="cursor-pointer text-[var(--accent-gold)]">展开论证与回读问题</summary>
+            {brief.argument_steps.map((step,i)=>
+              <ScholarlyMarkdown key={i} content={step} variant="sidebar" onJumpPage={jumpFromBrief}/>)}
+          </details>}
+          {brief.polemical_targets.length > 0 && <p>交锋对象　{brief.polemical_targets.join("、")}</p>}
+          <div className="flex flex-wrap gap-2">{brief.key_terms.map((term,i)=>
+            <button key={i} className="text-xs border border-[var(--border-hairline)] rounded-sm px-2 py-1 max-w-full truncate cursor-pointer"
+              onClick={()=>{ onShowTerms(); setDictionaryQuery(term); setRightCollapsed(false); setActiveRightTab("glossary"); }}>
+              {term}
+            </button>)}</div>
+        </article> : <p className="mt-5 text-[var(--text-secondary)]">第 {currentPage} 页暂无对应章节导读。</p>}
+      </>}
+    </div>
+  </aside>;
 }

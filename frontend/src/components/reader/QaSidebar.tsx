@@ -1314,10 +1314,10 @@ export function QaSidebar() {
           {/* 底部输入与原生 Harness 模型/推理强度直切区 */}
           <form
             onSubmit={handleSend}
-            className="border-t px-2.5 py-2 space-y-1.5 shrink-0 min-w-0 max-h-[68%] overflow-auto"
+            className="qa-composer border-t px-2.5 py-2 space-y-1.5 shrink-0 min-w-0 max-h-[68%] overflow-auto"
             style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
           >
-            <div className="flex items-center gap-2 text-xs">
+            <div className="qa-selectors text-xs">
               <label className="flex shrink-0 items-center gap-1">
                 <span className="sr-only">阅读方式</span>
                 <select aria-label="阅读方式" title="阅读方式 · 自动根据问题选择，也可手动切换" value={readingChoice} disabled={streaming}
@@ -1328,7 +1328,7 @@ export function QaSidebar() {
                     <option key={value} value={value}>{value === "auto" ? "自动模式" : label}</option>)}
                 </select>
               </label>
-              {currentMode && readingChoice === "auto" && <span className="max-w-[5em] truncate text-[11px] text-[var(--text-secondary)]" aria-live="polite">
+              {currentMode && readingChoice === "auto" && <span className="qa-last-mode text-[11px] text-[var(--text-secondary)]" aria-live="polite">
                 {(streamingManifest ? "本轮 · " : "上轮 · ") + readingNames[currentMode]}
               </span>}
             {modelLoadError ? (
@@ -1427,7 +1427,8 @@ export function QaSidebar() {
                     void handleSend();
                   }
                 }}
-                placeholder={`针对第 ${activeSelection?.page_num ?? panes.primary.currentPage} 页提问（Enter 发送，Shift+Enter 换行）…`}
+                placeholder={`针对第 ${activeSelection?.page_num ?? panes.primary.currentPage} 页提问…`}
+                title="Enter 发送，Shift+Enter 换行"
                 className="qa-input flex-1 min-w-0 border px-2.5 py-1.5 rounded-[2px] resize-none outline-none"
                 style={{
                   borderColor: "var(--border-hairline)",
