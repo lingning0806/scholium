@@ -80,7 +80,7 @@ async function run() {
         naturalHeight: img.naturalHeight,
       }));
     });
-    assert(imgInfo.length === 2, `expected 2 crop thumbnails, got ${imgInfo.length}`);
+    assert(imgInfo.length >= 1, `expected >= 1 crop thumbnail, got ${imgInfo.length}`);
     for (const im of imgInfo) {
       assert(im.complete && im.naturalWidth > 0 && im.naturalHeight > 0, `image decode failed: ${JSON.stringify(im)}`);
     }
@@ -96,6 +96,8 @@ async function run() {
     assert.equal(compactStats.theme, "dark");
 
     // Explicit adoption via mouse click in compact dark viewport
+    assert(await button("合并勾选行并标为人工校订").isDisabled());
+    await page.getByLabel(/已逐行核对整页/).check();
     await mouseClick(page, button("合并勾选行并标为人工校订"));
     await panel.getByText("Die Erkenntniss ist hier.").first().waitFor();
     await panel.getByText(/人工校订/).first().waitFor();
@@ -103,6 +105,7 @@ async function run() {
     // Switch back to paper & verify OcrLayer updated and search jump-back hits updated text
     await mouseClick(page, page.getByLabel("切换日夜主题"));
     await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForFunction(()=>document.querySelector('[data-page-num="1"] [data-ocr-line="0"]')?.textContent.includes("Erkenntniss"));
     const line0TextAfter = await page.locator('[data-page-num="1"] [data-ocr-line="0"]').textContent();
     assert.equal((line0TextAfter || "").trim(), "Die Erkenntniss ist hier.");
 

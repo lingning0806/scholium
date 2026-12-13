@@ -32,7 +32,7 @@ def _cap_and_write(png_bytes: bytes, dest: Path, *, max_side: int = 1280,
         scale = min(1.0, max_side / max(1, max(w, h)), (max_pixels / max(1, w * h)) ** 0.5)
         if scale < 1.0:
             rgb = rgb.resize(
-                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                (max(1, int(w * scale)), max(1, int(h * scale))),
                 Image.Resampling.LANCZOS,
             )
         rgb.save(dest, format="PNG")
@@ -58,22 +58,23 @@ def main() -> int:
         sys.stderr.write(f"Model directory not found: {model_dir}\n")
         return 2
 
+    metadata = model_dir / "inference.yml"
+    if not metadata.is_file() or "PaddleOCR-VL-1.8-0.9B" not in metadata.read_text(encoding="utf-8"):
+        sys.stderr.write("Expected a local PaddleOCR-VL-1.8-0.9B model.\n")
+        return 2
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    import paddleocr
-
-    # Redirect model logs away from stdout so the JSONL protocol stays clean.
-    orig_stdout = sys.stdout
+    # Reserve a UTF-8 protocol descriptor before importing native libraries.
+    orig_stdout = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    os.dup2(2, 1)
     sys.stdout = sys.stderr
-    try:
-        pipeline = paddleocr.PaddleOCRVL(
-            vl_rec_model_dir=str(model_dir),
-            use_layout_detection=False,
-            cpu_threads=max(1, args.cpu_threads),
-            enable_mkldnn=False,
-        )
-    finally:
-        sys.stdout = orig_stdout
+    import paddleocr
+    pipeline = paddleocr.PaddleOCRVL(
+        pipeline_version="v1.8", device="cpu", use_queues=False,
+        use_doc_orientation_classify=False, use_doc_unwarping=False,
+        vl_rec_model_dir=str(model_dir), use_layout_detection=False,
+        cpu_threads=max(1, args.cpu_threads), enable_mkldnn=False,
+    )
 
     orig_stdout.write(json.dumps({"ready": True, "refiner": "paddle_vl18"}) + "\n")
     orig_stdout.flush()
@@ -91,20 +92,13 @@ def main() -> int:
             try:
                 png_bytes = base64.b64decode(req["png_b64"])
                 _cap_and_write(png_bytes, crop_path)
-                sys.stdout = sys.stderr
-                try:
-                    res = pipeline.predict(
-                        str(crop_path),
-                        use_layout_detection=False,
-                        prompt_label=str(req.get("prompt") or "ocr"),
-                    )
-                finally:
-                    sys.stdout = orig_stdout
+                res = pipeline.predict(
+                    str(crop_path), use_layout_detection=False, prompt_label="ocr",
+                )
                 lines = _extract_lines(res)
                 resp = {"id": req_id, "ok": True, "lines": lines, "raw_text": "\n".join(lines)}
-            except Exception as exc:
-                sys.stdout = orig_stdout
-                resp = {"id": req_id, "ok": False, "error": str(exc)}
+            except Exception:
+                resp = {"id": req_id, "ok": False, "error": "Crop recognition failed"}
             orig_stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             orig_stdout.flush()
     return 0

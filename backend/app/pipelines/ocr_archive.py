@@ -21,7 +21,9 @@ def now() -> str:
 
 
 def version_id(record: PageOcr) -> str:
-    return hashlib.sha256(record.model_dump_json().encode()).hexdigest()
+    # Preserve filenames written before the optional refinement field existed.
+    exclude = {"refinement"} if record.refinement is None else set()
+    return hashlib.sha256(record.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
 def _path(root: Path, page: int, key: str) -> Path:
@@ -41,13 +43,19 @@ def versions(root: Path, sha: str, page: int) -> dict[str, PageOcr]:
             if getattr(path.stat(), "st_flags", 0) & 0x40000000:
                 continue
             record = PageOcr.model_validate_json(path.read_bytes())
-            if record.source_sha256 == sha and record.page_num == page and version_id(record) == path.stem:
+            if record.source_sha256 != sha or record.page_num != page:
+                continue
+            key = version_id(record)
+            # Early two-stage builds serialized refinement=null even for plain OCR.
+            if path.stem == key or (record.refinement is None and
+                    hashlib.sha256(record.model_dump_json().encode()).hexdigest() == path.stem):
                 records[path.stem] = record
         except (ValueError, OSError):
             continue
     current = read_cached(root, sha, page)
     if current:
-        records[version_id(current)] = current
+        if current not in records.values():
+            records[version_id(current)] = current
     return records
 
 

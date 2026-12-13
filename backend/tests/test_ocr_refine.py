@@ -58,7 +58,7 @@ def test_anti_bleed_crop_and_pixel_cap(tmp_path):
     )
     bpix = pymupdf.Pixmap(big_png)
     assert max(bpix.width, bpix.height) <= ocr_refine.BLOCK_MAX_SIDE
-    assert bpix.width * bpix.height <= ocr_refine.BLOCK_MAX_PIXELS + 2500
+    assert bpix.width * bpix.height <= ocr_refine.BLOCK_MAX_PIXELS
 
 
 def test_block_to_line_fallback_and_skew_gate(tmp_path):
@@ -135,7 +135,7 @@ def test_subprocess_refiner_lazy_start_and_idle_unload(tmp_path):
         "    sys.stdout.flush()\n",
         encoding="utf-8",
     )
-    mgr = ocr_refine.ManagedSubprocessRefiner(f"{sys.executable} {worker}", idle_seconds=1)
+    mgr = ocr_refine.ManagedSubprocessRefiner(f'"{sys.executable}" "{worker}"' , idle_seconds=1)
     assert mgr.status().available
     assert not mgr.is_running()
     out = mgr.refine_crop(b"\x89PNG\r\n\x1a\n")
@@ -232,6 +232,10 @@ def test_refine_api_candidate_isolation_adoption_and_legacy_compat(local, tmp_pa
         hits = local.get(base + "/search", params={"q": "Erkenntniss"}).json()
         assert len(hits) == 1 and hits[0]["box" if "box" in hits[0] else "bbox"] == [0.10, 0.12, 0.70, 0.16]
 
+        assert local.post(base + "/ocr/1/refine", json={
+            "expected": reviewed["revision"], "region_bbox": [0.05,0.1,0.85,0.4],
+        }).status_code == 409
+        assert local.get(base + "/ocr/1").json()["revision"] == adopted["revision"]
         # Manual region_bbox refinement works and does not touch active cache
         reg = local.post(base + "/ocr/1/refine", json={
             "expected": adopted["revision"], "region_bbox": [0.05, 0.10, 0.85, 0.40],
@@ -299,3 +303,68 @@ def test_pre_refinement_history_keeps_original_key(tmp_path):
 
 def test_missing_binary_reports_unavailable():
     assert not ocr_refine.ManagedSubprocessRefiner("not-a-real-refiner-x80").status().available
+
+
+@pytest.mark.parametrize("fault", ["early", "bad", "badid", "handshake", "blocked", "reading", "stderr"])
+def test_worker_recovery_and_boundaries(tmp_path, monkeypatch, fault):
+    import subprocess
+    import os
+    worker = tmp_path / "dummy worker.py"
+    worker.write_text("""
+import sys, os, json, time, signal
+fault=sys.argv[1]
+if hasattr(signal,"SIGTERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+assert "GEMINI_API_KEY" not in os.environ and "SCHOLIUM_DATA_DIR" not in os.environ
+if fault=="early": sys.exit(2)
+if fault=="bad": print("[]",flush=True)
+if fault=="handshake" or fault=="bad": time.sleep(20)
+if fault=="stderr": sys.stderr.write("s"*400000);sys.stderr.flush()
+print('{"ready":true}',flush=True)
+if fault=="blocked": time.sleep(20)
+req=json.loads(input())
+if fault=="reading": time.sleep(20)
+print(json.dumps({"id":"wrong" if fault=="badid" else req["id"],"ok":True,"lines":["ok"]}),flush=True)
+time.sleep(20)
+""", encoding="utf8")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only")
+    children = []
+    spawn = subprocess.Popen
+    def capture(*args, **kwargs):
+        child = spawn(*args, **kwargs)
+        children.append(child)
+        return child
+    monkeypatch.setattr(subprocess, "Popen", capture)
+    manager = ocr_refine.ManagedSubprocessRefiner(f'"{sys.executable}" "{worker}" {fault}')
+    manager.startup_timeout = .4 if fault == "handshake" else 3
+    manager.request_timeout = .35 if fault in ("blocked","reading") else 2
+    start = time.monotonic()
+    try:
+        if fault == "stderr":
+            assert manager.refine_crop(b"test").lines == ["ok"]
+        else:
+            with pytest.raises(page_ocr.OcrError):
+                manager.refine_crop(b"x"*1_000_000)
+            assert not manager.is_running()
+    finally:
+        manager.shutdown()
+    assert children and all(p.returncode is not None and p.stdout.closed and p.stdin.closed for p in children)
+    assert time.monotonic()-start < 8
+
+
+def test_windows_binary_and_stage2_output_contract():
+    assert ocr_refine._command_args(r'"C:\Program Files\OCR\python.exe" D:\model\main.py', windows=True) == [
+        r"C:\Program Files\OCR\python.exe",r"D:\model\main.py"]
+    for data in [None, [], {"lines": "fake"}, {"lines":[None]}, {"lines":[]}]:
+        with pytest.raises(page_ocr.OcrError):
+            ocr_refine._text_output(data)
+    assert not ocr_refine.HttpCropRefiner("http://user:secret@localhost/refine").status().available
+    assert not ocr_refine.HttpCropRefiner("http://localhost:x").status().available
+
+
+def test_true_line_crops_allow_dense_footnotes(tmp_path):
+    pdf = make_scan(tmp_path/"notes.pdf")
+    prev = _page([(.08,.3,.55,.303)])
+    candidate, res = ocr_refine.refine_page_lines(pdf,prev,[0],ocr_refine.MockCropRefiner())
+    assert candidate.lines[0].bbox == prev.lines[0].bbox
+    assert res.diffs[0].crop_png_b64

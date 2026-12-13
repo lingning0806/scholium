@@ -55,7 +55,10 @@ export function OcrRefinePanel({
   ]);
   const [regionResult, setRegionResult] = useState<OcrRefineRegionResult | null>(null);
 
+  const [loadError,setLoadError] = useState(false);
+  const [reviewed,setReviewed] = useState(false);
   function loadRefiners() {
+    setLoadError(false);
     setRefiners(undefined);
     api
       .ocrRefiners()
@@ -65,7 +68,7 @@ export function OcrRefinePanel({
         const ready = list.find((r) => r.available);
         setRefinerId(ready ? ready.id : list[0]?.id ?? "");
       })
-      .catch(() => setRefiners([]));
+      .catch(() => { setLoadError(true); setRefiners([]); });
   }
 
   useEffect(() => {
@@ -81,14 +84,16 @@ export function OcrRefinePanel({
   }
 
   async function runLineRefine() {
-    if (busy || !selected.length || !refinerId) return;
+    if (busy || !selected.length || selected.length>25 || !refinerId) return;
+    setLineResult(null);
+    setReviewed(false);
     setBusy(true);
     setError("");
     setRegionResult(null);
     try {
       const data = await api.refineOcr(book, page, {
         expected: record.revision,
-        line_indices: selected.slice(0, 25),
+        line_indices: selected,
         mode,
         refiner: refinerId,
       });
@@ -112,9 +117,10 @@ export function OcrRefinePanel({
 
   async function runRegionRefine() {
     if (busy || !refinerId) return;
-    const nums = regionCoords.map((v) => Number(v.trim()));
-    if (nums.some((n) => !Number.isFinite(n)) || nums[0] >= nums[2] || nums[1] >= nums[3]) {
-      setError("区域坐标须为 0 到 1 之间且左上小于右下。");
+    setRegionResult(null);
+    const nums = regionCoords.map((v) => v.trim() ? Number(v) : NaN);
+    if (nums.some((n) => !Number.isFinite(n) || n < 0 || n > 1) || nums[2]-nums[0] < .01-1e-9 || nums[3]-nums[1] < .01-1e-9) {
+      setError("请输入 0 到 1 之间的四个坐标，宽和高至少为 0.01。");
       return;
     }
     setBusy(true);
@@ -135,8 +141,12 @@ export function OcrRefinePanel({
     }
   }
 
+  const checked = lineResult?.diffs.filter(d => adoptChecks[d.line_index]) ?? [];
+  const canMerge = reviewed && checked.length > 0 &&
+    checked.every(d => draftEdits[d.line_index]?.trim() && !/[\r\n]/.test(draftEdits[d.line_index]));
+
   async function mergeChecked() {
-    if (!lineResult || busy) return;
+    if (!lineResult || busy || !canMerge) return;
     const merged = record.lines.map((orig, i) => {
       if (adoptChecks[i] && draftEdits[i]?.trim()) {
         return draftEdits[i].trim();
@@ -159,6 +169,7 @@ export function OcrRefinePanel({
 
   async function adoptCandidateVersion() {
     if (!lineResult?.candidate_key || busy) return;
+    if (record.corrected && !window.confirm("当前整页已人工校订。切换到机器候选会改为待核对，手校稿仍保存在识别版本中。继续吗？")) return;
     setBusy(true);
     setError("");
     try {
@@ -182,12 +193,16 @@ export function OcrRefinePanel({
   if (!availableRefiners.length) {
     return (
       <div className="border border-[var(--border-hairline)] rounded-sm p-2.5 space-y-1.5 text-xs">
-        <p className="font-medium">未配置可选本地裁片精读插件</p>
+        <p className="font-medium" role={loadError ? "alert" : "status"}>
+          {loadError ? "无法检测精读插件，请检查本地服务后重试。" :
+            refiners.length ? "本地裁片精读插件不可用" : "未配置可选本地裁片精读插件"}
+        </p>
+        {refiners.map(r=><p key={r.id} className="break-words">{r.label} · {r.detail}</p>)}
         <p className="text-[var(--text-secondary)]">
-          如需对哥特体长 ſ、古希腊文或疑难段落做第二阶段精读，可在后端环境变量配置本地侧车插件；未配置不影响常规 OCR、逐行校订与版本回退。
+          仍可对照原图、逐行校订和回退版本。收起精读即可继续。已安装的常规 OCR 可照常使用。
         </p>
         <button type="button" className={btn} onClick={loadRefiners}>
-          重新检测
+          重新检测精读插件
         </button>
       </div>
     );
@@ -206,7 +221,7 @@ export function OcrRefinePanel({
             className={inputCls}
             value={refinerId}
             disabled={busy}
-            onChange={(e) => setRefinerId(e.target.value)}
+            onChange={(e) => { setRefinerId(e.target.value); setLineResult(null); setRegionResult(null); setError(""); }}
           >
             {availableRefiners.map((r) => (
               <option key={r.id} value={r.id}>
@@ -265,7 +280,7 @@ export function OcrRefinePanel({
               type="checkbox"
               aria-label={`选择第 ${i + 1} 行精读`}
               checked={selected.includes(i)}
-              disabled={busy}
+              disabled={busy || (selected.length >= 25 && !selected.includes(i))}
               onChange={() => toggleIndex(i)}
             />
             <button
@@ -305,6 +320,7 @@ export function OcrRefinePanel({
                 const next = [...regionCoords] as [string, string, string, string];
                 next[k] = e.target.value;
                 setRegionCoords(next);
+                setRegionResult(null);
               }}
             />
           ))}
@@ -350,15 +366,11 @@ export function OcrRefinePanel({
             </p>
           )}
 
+          {lineResult.block_crop_png_b64 && <img
+            src={"data:image/png;base64," + lineResult.block_crop_png_b64} alt="整块裁片原图"
+            className="max-h-44 w-auto max-w-full object-contain border border-[var(--border-hairline)] bg-white"/>}
           {lineResult.alignment_mismatch && (
             <div className="space-y-2">
-              {lineResult.block_crop_png_b64 && (
-                <img
-                  src={`data:image/png;base64,${lineResult.block_crop_png_b64}`}
-                  alt="整块裁片原图"
-                  className="max-h-44 w-auto max-w-full object-contain border border-[var(--border-hairline)] bg-white"
-                />
-              )}
               <pre className="whitespace-pre-wrap break-words bg-[var(--bg-canvas)] p-2 border border-[var(--border-hairline)] rounded-sm select-text">
                 {lineResult.raw_block_lines.join("\n")}
               </pre>
@@ -366,7 +378,7 @@ export function OcrRefinePanel({
           )}
 
           {!lineResult.alignment_mismatch && lineResult.diffs.length > 0 && (
-            <div className="space-y-2.5">
+            <div className="space-y-2.5" onChangeCapture={()=>setReviewed(false)}>
               {lineResult.diffs.map((d) => (
                 <div
                   key={d.line_index}
@@ -396,11 +408,11 @@ export function OcrRefinePanel({
                       对照原图
                     </button>
                   </div>
-                  <img
+                  {d.crop_png_b64 && <img
                     src={`data:image/png;base64,${d.crop_png_b64}`}
                     alt={`第 ${d.line_index + 1} 行裁片原图`}
                     className="max-h-20 w-auto max-w-full object-contain border border-[var(--border-hairline)] bg-white"
-                  />
+                  />}
                   <div className="text-[var(--text-secondary)] break-words">
                     原转写：{d.old_text}
                   </div>
@@ -419,11 +431,16 @@ export function OcrRefinePanel({
                   />
                 </div>
               ))}
+              <label className="flex gap-2 items-start">
+                <input type="checkbox" checked={reviewed} disabled={busy || !checked.length}
+                  onChange={e=>setReviewed(e.target.checked)}/>
+                已逐行核对整页，包括未修改的文字
+              </label>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   className={btn + " bg-[var(--border-heavy)] text-[var(--bg-canvas)]"}
-                  disabled={busy}
+                  disabled={busy || !canMerge}
                   onClick={mergeChecked}
                 >
                   合并勾选行并标为人工校订
@@ -435,7 +452,7 @@ export function OcrRefinePanel({
                     disabled={busy}
                     onClick={adoptCandidateVersion}
                   >
-                    采纳整份候选（保持待核对）
+                    采纳未编辑的整份候选（待核对）
                   </button>
                 )}
               </div>

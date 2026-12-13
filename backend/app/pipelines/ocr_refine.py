@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
+import shutil
+import signal
 import os
 import shlex
 import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,7 +96,10 @@ class CropRefiner(Protocol):
 def _is_loopback_url(url: str) -> bool:
     try:
         parsed = urlparse(url.strip())
-    except ValueError:
+        if (parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment
+                or parsed.port == 0 or httpx.URL(url.strip()).host != parsed.hostname):
+            return False
+    except (ValueError, httpx.InvalidURL):
         return False
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
@@ -118,7 +123,7 @@ class HttpCropRefiner:
                 id=self.id, label=self.label, kind=self.kind, available=False,
                 detail="仅允许本机回环地址（127.0.0.1 / localhost）",
             )
-        return RefinerStatus(id=self.id, label=self.label, kind=self.kind, available=True, detail=self.base_url)
+        return RefinerStatus(id=self.id, label=self.label, kind=self.kind, available=True, detail="仅本机 · 调用时检测连接")
 
     def refine_crop(self, png_bytes: bytes, *, hint_lines: list[str] | None = None) -> CropTextOutput:
         if not _is_loopback_url(self.base_url):
@@ -126,197 +131,204 @@ class HttpCropRefiner:
         endpoint = self.base_url if self.base_url.endswith("/refine") else f"{self.base_url}/refine"
         payload = {"png_b64": base64.b64encode(png_bytes).decode("ascii"), "prompt": "ocr"}
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=self.timeout, trust_env=False, follow_redirects=False) as client:
                 resp = client.post(endpoint, json=payload)
-        except httpx.HTTPError as exc:
-            raise OcrError(f"无法连接本地精读侧车：{exc}") from exc
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise OcrError("无法连接本地精读侧车，请检查服务和端口。") from exc
         if resp.status_code != 200:
             raise OcrError(f"本地精读侧车返回错误（HTTP {resp.status_code}）。")
         try:
             data = resp.json()
         except ValueError as exc:
             raise OcrError("本地精读侧车响应非合法 JSON。") from exc
-        raw_lines = data.get("lines")
-        if isinstance(raw_lines, list):
-            lines = [str(x).strip() for x in raw_lines if str(x).strip()]
-        else:
-            raw = str(data.get("raw_text") or "")
-            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        return CropTextOutput(lines=lines, raw_text=str(data.get("raw_text") or "\n".join(lines)))
+        return _text_output(data)
+
+
+def _text_output(data: object) -> CropTextOutput:
+    if not isinstance(data, dict):
+        raise OcrError("精读侧车响应格式无效。")
+    raw = data.get("raw_text", "")
+    if not isinstance(raw, str):
+        raise OcrError("精读侧车文本格式无效。")
+    rows = data.get("lines", raw.splitlines())
+    if not isinstance(rows, list) or not all(isinstance(x, str) for x in rows):
+        raise OcrError("精读侧车行列表无效。")
+    lines = [part.strip() for line in rows for part in line.splitlines() if part.strip()]
+    if not lines:
+        raise OcrError("裁片未识别出文字，请检查选区和插件。")
+    return CropTextOutput(lines, raw or "\n".join(lines))
+
+
+def _command_args(command: str, *, windows: bool = os.name == "nt") -> list[str]:
+    # POSIX shlex otherwise consumes Windows drive path separators.
+    parts = shlex.split(command, posix=not windows)
+    if windows:
+        parts = [p[1:-1] if p[:1] in ('"', "'") and p[-1:] == p[:1] else p for p in parts]
+    if parts:
+        parts[0] = os.path.expanduser(parts[0])
+    return parts
 
 
 class ManagedSubprocessRefiner:
     id = "paddle_vl18"
     label = "本地侧车插件（PaddleOCR-VL / 命令行）"
     kind: Literal["http", "subprocess", "mock"] = "subprocess"
+    startup_timeout = 60.0
+    request_timeout = 120.0
 
     def __init__(self, command: str, *, idle_seconds: int = 180):
         self.command = command.strip()
         self.idle_seconds = max(5, int(idle_seconds))
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen | None = None
         self._timer: threading.Timer | None = None
-        self._closed = False
+        self._closing = threading.Event()
 
     def status(self) -> RefinerStatus:
-        if not self.command:
-            return RefinerStatus(id=self.id, label=self.label, kind=self.kind, available=False, detail="未配置启动命令")
-        try:
-            parts = shlex.split(self.command)
-        except ValueError:
-            return RefinerStatus(id=self.id, label=self.label, kind=self.kind, available=False, detail="命令语法无效")
-        if not parts:
-            return RefinerStatus(id=self.id, label=self.label, kind=self.kind, available=False, detail="未配置启动命令")
-        exe = Path(parts[0]).expanduser()
-        if exe.is_absolute() and not (exe.is_file() and os.access(exe, os.X_OK)):
-            return RefinerStatus(id=self.id, label=self.label, kind=self.kind, available=False, detail="未找到可执行程序")
-        return RefinerStatus(
-            id=self.id, label=self.label, kind=self.kind, available=True,
-            detail=f"按需懒启动 · 空闲 {self.idle_seconds}s 自动卸载",
-        )
+        def status(ok, detail):
+            return RefinerStatus(id=self.id, label=self.label, kind=self.kind, available=ok, detail=detail)
 
-    def _cancel_timer(self) -> None:
+        try:
+            parts = _command_args(self.command)
+        except ValueError:
+            return status(False, "命令语法无效")
+        if not parts or not parts[0]:
+            return status(False, "未配置启动命令")
+        if not shutil.which(parts[0]):
+            return status(False, "未找到可执行程序")
+        return status(True, f"按需启动 · 空闲 {self.idle_seconds}s 自动卸载")
+
+    def _cancel_timer(self):
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
 
-    def _schedule_idle_unload(self) -> None:
+    def _schedule_idle_unload(self):
         self._cancel_timer()
         timer = threading.Timer(self.idle_seconds, self._idle_unload)
         timer.daemon = True
-        timer.start()
         self._timer = timer
+        timer.start()
 
-    def _idle_unload(self) -> None:
+    def _idle_unload(self):
         with self._lock:
-            self._stop_locked()
+            if self._timer is threading.current_thread():
+                self._stop_locked()
 
-    def _stop_locked(self) -> None:
+    def _stop_locked(self):
         self._cancel_timer()
-        proc = self._proc
-        self._proc = None
+        proc, self._proc = self._proc, None
         if proc is None:
             return
-        try:
-            if proc.poll() is None and proc.stdin is not None:
-                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
+        # Never write a quit frame into a full pipe. Always reap failed handshakes too.
+        def stop(force):
             try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2)
+                if os.name == "posix":
+                    os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+                elif proc.poll() is None:
+                    (proc.kill if force else proc.terminate)()
+            except (ProcessLookupError, PermissionError):
+                # An already exited child may no longer have a process group.
+                if proc.poll() is None:
+                    (proc.kill if force else proc.terminate)()
+        stop(False)
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            stop(True)
+            proc.wait(timeout=3)
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    stream.close()
 
-    def shutdown(self) -> None:
+    def shutdown(self):
+        self._closing.set()
         with self._lock:
-            self._closed = True
             self._stop_locked()
 
     def is_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
 
-    def _ensure_started_locked(self) -> subprocess.Popen[str]:
-        if self._closed:
+    def _exchange(self, proc, request: dict | None, timeout: float) -> dict:
+        done = threading.Event()
+        response = []
+        def communicate():
+            try:
+                if request is not None:
+                    payload = memoryview((json.dumps(request) + "\n").encode())
+                    while payload:
+                        count = proc.stdin.write(payload)
+                        if not count:
+                            return
+                        payload = payload[count:]
+                response.append(proc.stdout.readline(1_048_577))
+            except (OSError, ValueError):
+                pass
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=communicate, daemon=True)
+        thread.start()
+        # The deadline includes blocked writes to workers that no longer consume stdin.
+        deadline = time.monotonic() + timeout
+        while not done.wait(min(.1, max(0, deadline - time.monotonic()))):
+            if self._closing.is_set() or time.monotonic() >= deadline:
+                raise OcrError("本地精读侧车超时或正在关闭，请稍后重试。")
+        if not response or not response[0].endswith(b"\n") or len(response[0]) > 1_048_576:
+            raise OcrError("本地精读侧车已退出或响应不完整。")
+        try:
+            data = json.loads(response[0])
+        except (ValueError, RecursionError) as exc:
+            raise OcrError("本地精读侧车输出不是有效 JSON。") from exc
+        if not isinstance(data, dict):
+            raise OcrError("本地精读侧车响应结构无效。")
+        return data
+
+    def _ensure_started_locked(self):
+        if self._closing.is_set():
             raise OcrError("精读插件正在关闭。")
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                return self._proc
+            self._stop_locked()
+        status = self.status()
+        if not status.available:
+            raise OcrError(status.detail)
+        # Only forward local runtime settings. Do not inherit credentials, proxies or book paths.
+        allowed = {"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP",
+                   "TMPDIR", "LANG", "LC_ALL", "LOCALAPPDATA", "APPDATA", "LD_LIBRARY_PATH",
+                   "PADDLE_PDX_CACHE_HOME", "HF_HOME", "CUDA_VISIBLE_DEVICES"}
+        env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+        env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", HF_HUB_OFFLINE="1")
         try:
-            args = shlex.split(self.command)
-        except ValueError as exc:
-            raise OcrError("本地精读命令配置格式错误。") from exc
-        if not args:
-            raise OcrError("未配置本地精读命令。")
-        env = {k: v for k, v in os.environ.items() if not k.upper().endswith(("_API_KEY", "_TOKEN"))}
-        try:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.Popen(
-                args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                bufsize=1,
-                env=env,
-                creationflags=flags,
-            )
-        except OSError as exc:
-            raise OcrError(f"无法启动本地精读侧车：{exc}") from exc
-        ready_line = _readline_with_timeout(proc, 60.0)
-        if not ready_line:
-            stderr_tail = _drain_stderr(proc)
-            proc.terminate()
-            raise OcrError(f"本地精读侧车启动失败或超时。{stderr_tail}".strip())
-        try:
-            ready = json.loads(ready_line)
-        except ValueError as exc:
-            proc.terminate()
-            raise OcrError("本地精读侧车握手信息非合法 JSON。") from exc
-        if not ready.get("ready"):
-            proc.terminate()
+            self._proc = subprocess.Popen(
+                _command_args(self.command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=0, env=env, start_new_session=os.name=="posix",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, ValueError) as exc:
+            raise OcrError("无法启动本地精读侧车，请检查命令与运行环境。") from exc
+        if self._exchange(self._proc, None, self.startup_timeout).get("ready") is not True:
             raise OcrError("本地精读侧车未就绪。")
-        self._proc = proc
-        return proc
+        return self._proc
 
     def refine_crop(self, png_bytes: bytes, *, hint_lines: list[str] | None = None) -> CropTextOutput:
         with self._lock:
             self._cancel_timer()
-            proc = self._ensure_started_locked()
-            req_id = uuid.uuid4().hex
-            req = json.dumps({"id": req_id, "png_b64": base64.b64encode(png_bytes).decode("ascii"), "prompt": "ocr"})
             try:
-                assert proc.stdin is not None
-                proc.stdin.write(req + "\n")
-                proc.stdin.flush()
-            except OSError as exc:
+                proc = self._ensure_started_locked()
+                req_id = uuid.uuid4().hex
+                req = {"id": req_id, "png_b64": base64.b64encode(png_bytes).decode("ascii"), "prompt": "ocr"}
+                resp = self._exchange(proc, req, self.request_timeout)
+                if resp.get("id") != req_id or resp.get("ok") is not True:
+                    raise OcrError("本地精读侧车识别失败或响应不匹配，请检查插件。")
+                result = _text_output(resp)
+            except BaseException:
                 self._stop_locked()
-                raise OcrError(f"写入精读侧车失败：{exc}") from exc
-            resp_line = _readline_with_timeout(proc, 120.0)
-            if not resp_line:
-                self._stop_locked()
-                raise OcrError("本地精读侧车响应超时或已退出。")
-            try:
-                resp = json.loads(resp_line)
-            except ValueError as exc:
-                self._stop_locked()
-                raise OcrError("本地精读侧车输出解析失败。") from exc
-            if resp.get("id") != req_id or not resp.get("ok"):
-                self._schedule_idle_unload()
-                raise OcrError(str(resp.get("error") or "本地精读识别失败。"))
-            lines = [str(x).strip() for x in resp.get("lines", []) if str(x).strip()]
-            raw_text = str(resp.get("raw_text") or "\n".join(lines))
+                raise
             self._schedule_idle_unload()
-            return CropTextOutput(lines=lines, raw_text=raw_text)
-
-
-def _readline_with_timeout(proc: subprocess.Popen[str], timeout: float) -> str:
-    result: list[str] = []
-
-    def _read():
-        if proc.stdout is not None:
-            result.append(proc.stdout.readline())
-
-    reader = threading.Thread(target=_read, daemon=True)
-    reader.start()
-    reader.join(timeout)
-    return result[0].strip() if result else ""
-
-
-def _drain_stderr(proc: subprocess.Popen[str]) -> str:
-    if proc.stderr is None or proc.poll() is None:
-        return ""
-    try:
-        return proc.stderr.read().strip()[-200:]
-    except OSError:
-        return ""
+            return result
 
 
 class MockCropRefiner:
@@ -475,14 +487,14 @@ def are_contiguous_same_column(lines: list[OcrLine], indices: list[int]) -> bool
         return False
     for k in range(len(indices) - 1):
         i, j = indices[k], indices[k + 1]
-        if j != i + 1 or not _same_column_neighbors(lines[i], lines[j]):
+        if (j != i + 1 or not _same_column_neighbors(lines[i], lines[j])
+                or lines[j].bbox[1] <= lines[i].bbox[1]):
             return False
     return True
 
 
 def detect_line_skew_overlap(lines: list[OcrLine], indices: list[int]) -> bool:
     """Detect axis-aligned line-box vertical overlap (> 25%) caused by page skew."""
-    idx_set = set(indices)
     for idx in indices:
         box = lines[idx].bbox
         for j, other in enumerate(lines):
@@ -490,10 +502,9 @@ def detect_line_skew_overlap(lines: list[OcrLine], indices: list[int]) -> bool:
                 continue
             if not _same_column_neighbors(lines[idx], other):
                 continue
-            # Check selected line against neighbors (either selected or immediately adjacent)
-            if j in idx_set or abs(j - idx) == 1:
-                if _vertical_overlap_ratio(box, other.bbox) > SKEW_OVERLAP_THRESHOLD:
-                    return True
+            # Column order may interleave rows from the other side of the page.
+            if _vertical_overlap_ratio(box, other.bbox) > SKEW_OVERLAP_THRESHOLD + 1e-9:
+                return True
     return False
 
 
@@ -501,7 +512,7 @@ def _validate_norm_box(bbox: tuple[float, float, float, float]) -> tuple[float, 
     x0, y0, x1, y1 = bbox
     if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
         raise OcrError("区域裁剪框坐标须位于 [0, 1] 且宽和高大于零。")
-    if (x1 - x0) < 0.01 or (y1 - y0) < 0.01:
+    if min(x1 - x0, y1 - y0) < 1e-6:
         raise OcrError("区域裁剪框过小，请扩大框选范围。")
     return (float(x0), float(y0), float(x1), float(y1))
 
@@ -529,8 +540,20 @@ def render_crop_png(
             max_h / ch,
             (max_pixels / (cw * ch)) ** 0.5,
         )
-        scale = max(0.25, scale)
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False, annots=False)
+        # MuPDF rounds *both* clip edges outwards. Check the integer envelope
+        # before allocating the raster, including unusually large page formats.
+        for _ in range(16):
+            matrix = pymupdf.Matrix(scale, scale)
+            bounds = (clip * matrix).irect
+            w, h = bounds.width, bounds.height
+            if 0 < w <= max_w and 0 < h <= max_h and w*h <= max_pixels:
+                break
+            scale *= .99
+        else:
+            raise OcrError("裁片尺寸无效，请重新选择区域。")
+        pix = page.get_pixmap(matrix=matrix, clip=clip, alpha=False, annots=False)
+        if pix.width > max_w or pix.height > max_h or pix.width * pix.height > max_pixels:
+            raise OcrError("裁片超过像素上限，请缩小区域。")
         png = pix.tobytes("png")
     del pix
     pymupdf.TOOLS.store_shrink(100)
@@ -597,6 +620,9 @@ def refine_page_lines(
         for i in ordered
     )
 
+    if skew_overlap and (not contiguous or mode == "line"):
+        raise OcrError("同栏行框重叠，已停止逐行裁切。请选同栏连续行用自动模式，或框选区域对照手校。")
+
     if mode == "block" and not contiguous:
         raise OcrError("按块裁片仅支持同栏连续行。")
 
@@ -621,7 +647,7 @@ def refine_page_lines(
         )
         block_b64 = base64.b64encode(block_png).decode("ascii")
         out = refiner.refine_crop(block_png, hint_lines=[prev.lines[i].text for i in ordered])
-        if len(out.lines) == len(ordered):
+        if len(out.lines) == len(ordered) and all(line.strip() and len(line.splitlines()) == 1 for line in out.lines):
             replacements = {idx: text for idx, text in zip(ordered, out.lines)}
             candidate, _ = _build_candidate_record(
                 prev, refiner_id=refiner.id, mode="block", line_indices=ordered, replacements=replacements,
@@ -634,7 +660,7 @@ def refine_page_lines(
                     old_text=prev.lines[idx].text,
                     new_text=replacements[idx],
                     changed=(replacements[idx] != prev.lines[idx].text),
-                    crop_png_b64=block_b64,
+                    crop_png_b64="",  # One shared PNG on the result, not 25 copies.
                 )
                 for idx in ordered
             ]
@@ -680,9 +706,6 @@ def refine_page_lines(
         fallback_used = True
 
     # Per-line crop path
-    if skew_overlap:
-        warning = "当前选区存在页面倾斜行框重叠，单行轴对齐裁片可能带入上下邻行边缘文字；请对照裁片原图核对后采纳。"
-
     replacements = {}
     diffs: list[CropDiff] = []
     for idx in ordered:
@@ -692,8 +715,9 @@ def refine_page_lines(
             max_w=LINE_MAX_WIDTH, max_h=LINE_MAX_HEIGHT, max_pixels=LINE_MAX_WIDTH * LINE_MAX_HEIGHT,
         )
         out = refiner.refine_crop(line_png, hint_lines=[prev.lines[idx].text])
-        joined = " ".join(out.lines).strip()
-        new_text = joined if joined else prev.lines[idx].text
+        if len(out.lines) != 1 or not out.lines[0].strip() or len(out.lines[0].splitlines()) != 1:
+            raise OcrError(f"第 {idx+1} 行未得到唯一转写，未生成候选。请框选区域对照手校。")
+        new_text = out.lines[0].strip()
         replacements[idx] = new_text
         diffs.append(
             CropDiff(
@@ -729,6 +753,8 @@ def refine_page_region(
 ) -> RegionRefineResult:
     """Manual bounding-box crop fallback when Stage-1 misses or clips characters."""
     box = _validate_norm_box(region_bbox)
+    if min(box[2]-box[0], box[3]-box[1]) < .01 - 1e-9:
+        raise OcrError("区域裁剪框过小，请扩大框选范围。")
     png = render_crop_png(
         pdf, page_num, box,
         max_w=BLOCK_MAX_SIDE, max_h=BLOCK_MAX_SIDE, max_pixels=BLOCK_MAX_PIXELS,

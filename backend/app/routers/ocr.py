@@ -118,9 +118,22 @@ def refine(book_id: str, page_num: int, req: RefineRequest, settings: Settings =
     try:
         pdf = check_source(manifest)
         refiner = ocr_refine.get_refiner(settings, req.refiner)
-        if req.region_bbox is not None:
-            return ocr_refine.refine_page_region(pdf, page_num, req.region_bbox, refiner)
         prev = read_cached(root, manifest.primary_doc.sha256, page_num)
+
+        def check_current():
+            current = store.get_manifest(book_id)
+            if current.primary_doc != manifest.primary_doc or check_source(current) != pdf:
+                raise RepairConflict("原件已变化，请重新打开后再精读。")
+            if req.expected:
+                latest = read_cached(root, current.primary_doc.sha256, page_num)
+                if not latest or latest.revision != req.expected:
+                    raise RepairConflict("本页版本已变化，请刷新后重新核对。")
+
+        if req.region_bbox is not None:
+            check_current()
+            output = ocr_refine.refine_page_region(pdf, page_num, req.region_bbox, refiner)
+            check_current()
+            return output
         if not prev:
             raise OcrError("请先对当前页运行第一阶段本地识别。")
         if prev.revision != req.expected:
@@ -128,6 +141,7 @@ def refine(book_id: str, page_num: int, req: RefineRequest, settings: Settings =
         candidate, result = ocr_refine.refine_page_lines(
             pdf, prev, req.line_indices or [], refiner, mode=req.mode,
         )
+        check_current()
         if candidate is not None:
             key, stored = archive_candidate(
                 root, manifest.primary_doc.sha256, page_num, req.expected, candidate,
