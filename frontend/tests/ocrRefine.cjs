@@ -1,3 +1,4 @@
+const path = require("node:path");
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const [, , url, pdf] = process.argv;
@@ -6,6 +7,11 @@ async function mouseClick(page, locator) {
   await locator.scrollIntoViewIfNeeded();
   const box = await locator.boundingBox();
   assert(box && box.width > 0 && box.height > 0, "button box missing");
+  assert(await locator.evaluate(el=>{
+    const r=el.getBoundingClientRect();
+    return r.top>=0 && r.bottom<=innerHeight && r.left>=0 && r.right<=innerWidth &&
+      el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+  }),"control obstructed: "+await locator.innerText());
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
 }
 
@@ -22,7 +28,7 @@ async function assertCleanGeometry(page, label) {
       theme: document.documentElement.getAttribute("data-theme"),
     };
   });
-  assert(res.docOverflow <= 1, `${label}: horizontal overflow ${res.docOverflow}`);
+  assert(res.docOverflow <= 0, `${label}: horizontal overflow ${res.docOverflow}`);
   assert(res.headerTop >= -1, `${label}: header clipped at top ${res.headerTop}`);
   return res;
 }
@@ -58,6 +64,41 @@ async function run() {
     const panel = page.getByRole("region", { name: "本页识别与笔记" });
     await panel.getByText("Die Erkenntiliss iſt hier.").waitFor();
 
+    // Distinguish detection failure, missing executable and no plugin. Never post a crop.
+    const route="**/system/ocr/refiners";
+    const submits=[];
+    page.on("request",r=>{if (r.url().endsWith("/refine")) submits.push(r.url());});
+    const shot=async name=>{
+      if(process.env.REFINE_SHOTS) await page.screenshot({path:path.join(process.env.REFINE_SHOTS,name+".png"),scale:"css"});
+    };
+    assert(await button("裁片精读").evaluate(el=>el.getBoundingClientRect().bottom<innerHeight));
+    await page.route(route,r=>r.fulfill({status:503,json:{detail:"offline"}}),{times:1});
+    await mouseClick(page,button("裁片精读"));
+    await panel.getByRole("alert").filter({hasText:/无法检测精读插件/}).waitFor();
+    await page.route(route,r=>r.fulfill({json:{refiners:[{id:"broken",label:"测试插件",available:false,detail:"找不到程序"}]}}),{times:1});
+    await mouseClick(page,button("重新检测精读插件"));
+    await panel.getByText(/找不到程序/).waitFor();
+    await page.route(route,r=>r.fulfill({json:{refiners:{}}}),{times:1});
+    await mouseClick(page,button("重新检测精读插件"));
+    await panel.getByRole("alert").filter({hasText:/无法检测精读插件/}).waitFor();
+    await page.route(route,r=>r.fulfill({json:{refiners:[]}}),{times:1});
+    await mouseClick(page,button("重新检测精读插件"));
+    await panel.getByText("未配置可选本地裁片精读插件").waitFor();
+    await page.setViewportSize({width:390,height:780});
+    await assertCleanGeometry(page,"narrow-missing");
+    assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth),"sidebar overflow");
+    await page.waitForFunction(()=>document.querySelector('[data-page-num="1"] canvas[data-tone]')?.getBoundingClientRect().width>=300);
+    await button("重新检测精读插件").scrollIntoViewIfNeeded();
+    const visibility=await panel.evaluate(el=>{
+      const pane=document.querySelector('main').getBoundingClientRect();
+      const r=el.getBoundingClientRect();
+      return pane.height>150 && r.top>=pane.bottom && r.right<=innerWidth;
+    });
+    assert(visibility,"PDF or notes panel occluded at narrow width");
+    await shot("narrow-missing");
+    assert.deepEqual(submits,[]);
+    await page.setViewportSize({width:1280,height:800});
+    await mouseClick(page,button("收起精读"));
     // Expand Stage-2 crop refine panel via real click
     await mouseClick(page, button("裁片精读"));
     await panel.getByText("第二阶段裁片精读（不自动覆盖当前正文）").waitFor();
@@ -67,11 +108,32 @@ async function run() {
     await page.getByLabel("选择第 1 行精读").check();
     await page.getByLabel("选择第 2 行精读").check();
 
+    await panel.locator("summary").filter({hasText:"手动区域框"}).click();
+    await panel.getByLabel("区域框 x0").fill("");
+    await mouseClick(page,button("框选区域精读"));
+    await panel.getByText(/请输入 0 到 1/).waitFor();
+    assert.equal(submits.length,0);
+    await panel.locator("summary").filter({hasText:"手动区域框"}).click();
+    await panel.getByLabel("裁片模式").selectOption("block");
+    await mouseClick(page,button("生成精读候选"));
+    const block=panel.getByAltText("整块裁片原图");
+    await block.evaluate(img=>img.decode());
+    assert.equal(await panel.locator("[data-refine-result] img").count(),1);
+    await page.route("**/ocr/1/refine",r=>r.fulfill({status:409,json:{detail:"本页版本已变化"}}),{times:1});
+    await mouseClick(page,button("生成精读候选"));
+    await panel.getByRole("alert").filter({hasText:"本页版本已变化"}).waitFor();
+    assert.equal(await panel.locator("[data-refine-result]").count(),0);
+    await page.route("**/ocr/1/refine",r=>r.fulfill({json:{diffs:null}}),{times:1});
+    await mouseClick(page,button("生成精读候选"));
+    await panel.getByRole("alert").filter({hasText:"裁片结果格式异常"}).waitFor();
+    assert.equal(await panel.locator("[data-refine-result]").count(),0);
+    await panel.getByLabel("裁片模式").selectOption("line");
     // Trigger Stage-2 crop refinement
     await mouseClick(page, button("生成精读候选"));
     await panel.locator('[data-refine-result="ready"]').waitFor();
 
     // Verify real PNG decoding of crop thumbnails and zero auto-overwrite of Stage-1 view
+    await panel.locator("[data-refine-result] img").evaluateAll(imgs=>Promise.all(imgs.map(i=>i.decode())));
     const imgInfo = await panel.evaluate(() => {
       const imgs = Array.from(document.querySelectorAll('[data-refine-result="ready"] img'));
       return imgs.map((img) => ({
@@ -95,6 +157,9 @@ async function run() {
     const compactStats = await assertCleanGeometry(page, "compact-975x514-dark");
     assert.equal(compactStats.theme, "dark");
 
+    await button("合并勾选行并标为人工校订").scrollIntoViewIfNeeded();
+    await page.waitForTimeout(250);
+    await shot("compact-dark");
     // Explicit adoption via mouse click in compact dark viewport
     assert(await button("合并勾选行并标为人工校订").isDisabled());
     await page.getByLabel(/已逐行核对整页/).check();
@@ -122,6 +187,7 @@ async function run() {
     await page.locator('[data-page-num="1"] .scholium-jump-pulse').waitFor();
 
     await assertCleanGeometry(page, "desktop-post-adopt");
+    await shot("adopted");
     assert.deepEqual(errors, []);
     console.log("PASS ocrRefine browser E2E (desktop + 975x514 + paper/dark + image decode + explicit adopt + search)");
   } finally {

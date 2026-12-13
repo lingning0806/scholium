@@ -15,7 +15,23 @@ frontend/.vite/
 
 # Env & Local Runtime Data
 .env
-.env.*.local
+.env.*
+!.env.example
+*.bookpack/
+ai_config.json
+*.sqlite*
+*.db
+*.pdf
+*.PDF
+*.zip
+*.safetensors
+*.pdiparams
+*.traineddata
+node_modules/
+.coverage
+.playwright/
+test-results/
+playwright-report/
 data/
 logs/
 *.log

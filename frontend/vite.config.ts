@@ -9,7 +9,7 @@ export default defineConfig({
     port: 5178,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:8420",
+        target: "http://127.0.0.1:" + (process.env.SCHOLIUM_PORT || "8420"),
         changeOrigin: true,
       },
     },

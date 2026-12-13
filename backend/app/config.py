@@ -73,21 +73,15 @@ class Settings(BaseSettings):
 
     # 只读外部资产路径（Phase 1 仅做只读健康检查，Phase 2/3 挂载消费）
     library_data_dir: Path = Field(
-        default=Path(
-            "/Users/sunqihao/Library/CloudStorage/GoogleDrive-lingning0806@gmail.com/我的云端硬盘/绫宁/学习/07_文献库/00_检索数据"
-        ),
+        default=Path.home() / ".local" / "share" / "scholium" / "unconfigured" / "reference",
         validation_alias="SCHOLIUM_LIBRARY_DATA_DIR",
     )
     term_bank_dir: Path = Field(
-        default=Path(
-            "/Users/sunqihao/Library/CloudStorage/GoogleDrive-lingning0806@gmail.com/我的云端硬盘/绫宁/学习/06_翻译工程/术语与人名"
-        ),
+        default=Path.home() / ".local" / "share" / "scholium" / "unconfigured" / "terms",
         validation_alias="SCHOLIUM_TERM_BANK_DIR",
     )
     obsidian_vault_dir: Path = Field(
-        default=Path(
-            "/Users/sunqihao/Library/CloudStorage/GoogleDrive-lingning0806@gmail.com/我的云端硬盘/绫宁/学习/05_知识库/01_Obsidian星群知识库"
-        ),
+        default=Path.home() / ".local" / "share" / "scholium" / "unconfigured" / "vault",
         validation_alias="SCHOLIUM_OBSIDIAN_VAULT_DIR",
     )
     fts_db_path: Path = Field(

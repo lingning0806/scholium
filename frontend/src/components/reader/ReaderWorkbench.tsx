@@ -130,6 +130,7 @@ export function ReaderWorkbench() {
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
+  const stacked = width < 560;
   const compact = width - leftWidth - (rightCollapsed ? 0 : rightWidth) < 530;
   const hideLeft = focus || leftCollapsed || (compact && !showToc);
   const sidebarWidth = Math.min(rightWidth, Math.max(300, width - (hideLeft ? 0 : leftWidth) - 256));
@@ -300,6 +301,7 @@ export function ReaderWorkbench() {
         <div className="flex items-center gap-2">
           {!!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
             title="本地识别、校订和页批注" onClick={() => {
+              if (stacked) setShowToc(false);
               setRightCollapsed(false);
               setActiveRightTab("marginalia");
             }}/>}
@@ -335,8 +337,11 @@ export function ReaderWorkbench() {
 
           <button
             type="button"
-            onClick={() => setRightCollapsed(!rightCollapsed)}
-            title="折叠/展开右栏" aria-label="伴读与笔记" aria-expanded={!rightCollapsed}
+            onClick={() => {
+              if (stacked && !hideLeft) { setShowToc(false); setRightCollapsed(false); }
+              else setRightCollapsed(!rightCollapsed);
+            }}
+            title="折叠/展开右栏" aria-label="伴读与笔记" aria-expanded={!rightCollapsed && (!stacked || hideLeft)}
             className="border p-1 rounded-[2px] cursor-pointer"
             style={{ borderColor: "var(--border-hairline)" }}
           >
@@ -347,13 +352,13 @@ export function ReaderWorkbench() {
 
       <TextRepair key={manifest.book_id} bookId={manifest.book_id} />
       {/* 三栏主工作区 */}
-      <div className="relative flex-1 flex overflow-hidden">
+      <div className={"relative flex-1 flex overflow-hidden" + (stacked ? " flex-col" : "")}>
         {!hideLeft ? (
           <>
-            <div style={{ width: `${leftWidth}px` }} className="shrink-0 h-full min-w-0 overflow-hidden">
+            <div style={stacked ? {width:"100%", height:"30%"} : {width:leftWidth}} className="shrink-0 h-full min-w-0 overflow-hidden">
               <TocSidebar />
             </div>
-            <Divider side="left" value={leftWidth} change={setLeftWidth}/>
+            {!stacked && <Divider side="left" value={leftWidth} change={setLeftWidth}/>}
           </>
         ) : null}
 
@@ -436,8 +441,9 @@ export function ReaderWorkbench() {
             onShowSidebar={() => setFocus(false)} onScale={setScale} tone={original ? "original" : theme} />
         </main>
 
-        {!focus && !rightCollapsed && <Divider side="right" value={sidebarWidth} change={setRightWidth}/>}
-        <div hidden={focus || rightCollapsed} style={{ width: sidebarWidth }}
+        {!stacked && !focus && !rightCollapsed && <Divider side="right" value={sidebarWidth} change={setRightWidth}/>}
+        <div hidden={focus || rightCollapsed || (stacked && !hideLeft)}
+          style={stacked ? {width:"100%",height:"55%"} : {width:sidebarWidth}}
           className="shrink-0 h-full min-w-0 overflow-hidden">
           <QaSidebar />
         </div>

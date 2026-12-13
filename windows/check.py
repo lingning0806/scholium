@@ -56,6 +56,8 @@ def check(work, results):
             health = json.loads(call("/api/v1/system/health"))
             assert Path(health["data_dir"]) == work / "DATA_DIR"
             assert health["defaults"]["qa"]["provider"] == "mock"
+            assert json.loads(call("/api/v1/system/ocr/refiners")) == {"refiners":[]}
+            results["refiners_disabled"] = True
             books = "/api/v1/books"
             assert not json.loads(call(books))
             call(books, headers={"Origin": "https://other.invalid"}, status=403)
@@ -68,6 +70,9 @@ def check(work, results):
             base = books + "/" + quote(sample["book_id"])
             refs = json.loads(call(base + "/prelude"))["inline_citations"]
             assert [r["page_num"] for r in refs] == [1, 2] and all(r["verified"] and r["phrase"] for r in refs)
+            error = call(base + "/ocr/1/refine", "POST", b'{"region_bbox":[0.1,0.1,0.5,0.5]}',
+                         {"Content-Type":"application/json"}, 422)
+            assert "未启用" in json.loads(error)["detail"]
             pdf = call(base + "/pdf")
             digest = hashlib.sha256(pdf).hexdigest()
             assert digest == sample["manifest"]["primary_doc"]["sha256"]

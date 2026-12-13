@@ -16,6 +16,13 @@
 - `--trial` 生成离线验收包。运行 `Check.cmd --batch` 后按 [Windows 验收步骤](windows/ACCEPTANCE.md) 实测。仅模拟问答，禁用连接测试和配置保存，使用临时书库。不要录入真实密钥或私人文献。未附带 Tesseract。Windows 11 ARM 需要 x64 仿真支持。
 - 省略 `--trial` 的本地开发构建保留模型选择，使用默认书库或环境变量指定的书库，不加载 .env。需要官方 Gemini 时先退出星注，再用 `Scholium-Gemini.cmd` 在终端隐藏输入本次密钥。普通阅读、检索、批注、试读都可跳过连接。模型请求及测试可能收费。
 
+### Alpha R3.2 · 独立验收
+
+- Windows 轻量内测包只提供本地临时书架与模拟问答，不附带 Tesseract、VL 权重或 Paddle 运行环境。[试读说明](windows/READING-TRIAL.md) · [Windows 验收](windows/ACCEPTANCE.md) · [本轮证据](evaluations/alpha-r32-2026-12-13.md)。
+- 精读台 → 笔记与 OCR → 已有第一阶段转写的页 → 裁片精读。没有插件时仍可逐行校订和回退。生成候选不改变当前正文、搜索或引文。对照整页后才可合并为人工校订。采用原始机器候选仍属待核对。倾斜重叠严重时请选同栏连续行，整块行数不符只供参考。手框转写只供对照。
+- 开发环境按需配置 SCHOLIUM_OCR_REFINER_CMD 或仅回环的 SCHOLIUM_OCR_REFINER_URL。参考 .env.example。命令只指向可信本机程序，路径含空格时逐项加双引号。可选脚本 backend/scripts/vl18_refiner_worker.py 需独立 PaddleOCR 3.8 环境与本地官方 VL-1.8-0.9B 权重。只用裁片识别，不运行整页版面解析。命令行插件默认空闲 180 秒卸载，低内存电脑可仅使用第一阶段。
+- 未设置的外部只读资料目录不再绑定开发机。已有 SCHOLIUM_LIBRARY_DATA_DIR、SCHOLIUM_TERM_BANK_DIR、SCHOLIUM_OBSIDIAN_VAULT_DIR 配置继续生效。
+
 ### Alpha 准备 · R3.1 内部验收
 
 - 根据 R3 Windows 原生报告修复高缩放时试读入口被裁切的问题。空书架把试读按钮与离线说明排在操作提示之前，短窗口收起顶部多余留白。书包导出说明列明同版 PDF 和个人词库 JSON 需要另存。
@@ -235,7 +242,7 @@ cd ../frontend
     "scholium": {
       "command": "python3",
       "args": [
-        "/Users/sunqihao/Library/CloudStorage/GoogleDrive-lingning0806@gmail.com/我的云端硬盘/绫宁/开发与工程/01_核心产品与网站/scholium/scholium_mcp.py"
+        "/absolute/path/to/scholium/scholium_mcp.py"
       ],
       "env": {
         "SCHOLIUM_API_URL": "http://127.0.0.1:8420"

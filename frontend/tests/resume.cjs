@@ -65,6 +65,44 @@ async function run() {
     const manifest = path.join(out,"shelf.json");
     const books = async()=> (await (await page.request.get(url+"api/v1/books")).json()).map(b=>[b.book_id,b.last_page]);
     const trial=await page.locator('meta[name="scholium-trial"]').count();
+    if (stage==="missing-plugin") {
+      assert(trial);
+      await page.setViewportSize({width:975,height:514});
+      const calls=[];
+      page.on("request",r=>{if(r.url().endsWith("/refine"))calls.push(r.url());});
+      await btn("继续阅读").click();
+      await body.locator("canvas[data-tone]").waitFor();
+      await btn("笔记与 OCR").click();
+      await btn("查看已有识别与校订").click();
+      const response=page.waitForResponse(r=>r.url().endsWith("/system/ocr/refiners"));
+      await btn("裁片精读").click();
+      assert.deepEqual(await (await response).json(),{refiners:[]});
+      await page.getByText("未配置可选本地裁片精读插件").waitFor();
+      const retry=btn("重新检测精读插件");
+      await retry.scrollIntoViewIfNeeded();
+      const pos=await retry.boundingBox();
+      assert(await retry.evaluate(el=>{
+        const r=el.getBoundingClientRect(), doc=document.documentElement;
+        return doc.scrollWidth<=doc.clientWidth && r.top>=0 && r.bottom<=innerHeight &&
+          el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+      }));
+      await shot("notice");
+      await page.mouse.click(pos.x+pos.width/2,pos.y+pos.height/2);
+      await page.getByText("未配置可选本地裁片精读插件").waitFor();
+      assert.equal(await btn("生成精读候选").count(),0);
+      await btn("收起精读").click();
+      await btn("逐行校订").click();
+      await page.getByLabel("校订第 1 行").fill("合成校订");
+      await btn("确认已核对整页并保存").click();
+      await page.getByText("合成校订",{exact:true}).first().waitFor();
+      await btn("识别版本").click();
+      await page.locator("summary").filter({hasText:"tesseract"}).click();
+      await btn("采用此版本").click();
+      await page.getByText("两只钟合成转写",{exact:true}).first().waitFor();
+      assert.deepEqual(calls,[]);
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (stage==="initial") {
       await page.getByText("第一次用星注？").waitFor();
       if (trial) await page.getByText(/临时书架仅供样本/).waitFor();

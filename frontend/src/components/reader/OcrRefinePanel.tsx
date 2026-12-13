@@ -63,7 +63,11 @@ export function OcrRefinePanel({
     api
       .ocrRefiners()
       .then((res) => {
-        const list = res.refiners ?? [];
+        const list = res.refiners;
+        if (!Array.isArray(list) || !list.every(r => r && typeof r.available === "boolean" &&
+            typeof r.id === "string" && typeof r.label === "string" && typeof r.detail === "string")) {
+          throw new Error("无效的插件状态");
+        }
         setRefiners(list);
         const ready = list.find((r) => r.available);
         setRefinerId(ready ? ready.id : list[0]?.id ?? "");
@@ -97,14 +101,18 @@ export function OcrRefinePanel({
         mode,
         refiner: refinerId,
       });
-      if (!isRegionResult(data)) {
-        setLineResult(data);
+      if (isRegionResult(data) || !Array.isArray(data.diffs) || !Array.isArray(data.raw_block_lines) ||
+          !data.diffs.every(d=>d && selected.includes(d.line_index) && typeof d.new_text==="string" &&
+            typeof d.old_text==="string" && Array.isArray(d.bbox))) {
+        throw new Error("裁片结果格式异常，未采纳任何修改。");
+      } else {
         const checks: Record<number, boolean> = {};
         const drafts: Record<number, string> = {};
         for (const d of data.diffs) {
           checks[d.line_index] = d.changed;
           drafts[d.line_index] = d.new_text;
         }
+        setLineResult(data);
         setAdoptChecks(checks);
         setDraftEdits(drafts);
       }
@@ -131,9 +139,10 @@ export function OcrRefinePanel({
         region_bbox: [nums[0], nums[1], nums[2], nums[3]],
         refiner: refinerId,
       });
-      if (isRegionResult(data)) {
-        setRegionResult(data);
+      if (!isRegionResult(data) || typeof data.raw_text!=="string") {
+        throw new Error("区域转写结果无效，请重试。");
       }
+      setRegionResult(data);
     } catch (e) {
       setError(e instanceof Error ? e.message : "区域精读失败");
     } finally {

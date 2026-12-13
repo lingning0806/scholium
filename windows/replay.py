@@ -73,6 +73,18 @@ def run(scratch, evidence, log):
     (scratch/"welcome").mkdir()
     launch(scratch/"welcome"/"original", env, "scrollbar", "welcome", welcome, log)
     print("PASS welcome: three viewports, no scroll, citation on page 2", file=log, flush=True)
+    # Give the disposable welcome sample one Stage-1 record without installing OCR.
+    work = scratch/"welcome"/"original"
+    pack, = (work/"DATA_DIR").glob("*.bookpack")
+    sha = json.loads((pack/"manifest.json").read_bytes())["primary_doc"]["sha256"]
+    cached = pack/"ocr/pages/2.json"
+    cached.parent.mkdir(parents=True,exist_ok=True)
+    cached.write_text(json.dumps(dict(version=1, source_sha256=sha, page_num=2,
+        engine="tesseract", language="chi_sim", created_at="2026-12-13T00:00:00Z",
+        lines=[dict(text="两只钟合成转写", bbox=[.08,.26,.68,.31], confidence=.88)])),encoding="utf8")
+    launch(work, env, "scrollbar", "missing-plugin", welcome, log)
+    require(json.loads(cached.read_bytes())["lines"][0]["text"] == "两只钟合成转写", "rollback failed")
+    print("PASS no refiner: real empty plugin list, manual correction and rollback",file=log,flush=True)
     for mode in ("scrollbar","default"):
         shots = evidence/mode
         shots.mkdir()
