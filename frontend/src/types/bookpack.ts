@@ -10,7 +10,7 @@ export type DocSlot = "primary" | "companion";
 
 export interface DocSlotInfo {
   slot: DocSlot;
-  source_type: "pdf" | "markdown";
+  source_type: "pdf" | "epub" | "markdown";
   abs_path: string;
   sha256: string;
   file_size_bytes: number;
@@ -19,7 +19,7 @@ export interface DocSlotInfo {
   has_text_layer: boolean;
   textless_pages: number[];
   avg_chars_per_page: number;
-  toc_source: "pdf_outline" | "heuristic" | "markdown_headings";
+  toc_source: "pdf_outline" | "heuristic" | "markdown_headings" | "epub_toc";
   extracted_at: string;
 }
 
@@ -58,6 +58,7 @@ export interface LibraryBookItem {
   authors: string[];
   language: string;
   page_count: number;
+  source_type?: "pdf" | "epub" | "markdown";
   profile: "auto" | "article" | "monograph";
   prelude_status: "idle" | "running" | "paused" | "ready" | "error";
   prelude_profile_used?: "article" | "monograph" | null;
@@ -114,6 +115,14 @@ export interface ReflowBlock {
   margin_markers?: string[];
 }
 
+export interface InlineNoteItem {
+  label: string;
+  raw_marker: string;
+  text: string;
+  source: "page_footnote" | "chapter_endnote" | "epub_note";
+  target_page: number;
+}
+
 export interface ReflowPage {
   page_num: number;
   page_label: string;
@@ -121,6 +130,7 @@ export interface ReflowPage {
   source: "native" | "ocr_reviewed" | "ocr_machine" | "scan_only";
   ocr_revision?: string | null;
   blocks: ReflowBlock[];
+  notes?: InlineNoteItem[];
 }
 
 export interface ChapterBrief {

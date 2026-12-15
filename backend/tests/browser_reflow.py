@@ -72,20 +72,23 @@ def run(root: Path) -> None:
     import uvicorn
     from fastapi.staticfiles import StaticFiles
     from app.config import get_settings
-    from app.ingest.book_import import import_pdf, local_digest
+    from app.ingest.book_import import import_epub, import_pdf, local_digest
     from app.ingest.pdf_extractor import flatten_toc
     from app.main import create_app
     from app.schemas.bookpack import PageBlock
     from app.schemas.prelude import ChapterBrief, GlossaryEntry
     from app.storage.pack_store import PackStore
+    from tests.test_epub_and_notes import build_sample_epub
 
     get_settings.cache_clear()
     pdf_path = _make_reflow_pdf(work / "重排测试书.pdf")
     store = PackStore(get_settings())
     book, _ = import_pdf(store, pdf_path, local_digest(pdf_path), "monograph", "重排测试书")
-    # Exercise the legacy page-block path on the synthetic book only.
+    # Exercise the legacy page-block path and inline note resolution on the synthetic book only.
     pages = store.get_pages(book.book_id)
     first = pages.pages[0]
+    first.blocks.append(PageBlock(block_id="nref1", kind="paragraph", text="See also the bottom footnote〔1〕for details.", bbox=[0.1, 0.36, 0.86, 0.40]))
+    first.blocks.append(PageBlock(block_id="fn1", kind="footnote", text="1. 这是第 1 页底部的测试脚注，验证原地浮层弹出与关闭。", bbox=[0.1, 0.86, 0.88, 0.91]))
     for i, (label, top) in enumerate([("原 244", .16), ("Axix", .25), ("原 114/115", .265)]):
         first.blocks.append(PageBlock(block_id=f"m{i}", text=label, bbox=[.945, top, .99, top + .009]))
     first.text = "\n\n".join(b.text for b in first.blocks if b.kind != "header_footer")
@@ -144,6 +147,9 @@ def run(root: Path) -> None:
         jpg.insert_image(jpg.rect, stream=jpx_stream)
         jdoc.save(jpx_pdf)
     import_pdf(store, jpx_pdf, local_digest(jpx_pdf), "monograph", "JPX扫描测试书")
+
+    epub_path = build_sample_epub(work / "先验观念论短论.epub")
+    import_epub(store, epub_path, local_digest(epub_path), "article", None)
 
     frontend = ROOT / "frontend"
     dist = root / "dist"

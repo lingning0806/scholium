@@ -32,7 +32,7 @@ export function FolderImport({ disabled, onImported }: { disabled: boolean; onIm
     if (!files.length) return;
     const entries: Entry[] = [];
     for (const file of files) {
-      if (!/\.pdf$/i.test(file.name)) continue;
+      if (!/\.(pdf|epub)$/i.test(file.name)) continue;
       const path = file.webkitRelativePath.split("/").slice(1).join("/") || file.name;
       entries.push({ file, path, selected: true });
     }
@@ -127,7 +127,7 @@ function FolderDialog({ name, entries, close, onImported }: {
     <div className="p-5 space-y-4 text-sm">
       <h2 id="folder-heading" className="font-editorial font-semibold text-xl break-all">从文件夹导入{name && " · " + name}</h2>
       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-        仅将勾选的 PDF 逐本复制到本机书库。原件只读，重复文件复用书包。不会自动生成导读。
+        仅将勾选的 PDF / EPUB 逐本复制到本机书库。原件只读，重复文件复用书包。不会自动生成导读。
       </p>
       {!started && <div className="flex flex-wrap gap-3 items-center justify-between">
         {!!scope.length && <label className="flex items-center gap-2 cursor-pointer">
@@ -151,7 +151,7 @@ function FolderDialog({ name, entries, close, onImported }: {
           <p className="break-all text-xs">{active} · {transfer === 100 ? "核对指纹和解析中…" : transfer + "%"}</p>
         </>}
       </div>}
-      {!visible.length ? <p className="py-4">{nestedCount ? "当前目录没有 PDF，可勾选「包含子文件夹」。" : "没有找到 PDF，请选择其他文件夹。"}</p> :
+      {!visible.length ? <p className="py-4">{nestedCount ? "当前目录没有 PDF 或 EPUB，可勾选「包含子文件夹」。" : "没有找到 PDF 或 EPUB，请选择其他文件夹。"}</p> :
         <div key={page + "-" + nested + "-" + started} className="max-h-[38vh] overflow-auto border-y border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
           {visible.slice(page * pageSize, (page + 1) * pageSize).map(row =>
             <label key={row.path} className="flex items-center gap-3 py-2.5 pr-2 hover:bg-[var(--bg-surface)]">

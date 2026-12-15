@@ -355,6 +355,45 @@ async function run() {
     await assertCleanGeometry(page, "reflow-paper-1280x800");
     await page.screenshot({ path: path.join(shotsDir, "reflow-paper.png"), scale: "css" });
 
+    // 2b. Verify inline footnote popover (click open, viewport bounds, Escape dismiss)
+    const noteRef = page.locator('[data-reflow-page="1"] .reflow-noteref[data-note-label="1"]').first();
+    await noteRef.waitFor();
+    await mouseClick(page, noteRef);
+    const notePop = page.locator('[data-note-popover="true"]');
+    await notePop.waitFor();
+    const notePopCheck = await notePop.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        text: el.textContent || "",
+        insideViewport: r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight,
+      };
+    });
+    assert.match(notePopCheck.text, /注\s*1.*本页脚注.*第 1 页底部的测试脚注/);
+    assert(notePopCheck.insideViewport, `Note popover clipped: ${JSON.stringify(notePopCheck)}`);
+    await page.keyboard.press("Escape");
+    assert.equal(await notePop.count(), 0);
+
+    // 2c. Verify optional inline term hints toggle in Aa -> click term popover -> jump to 术语速查 -> toggle back off
+    await mouseClick(page, page.getByRole("button", { name: "阅读设置" }));
+    const termGroup = page.getByRole("group", { name: "正文术语提示" });
+    assert.equal(await termGroup.getByRole("button", { name: "关闭" }).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-reflow-page="1"] .reflow-term').count(), 0);
+    await mouseClick(page, termGroup.getByRole("button", { name: "轻提示" }));
+    await page.keyboard.press("Escape");
+    const termBtn = page.locator('[data-reflow-page="1"] .reflow-term[data-term-id="term-ti"]').first();
+    await termBtn.waitFor();
+    await mouseClick(page, termBtn);
+    const termPop = page.locator('[data-term-popover="true"]');
+    await termPop.waitFor();
+    const termPopText = await termPop.textContent();
+    assert.match(termPopText, /先验观念论.*Transcendental Idealism/);
+    await mouseClick(page, termPop.getByRole("button", { name: /在术语速查中展开/ }));
+    await page.locator('[aria-label="离线词典"]').waitFor();
+    await mouseClick(page, page.getByRole("button", { name: "阅读设置" }));
+    await mouseClick(page, page.getByRole("group", { name: "正文术语提示" }).getByRole("button", { name: "关闭" }));
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator('[data-reflow-page="1"] .reflow-term').count(), 0);
+
     // 3. Test text selection -> popover -> 笔记 save + 追问此段
     await page.evaluate(() => {
       const p = document.querySelector('[data-reflow-page="1"] p');
@@ -418,6 +457,29 @@ async function run() {
     });
     console.log("JPX_RENDER_STATS:", JSON.stringify(jpxStats));
     assert(jpxStats.width > 100 && jpxStats.height > 100 && jpxStats.nonPaper > 500, `JPXDecode scan rendered blank: ${JSON.stringify(jpxStats)}`);
+
+    // 6. Return to shelf and verify EPUB import + auto-reflow + EPUB endnote popover & jump
+    await mouseClick(page, page.getByRole("button", { name: "书架" }));
+    const epubRow = page.locator('[id^="library-book-"]', { hasText: "先验观念论短论" }).first();
+    await epubRow.waitFor();
+    assert.match(await epubRow.textContent(), /EPUB\s*·\s*2\s*页/);
+    await mouseClick(page, epubRow.getByRole("button", { name: "开始阅读" }));
+    await page.locator('[data-reflow-page="1"]').waitFor();
+    assert.equal(await page.getByRole("button", { name: "原版", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "核对原页" }).count(), 0);
+    const epubHeader = await page.locator('[data-reflow-page="1"] [data-reflow-page-header="true"]').textContent();
+    assert.match(epubHeader, /EPUB\s*·\s*p\.1/);
+
+    const epubNoteRef2 = page.locator('[data-reflow-page="1"] .reflow-noteref[data-note-label="2"]').first();
+    await epubNoteRef2.waitFor();
+    await mouseClick(page, epubNoteRef2);
+    const epubNotePop = page.locator('[data-note-popover="true"]');
+    await epubNotePop.waitFor();
+    assert.match(await epubNotePop.textContent(), /EPUB 注释.*独立尾注页中的第二条注释/);
+    await mouseClick(page, epubNotePop.getByRole("button", { name: /跳至注释页 p\.2/ }));
+    await page.locator('[data-reflow-page="2"]').waitFor();
+    await assertCleanGeometry(page, "epub-reflow-1280x800");
+    await page.screenshot({ path: path.join(shotsDir, "epub-reflow.png"), scale: "css" });
 
     assert.deepEqual(serverErrors, []);
     assert.deepEqual(errors, []);

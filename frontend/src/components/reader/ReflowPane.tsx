@@ -1,15 +1,19 @@
-import { BookOpenCheck, ChevronDown, ChevronUp, FileImage } from "lucide-react";
+import { BookOpenCheck, ChevronDown, ChevronUp, FileImage, X } from "lucide-react";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { CitationTarget } from "../../store/readerStore";
 import { useReaderStore } from "../../store/readerStore";
 import type {
   DocSlot,
+  GlossaryEntry,
   HighlightItem,
+  InlineNoteItem,
   ReflowBlock,
   ReflowPage,
   SelectionContext,
 } from "../../types/bookpack";
+import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
+import { useReflowTermHints } from "../common/ReadingSettings";
 import { watchOcrRevisions } from "./usePageOcr";
 import { QuickDefinition } from "./Dictionary";
 import { StudyTools, type StudyHandle } from "./StudyTools";
@@ -25,7 +29,146 @@ interface PopoverState {
 interface TextSpanMark {
   start: number;
   end: number;
-  kind: "citation" | "highlight";
+  kind: "citation" | "highlight" | "noteref" | "term";
+  note?: InlineNoteItem;
+  term?: GlossaryEntry;
+}
+
+interface FloatingBox {
+  x: number;
+  y: number;
+  below: boolean;
+  width: number;
+}
+
+interface NotePopoverState extends FloatingBox {
+  pageNum: number;
+  note: InlineNoteItem;
+  pinned: boolean;
+}
+
+interface TermPopoverState extends FloatingBox {
+  blockId: string;
+  entry: GlossaryEntry;
+}
+
+interface TermMatcher {
+  pattern: string;
+  ascii: boolean;
+  entry: GlossaryEntry;
+}
+
+function splitTermForms(raw: string): string[] {
+  return Array.from(new Set(raw.split(/\s*[/;；、]\s*/).map((s) => s.trim()).filter(Boolean)));
+}
+
+function buildTermMatchers(glossary: GlossaryEntry[] | undefined): TermMatcher[] {
+  if (!glossary?.length) return [];
+  const rawList: TermMatcher[] = [];
+  const seenPattern = new Set<string>();
+  for (const entry of glossary) {
+    const forms = [entry.standard_zh, ...splitTermForms(entry.original_term)];
+    for (const f of forms) {
+      const clean = f.trim();
+      if (clean.length < 2) continue;
+      const key = clean.toLowerCase();
+      if (seenPattern.has(key)) continue;
+      seenPattern.add(key);
+      rawList.push({
+        pattern: clean,
+        ascii: /^[\x00-\x7f]+$/.test(clean),
+        entry,
+      });
+    }
+  }
+  rawList.sort((a, b) => b.pattern.length - a.pattern.length);
+  return rawList;
+}
+
+function isWordBoundary(text: string, start: number, end: number): boolean {
+  const before = start > 0 ? text[start - 1] : "";
+  const after = end < text.length ? text[end] : "";
+  return !/[A-Za-z0-9]/.test(before) && !/[A-Za-z0-9]/.test(after);
+}
+
+function collectBlockSpans(
+  text: string,
+  kind: ReflowBlock["kind"],
+  baseSpans: TextSpanMark[],
+  notes: InlineNoteItem[],
+  termMatchers: TermMatcher[]
+): TextSpanMark[] {
+  const candidates: TextSpanMark[] = [...baseSpans];
+  if (kind !== "footnote") {
+    for (const note of notes) {
+      let from = 0;
+      while (from < text.length) {
+        const idx = text.indexOf(note.raw_marker, from);
+        if (idx < 0) break;
+        candidates.push({
+          start: idx,
+          end: idx + note.raw_marker.length,
+          kind: "noteref",
+          note,
+        });
+        from = idx + note.raw_marker.length;
+      }
+    }
+    if (termMatchers.length > 0) {
+      const lowerText = text.toLowerCase();
+      const matchedIds = new Set<string>();
+      for (const m of termMatchers) {
+        if (matchedIds.has(m.entry.id)) continue;
+        const needle = m.ascii ? m.pattern.toLowerCase() : m.pattern;
+        const haystack = m.ascii ? lowerText : text;
+        let from = 0;
+        while (from < haystack.length) {
+          const idx = haystack.indexOf(needle, from);
+          if (idx < 0) break;
+          const end = idx + m.pattern.length;
+          if (!m.ascii || isWordBoundary(text, idx, end)) {
+            candidates.push({ start: idx, end, kind: "term", term: m.entry });
+            matchedIds.add(m.entry.id);
+            break;
+          }
+          from = idx + 1;
+        }
+      }
+    }
+  }
+  const rank: Record<TextSpanMark["kind"], number> = {
+    citation: 0,
+    highlight: 1,
+    noteref: 2,
+    term: 3,
+  };
+  candidates.sort((a, b) => {
+    if (rank[a.kind] !== rank[b.kind]) return rank[a.kind] - rank[b.kind];
+    if (a.start !== b.start) return a.start - b.start;
+    return b.end - a.end;
+  });
+  const accepted: TextSpanMark[] = [];
+  for (const s of candidates) {
+    if (accepted.some((a) => !(s.end <= a.start || s.start >= a.end))) continue;
+    accepted.push(s);
+  }
+  accepted.sort((a, b) => a.start - b.start);
+  return accepted;
+}
+
+function anchorFloatingBox(rect: DOMRect): FloatingBox {
+  const width = Math.min(344, window.innerWidth - 24);
+  const x = Math.max(
+    width / 2 + 12,
+    Math.min(window.innerWidth - width / 2 - 12, rect.left + rect.width / 2)
+  );
+  const spaceAbove = rect.top - 56;
+  const spaceBelow = window.innerHeight - rect.bottom - 16;
+  const below = spaceAbove < 270 && spaceBelow >= spaceAbove;
+  const y = below
+    ? Math.min(window.innerHeight - 24, rect.bottom + 8)
+    : Math.max(56, rect.top - 8);
+  return { x, y, below, width };
 }
 
 function findNormalizedSpan(text: string, needle: string): [number, number] | null {
@@ -119,29 +262,24 @@ function pageMarks(page: ReflowPage, highlights: HighlightItem[], citation?: Cit
   return byBlock;
 }
 
-function renderMarkedText(text: string, spans: TextSpanMark[] = [], citationNonce = 0): React.ReactNode {
+function renderMarkedText(
+  text: string,
+  spans: TextSpanMark[],
+  citationNonce: number,
+  pageNum: number,
+  blockId: string,
+  activeNote: NotePopoverState | null,
+  activeTerm: TermPopoverState | null,
+  onHoverNote: (el: HTMLElement, pageNum: number, note: InlineNoteItem) => void,
+  onLeaveNote: () => void,
+  onClickNote: (el: HTMLElement, pageNum: number, note: InlineNoteItem) => void,
+  onClickTerm: (el: HTMLElement, blockId: string, entry: GlossaryEntry) => void
+): React.ReactNode {
   if (!spans.length) return text;
-
-  // Keep highest-priority non-overlapping spans (citation wins over saved highlight).
-  spans.sort((a, b) => {
-    if (a.start !== b.start) return a.start - b.start;
-    if (a.kind !== b.kind) return a.kind === "citation" ? -1 : 1;
-    return b.end - a.end;
-  });
-  const merged: TextSpanMark[] = [];
-  for (const s of spans) {
-    const prev = merged[merged.length - 1];
-    if (!prev || s.start >= prev.end) {
-      merged.push(s);
-    } else if (s.kind === "citation" && prev.kind !== "citation") {
-      merged.pop();
-      merged.push(s);
-    }
-  }
 
   const out: React.ReactNode[] = [];
   let cursor = 0;
-  merged.forEach((m, idx) => {
+  spans.forEach((m, idx) => {
     if (m.start > cursor) out.push(text.slice(cursor, m.start));
     const slice = text.slice(m.start, m.end);
     if (m.kind === "citation") {
@@ -150,12 +288,56 @@ function renderMarkedText(text: string, spans: TextSpanMark[] = [], citationNonc
           {slice}
         </mark>
       );
-    } else {
+    } else if (m.kind === "highlight") {
       out.push(
         <mark key={`h-${idx}`} data-reflow-highlight="true">
           {slice}
         </mark>
       );
+    } else if (m.kind === "noteref" && m.note) {
+      const note = m.note;
+      const expanded = activeNote?.note.label === note.label && activeNote?.pageNum === pageNum;
+      out.push(
+        <button
+          key={`n-${idx}-${note.label}`}
+          type="button"
+          className="reflow-noteref"
+          data-note-label={note.label}
+          aria-label={`查看注释 ${note.label}`}
+          aria-expanded={expanded}
+          onMouseEnter={(e) => onHoverNote(e.currentTarget, pageNum, note)}
+          onMouseLeave={onLeaveNote}
+          onMouseUp={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickNote(e.currentTarget, pageNum, note);
+          }}
+        >
+          {slice}
+        </button>
+      );
+    } else if (m.kind === "term" && m.term) {
+      const entry = m.term;
+      const expanded = activeTerm?.entry.id === entry.id && activeTerm?.blockId === blockId;
+      out.push(
+        <button
+          key={`t-${idx}-${entry.id}`}
+          type="button"
+          className="reflow-term"
+          data-term-id={entry.id}
+          aria-label={`术语：${entry.standard_zh}`}
+          aria-expanded={expanded}
+          onMouseUp={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickTerm(e.currentTarget, blockId, entry);
+          }}
+        >
+          {slice}
+        </button>
+      );
+    } else {
+      out.push(slice);
     }
     cursor = m.end;
   });
@@ -179,14 +361,17 @@ export function ReflowPane({
   onSwitchToPdf: (pageNum: number) => void;
 }) {
   const manifest = useReaderStore(s => s.manifest);
+  const prelude = useReaderStore(s => s.prelude);
   const panes = useReaderStore(s => s.panes);
   const highlights = useReaderStore(s => s.highlights);
   const pendingJump = useReaderStore(s => s.pendingJump);
+  const termHintsEnabled = useReflowTermHints();
   const { setCurrentPage, setActiveSelection, setRightCollapsed, setActiveRightTab,
-    setDictionaryQuery, refreshHighlights } = useReaderStore.getState();
+    setDictionaryQuery, jumpToPage, refreshHighlights } = useReaderStore.getState();
 
   const paneState = panes[slot] ?? panes.primary;
   const doc = slot === "primary" ? manifest?.primary_doc : manifest?.companion_doc;
+  const isEpub = doc?.source_type === "epub";
   const pageCount = doc?.page_count ?? 1;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cacheRef = useRef<Map<number, ReflowPage>>(new Map());
@@ -206,7 +391,55 @@ export function ReflowPane({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [popover, setPopover] = useState<PopoverState | null>(null);
+  const [notePopover, setNotePopover] = useState<NotePopoverState | null>(null);
+  const [termPopover, setTermPopover] = useState<TermPopoverState | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const closeHoverTimerRef = useRef<number | null>(null);
   const [dismissedNonce, setDismissedNonce] = useState<number>(0);
+
+  const clearHoverTimers = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (closeHoverTimerRef.current !== null) {
+      window.clearTimeout(closeHoverTimerRef.current);
+      closeHoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+
+  useEffect(() => {
+    if (!notePopover && !termPopover) return;
+    const closeAll = () => {
+      clearHoverTimers();
+      setNotePopover(null);
+      setTermPopover(null);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (!target) return;
+      if (
+        target.closest("[data-note-popover]") ||
+        target.closest("[data-term-popover]") ||
+        target.closest(".reflow-noteref") ||
+        target.closest(".reflow-term")
+      ) {
+        return;
+      }
+      closeAll();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeAll();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [notePopover, termPopover, clearHoverTimers]);
 
   // A prior PDF jump may predate manual scrolling before the mode switch.
   const staleOpeningNonce = useRef(pendingJump?.pageNum !== initialCenter ? pendingJump?.nonce : undefined);
@@ -220,10 +453,13 @@ export function ReflowPane({
 
   // Reset cache cleanly on book switch.
   useEffect(() => {
+    clearHoverTimers();
     cacheRef.current = new Map();
     visibleRef.current = {};
     setPages([]);
     setPopover(null);
+    setNotePopover(null);
+    setTermPopover(null);
     setLoadError(null);
     prependAnchorRef.current = null;
     mountedAnchorRef.current = false;
@@ -232,7 +468,7 @@ export function ReflowPane({
     const start = Math.max(1, cur - 2);
     const end = Math.min(pageCount, cur + 8);
     setWindowRange(range => range[0] === start && range[1] === end ? range : [start, end]);
-  }, [bookId, slot, pageCount]);
+  }, [bookId, slot, pageCount, clearHoverTimers]);
 
   // The next page also depends on the corrected page's sentence ending.
   useEffect(() => watchOcrRevisions((book, page) => {
@@ -435,6 +671,59 @@ export function ReflowPane({
     return matches;
   }, [activeJump, citationBannerVisible, pages]);
 
+  const termMatchers = useMemo(
+    () => (termHintsEnabled ? buildTermMatchers(prelude?.glossary) : []),
+    [termHintsEnabled, prelude?.glossary]
+  );
+
+  const scheduleHoverNote = useCallback(
+    (el: HTMLElement, pageNum: number, note: InlineNoteItem) => {
+      clearHoverTimers();
+      hoverTimerRef.current = window.setTimeout(() => {
+        const box = anchorFloatingBox(el.getBoundingClientRect());
+        setTermPopover(null);
+        setNotePopover((cur) => (cur?.pinned ? cur : { ...box, pageNum, note, pinned: false }));
+      }, 160);
+    },
+    [clearHoverTimers]
+  );
+
+  const cancelHoverNote = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    closeHoverTimerRef.current = window.setTimeout(() => {
+      setNotePopover((cur) => (cur && !cur.pinned ? null : cur));
+    }, 200);
+  }, []);
+
+  const handleClickNote = useCallback(
+    (el: HTMLElement, pageNum: number, note: InlineNoteItem) => {
+      clearHoverTimers();
+      setTermPopover(null);
+      setPopover(null);
+      setNotePopover((cur) => {
+        if (cur?.pinned && cur.pageNum === pageNum && cur.note.label === note.label) return null;
+        return { ...anchorFloatingBox(el.getBoundingClientRect()), pageNum, note, pinned: true };
+      });
+    },
+    [clearHoverTimers]
+  );
+
+  const handleClickTerm = useCallback(
+    (el: HTMLElement, blockId: string, entry: GlossaryEntry) => {
+      clearHoverTimers();
+      setNotePopover(null);
+      setPopover(null);
+      setTermPopover((cur) => {
+        if (cur?.blockId === blockId && cur.entry.id === entry.id) return null;
+        return { ...anchorFloatingBox(el.getBoundingClientRect()), blockId, entry };
+      });
+    },
+    [clearHoverTimers]
+  );
+
   const { marksByPage, targetPageLoaded, targetPageCitationMatched } = useMemo(() => {
     const map = new Map<number, Map<string, TextSpanMark[]>>();
     let loaded = false;
@@ -601,14 +890,16 @@ export function ReflowPane({
             p.{activeJump.pageNum}
             {targetPageLoaded && !targetPageCitationMatched ? " · 未见精确字面，已定位到该页" : ""}
           </span>
-          <button
-            type="button"
-            onClick={() => onSwitchToPdf(activeJump.pageNum)}
-            className="cursor-pointer underline whitespace-nowrap"
-            style={{ color: "var(--accent-gold)" }}
-          >
-            核对原页
-          </button>
+          {!isEpub && (
+            <button
+              type="button"
+              onClick={() => onSwitchToPdf(activeJump.pageNum)}
+              className="cursor-pointer underline whitespace-nowrap"
+              style={{ color: "var(--accent-gold)" }}
+            >
+              核对原页
+            </button>
+          )}
           <button
             type="button"
             aria-label="关闭引文定位"
@@ -622,8 +913,11 @@ export function ReflowPane({
 
       <div
         ref={containerRef}
-        onScroll={() => {
+        onScroll={(e) => {
+          if (e.target !== e.currentTarget) return;
           if (popover) setPopover(null);
+          if (notePopover) setNotePopover(null);
+          if (termPopover) setTermPopover(null);
         }}
         onMouseUp={handleMouseUp}
         className="reflow-desk relative min-h-0 flex-1 overflow-auto py-4"
@@ -674,9 +968,17 @@ export function ReflowPane({
                 const marks = marksByPage.get(pg.page_num) ?? new Map<string, TextSpanMark[]>();
                 const bodyBlocks = pg.blocks.filter((b) => b.kind !== "footnote");
                 const footnotes = pg.blocks.filter((b) => b.kind === "footnote");
+                const pgNotes = pg.notes ?? [];
 
                 const renderBlock = (blk: ReflowBlock) => {
                   const label = blk.margin_markers?.join(" · ");
+                  const spans = collectBlockSpans(
+                    blk.text,
+                    blk.kind,
+                    marks.get(blk.block_id) ?? [],
+                    pgNotes,
+                    termMatchers
+                  );
                   const content = (
                     <>
                       {label && (
@@ -687,7 +989,19 @@ export function ReflowPane({
                           data-margin-markers={label}
                         />
                       )}
-                      {renderMarkedText(blk.text, marks.get(blk.block_id), activeJump?.nonce)}
+                      {renderMarkedText(
+                        blk.text,
+                        spans,
+                        activeJump?.nonce ?? 0,
+                        pg.page_num,
+                        blk.block_id,
+                        notePopover,
+                        termPopover,
+                        scheduleHoverNote,
+                        cancelHoverNote,
+                        handleClickNote,
+                        handleClickTerm
+                      )}
                     </>
                   );
                   const commonProps = {
@@ -747,7 +1061,7 @@ export function ReflowPane({
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <span style={{ color: "var(--accent-vermilion)" }}>
-                          PDF p.{pg.page_num}
+                          {isEpub ? `EPUB · p.${pg.page_num}` : `PDF p.${pg.page_num}`}
                         </span>
                         {pg.chapter_title ? (
                           <span className="truncate font-sans">{pg.chapter_title}</span>
@@ -763,16 +1077,18 @@ export function ReflowPane({
                           </span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onSwitchToPdf(pg.page_num)}
-                        className="inline-flex items-center gap-1 cursor-pointer hover:underline shrink-0"
-                        style={{ color: "var(--accent-gold)" }}
-                        title="切换回原版 PDF 核对这一页的排版与脚注"
-                      >
-                        <BookOpenCheck size={12} />
-                        核对原页
-                      </button>
+                      {!isEpub && (
+                        <button
+                          type="button"
+                          onClick={() => onSwitchToPdf(pg.page_num)}
+                          className="inline-flex items-center gap-1 cursor-pointer hover:underline shrink-0"
+                          style={{ color: "var(--accent-gold)" }}
+                          title="切换回原版 PDF 核对这一页的排版与脚注"
+                        >
+                          <BookOpenCheck size={12} />
+                          核对原页
+                        </button>
+                      )}
                     </div>
 
                     {pg.source === "scan_only" || pg.blocks.length === 0 ? (
@@ -788,18 +1104,20 @@ export function ReflowPane({
                           <FileImage size={15} />
                           <span>第 {pg.page_num} 页暂无可重排文字（扫描图像或空白页）。</span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => onSwitchToPdf(pg.page_num)}
-                          className="border px-2.5 py-1 rounded-[2px] cursor-pointer"
-                          style={{
-                            borderColor: "var(--border-hairline)",
-                            backgroundColor: "var(--bg-elevated)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          切换到原版 PDF 查看此页
-                        </button>
+                        {!isEpub && (
+                          <button
+                            type="button"
+                            onClick={() => onSwitchToPdf(pg.page_num)}
+                            className="border px-2.5 py-1 rounded-[2px] cursor-pointer"
+                            style={{
+                              borderColor: "var(--border-hairline)",
+                              backgroundColor: "var(--bg-elevated)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            切换到原版 PDF 查看此页
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <>
@@ -895,6 +1213,160 @@ export function ReflowPane({
               text={popover.selection.selected_text}
               expand={handleSearchTerm}
             />
+          </div>
+        ) : null}
+
+        {/* 原地脚注 / 尾注浮层 */}
+        {notePopover ? (
+          <div
+            data-note-popover="true"
+            role="dialog"
+            aria-label={`注释 ${notePopover.note.label}`}
+            onMouseEnter={clearHoverTimers}
+            onMouseLeave={() => {
+              if (!notePopover.pinned) cancelHoverNote();
+            }}
+            className={
+              "fixed z-50 -translate-x-1/2 rounded-[2px] border p-3 shadow-md text-xs space-y-2 " +
+              (notePopover.below ? "" : "-translate-y-full")
+            }
+            style={{
+              left: notePopover.x,
+              top: notePopover.y,
+              width: notePopover.width,
+              borderColor: "var(--border-heavy)",
+              backgroundColor: "var(--bg-elevated)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 border-b pb-1.5 border-[var(--border-hairline)]">
+              <div className="flex items-center gap-2">
+                <span className="font-index font-semibold" style={{ color: "var(--accent-vermilion)" }}>
+                  注 {notePopover.note.label}
+                </span>
+                <span className="px-1.5 py-0.5 text-[10px] rounded-[2px] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+                  {notePopover.note.source === "page_footnote"
+                    ? "本页脚注"
+                    : notePopover.note.source === "chapter_endnote"
+                    ? "章末注释"
+                    : "EPUB 注释"}
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭注释浮层"
+                onClick={() => setNotePopover(null)}
+                className="cursor-pointer p-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-words font-sans">
+              {notePopover.note.text}
+            </div>
+            {notePopover.note.target_page !== notePopover.pageNum && (
+              <div className="flex justify-end pt-1 border-t border-[var(--border-hairline)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = notePopover.note.target_page;
+                    setNotePopover(null);
+                    jumpToPage(target, null, slot);
+                  }}
+                  className="text-[11px] cursor-pointer underline"
+                  style={{ color: "var(--accent-gold)" }}
+                >
+                  跳至注释页 p.{notePopover.note.target_page}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {/* 原地术语轻提示浮层 */}
+        {termPopover ? (
+          <div
+            data-term-popover="true"
+            role="dialog"
+            aria-label={`术语 ${termPopover.entry.standard_zh}`}
+            className={
+              "fixed z-50 -translate-x-1/2 rounded-[2px] border p-3 shadow-md text-xs space-y-2 " +
+              (termPopover.below ? "" : "-translate-y-full")
+            }
+            style={{
+              left: termPopover.x,
+              top: termPopover.y,
+              width: termPopover.width,
+              borderColor: "var(--border-heavy)",
+              backgroundColor: "var(--bg-elevated)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <div className="flex items-start justify-between gap-2 border-b pb-1.5 border-[var(--border-hairline)]">
+              <div className="min-w-0">
+                <strong className="font-editorial text-sm">{termPopover.entry.standard_zh}</strong>
+                {termPopover.entry.original_term ? (
+                  <p className="font-term text-[11px] truncate" style={{ color: "var(--accent-gold)" }}>
+                    {termPopover.entry.original_term}
+                  </p>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                aria-label="关闭术语浮层"
+                onClick={() => setTermPopover(null)}
+                className="cursor-pointer p-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <p className="max-h-36 overflow-y-auto leading-relaxed break-words text-[var(--text-primary)]">
+              {termPopover.entry.book_specific_sense}
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <EvidenceBadge tier={termPopover.entry.evidence_tier} compact />
+              {Array.from(
+                new Set([termPopover.entry.first_page, ...(termPopover.entry.key_pages ?? [])])
+              )
+                .filter((p) => p > 0)
+                .slice(0, 6)
+                .map((p) => (
+                  <PageAnchor
+                    key={p}
+                    pageNum={p}
+                    onJump={(n, el) => {
+                      const entry = termPopover.entry;
+                      setTermPopover(null);
+                      jumpToPage(
+                        n,
+                        null,
+                        slot,
+                        {
+                          phrase: entry.standard_zh,
+                          altPhrases: splitTermForms(entry.original_term),
+                          search: true,
+                        },
+                        el
+                      );
+                    }}
+                  />
+                ))}
+            </div>
+            <div className="flex justify-end pt-1 border-t border-[var(--border-hairline)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setDictionaryQuery(termPopover.entry.standard_zh);
+                  setRightCollapsed(false);
+                  setActiveRightTab("glossary");
+                  setTermPopover(null);
+                }}
+                className="text-[11px] cursor-pointer underline"
+                style={{ color: "var(--accent-gold)" }}
+              >
+                在术语速查中展开 ›
+              </button>
+            </div>
           </div>
         ) : null}
       </div>

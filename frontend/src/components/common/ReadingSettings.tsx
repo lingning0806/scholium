@@ -23,9 +23,10 @@ type TextStyle = {
   gap: number;
   width?: WidthMode;
   marginMarkers?: MarginMode;
+  termHints?: boolean;
 };
 const defaults: Record<"reflow" | "guide" | "qa", TextStyle> = {
-  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard", marginMarkers: "show" },
+  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard", marginMarkers: "show", termHints: false },
   guide: { size: 16, font: "sans", leading: 1.85, gap: 12 },
   qa: { size: 14, font: "sans", leading: 1.72, gap: 7 },
 };
@@ -63,6 +64,9 @@ function readStyles() {
         if (typeof value.marginMarkers === "string" && Object.hasOwn(marginOptions, value.marginMarkers)) {
           result.reflow.marginMarkers = value.marginMarkers;
         }
+        if (typeof value.termHints === "boolean") {
+          result.reflow.termHints = value.termHints;
+        }
       }
       for (const field of ["size", "leading", "gap"] as const) {
         const n = value[field];
@@ -76,6 +80,19 @@ function readStyles() {
 
 // Keep adjustments across view changes even when browser storage is disabled.
 let styles = readStyles();
+const termHintListeners = new Set<(enabled: boolean) => void>();
+
+export function useReflowTermHints(): boolean {
+  const [enabled, setEnabled] = useState<boolean>(() => Boolean(styles.reflow.termHints));
+  useEffect(() => {
+    setEnabled(Boolean(styles.reflow.termHints));
+    termHintListeners.add(setEnabled);
+    return () => {
+      termHintListeners.delete(setEnabled);
+    };
+  }, []);
+  return enabled;
+}
 
 function Stepper({ label, value, field, step, format, update }: {
   label: string; value: number; field: keyof typeof limits; step: number;
@@ -123,6 +140,7 @@ export function ReadingSettings({
       if (name === "reflow") {
         root.setProperty("--reflow-width", widths[p.width ?? "standard"][1]);
         document.documentElement.dataset.reflowMargins = p.marginMarkers ?? "show";
+        document.documentElement.dataset.reflowTerms = p.termHints ? "on" : "off";
       }
     }
   }, [prefs]);
@@ -139,6 +157,10 @@ export function ReadingSettings({
   function update(patch: Partial<TextStyle>) {
     styles = { ...prefs, [section]: { ...active, ...patch } };
     setPrefs(styles);
+    if (section === "reflow") {
+      const nextHint = Boolean(styles.reflow.termHints);
+      for (const listener of termHintListeners) listener(nextHint);
+    }
     setTemporary(!savePreference(key, JSON.stringify(styles)));
   }
 
@@ -200,6 +222,21 @@ export function ReadingSettings({
                 {marginOptions[mode]}
               </button>
             ))}
+          </div>
+        </div>
+      )}
+      {section === "reflow" && (
+        <div className="flex items-center gap-3">
+          <span>术语</span>
+          <div className="type-options flex-1" role="group" aria-label="正文术语提示">
+            <button type="button" aria-pressed={!active.termHints}
+              onClick={() => update({ termHints: false })}>
+              关闭
+            </button>
+            <button type="button" aria-pressed={Boolean(active.termHints)}
+              onClick={() => update({ termHints: true })}>
+              轻提示
+            </button>
           </div>
         </div>
       )}

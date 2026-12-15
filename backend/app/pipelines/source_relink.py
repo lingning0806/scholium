@@ -52,8 +52,8 @@ def _local(path: Path):
 
 def _pdf_digest(path: Path) -> str:
     before = _local(path)
-    if not stat.S_ISREG(before.st_mode) or path.suffix.lower() != ".pdf":
-        raise RepairConflict("候选原件必须是本地 PDF 文件")
+    if not stat.S_ISREG(before.st_mode) or path.suffix.lower() not in {".pdf", ".epub"}:
+        raise RepairConflict("候选原件必须是本地 PDF 或 EPUB 文件")
     digest = compute_sha256(path)
     after = _local(path)
     if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
@@ -105,12 +105,12 @@ def discover(store: PackStore, query: Search, expected: dict[str, str]) -> dict:
                 with os.scandir(path) as entries:
                     for entry in entries:
                         if not entry.name.startswith(".") and (
-                            entry.name.lower().endswith(".pdf") or
+                            entry.name.lower().endswith((".pdf", ".epub")) or
                             (query.recursive and entry.is_dir(follow_symlinks=False))
                         ):
                             stack.append((Path(entry.path), False))
                 continue
-            if not stat.S_ISREG(info.st_mode) or path.suffix.lower() != ".pdf":
+            if not stat.S_ISREG(info.st_mode) or path.suffix.lower() not in {".pdf", ".epub"}:
                 continue
             count += 1
             if info.st_size not in sizes and 0 not in sizes:
@@ -170,9 +170,10 @@ def update_source_path(store: PackStore, book: BookManifest, candidate: Path) ->
         _local(store.index_path)
         catalog = json.loads(store.index_path.read_bytes())
         for entry in catalog:
+            local_ext = ".epub" if book.primary_doc.source_type == "epub" else ".pdf"
             if entry["book_id"] == bid:
                 entry.update(source_abs_path=str(candidate), source_exists=True,
-                             local_copy=candidate == store.local_pdf(sha))
+                             local_copy=candidate == store.local_source(sha, local_ext))
                 atomic_write_json(store.index_path, catalog)
                 break
     except FileNotFoundError:

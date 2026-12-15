@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pymupdf
@@ -10,9 +11,10 @@ from fastapi import HTTPException
 
 from app.storage.local_files import is_placeholder
 from app.pipelines.source_relink import update_source_path
+from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.pdf_extractor import compute_sha256, extract_pdf_book
 from app.pipelines.page_repair import ChangedPDF, MissingPDF, RepairConflict, check_source
-from app.schemas.bookpack import BookManifest, ReadingState
+from app.schemas.bookpack import BookManifest, InlineNoteItem, ReadingState
 from app.storage.pack_store import PackStore, IMPORT_LOCK
 
 
@@ -45,10 +47,19 @@ def _publish_pdf(path: Path, destination: Path, digest: str) -> bool:
     return True
 
 
-def import_pdf(store: PackStore, path: Path, digest: str, profile: str,
-               title: str | None, *, filename: str | None = None,
-               starter_guide: str | None = None) -> tuple[BookManifest, bool]:
-    destination = store.local_pdf(digest) if filename else path
+def _import_source(
+    store: PackStore,
+    path: Path,
+    digest: str,
+    profile: str,
+    title: str | None,
+    *,
+    kind: str = "pdf",
+    filename: str | None = None,
+    starter_guide: str | None = None,
+) -> tuple[BookManifest, bool]:
+    ext = ".epub" if kind == "epub" else ".pdf"
+    destination = store.local_source(digest, ext) if filename else path
     with IMPORT_LOCK:
         existing = store.find_by_sha256(digest)
         if existing:
@@ -68,15 +79,24 @@ def import_pdf(store: PackStore, path: Path, digest: str, profile: str,
                     raise HTTPException(409, str(exc)) from exc
             return existing, True
 
+        notes_by_page: dict[int, list[InlineNoteItem]] = {}
         try:
-            extracted = extract_pdf_book(path, profile=profile, title_override=title,
-                                         fallback_name=filename[:-4] if filename else None)
-        except (ValueError, pymupdf.FileDataError) as exc:
-            detail = str(exc) if isinstance(exc, ValueError) else "无法解析 PDF，请检查文件是否完整。"
+            fallback = filename[: -len(ext)] if filename and filename.lower().endswith(ext) else None
+            if kind == "epub":
+                extracted, notes_by_page = extract_epub_book(
+                    path, profile=profile, title_override=title, fallback_name=fallback
+                )
+            else:
+                extracted = extract_pdf_book(
+                    path, profile=profile, title_override=title, fallback_name=fallback
+                )
+        except (ValueError, pymupdf.FileDataError, zipfile.BadZipFile) as exc:
+            default_err = "无法解析 EPUB，请检查文件是否完整。" if kind == "epub" else "无法解析 PDF，请检查文件是否完整。"
+            detail = str(exc) if isinstance(exc, ValueError) else default_err
             raise HTTPException(422, detail) from exc
         book = extracted.manifest
         if book.primary_doc.sha256 != digest:
-            raise HTTPException(409, "导入过程中 PDF 发生变化，请重新选择。")
+            raise HTTPException(409, "导入过程中原书文件发生变化，请重新选择。")
         book.primary_doc.abs_path = str(destination)
         bid = book.book_id
         target = store.pack_dir(bid)
@@ -88,6 +108,8 @@ def import_pdf(store: PackStore, path: Path, digest: str, profile: str,
             stage = PackStore(store.settings.model_copy(update={"data_dir": Path(tmp)}))
             stage.save_toc(bid, extracted.toc)
             stage.save_pages(bid, extracted.pages)
+            if notes_by_page:
+                stage.save_notes(bid, notes_by_page)
             stage.save_structure_map(bid, extracted.structure_map)
             stage.save_alignment_stub(bid)
             scan = not book.primary_doc.has_text_layer
@@ -111,3 +133,20 @@ def import_pdf(store: PackStore, path: Path, digest: str, profile: str,
                 raise
         store.rebuild_index()
         return book, False
+
+
+def import_pdf(store: PackStore, path: Path, digest: str, profile: str,
+               title: str | None, *, filename: str | None = None,
+               starter_guide: str | None = None) -> tuple[BookManifest, bool]:
+    return _import_source(
+        store, path, digest, profile, title,
+        kind="pdf", filename=filename, starter_guide=starter_guide,
+    )
+
+
+def import_epub(store: PackStore, path: Path, digest: str, profile: str,
+                title: str | None, *, filename: str | None = None) -> tuple[BookManifest, bool]:
+    return _import_source(
+        store, path, digest, profile, title,
+        kind="epub", filename=filename,
+    )

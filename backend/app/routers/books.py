@@ -24,7 +24,9 @@ from app.schemas.bookpack import OcrSource
 from app.config import Settings, get_settings
 from app.pipelines.citation_index import CitationIndex
 from app.pipelines.page_repair import PageHealth, RepairConflict, check_source, inspect_pages, repair_pages
-from app.ingest.book_import import import_pdf, local_digest
+from app.ingest.book_import import import_epub, import_pdf, local_digest
+from app.ingest.epub_extractor import extract_epub_book
+from app.ingest.notes_resolver import resolve_page_notes
 from app.ingest.pdf_extractor import extract_pdf_book
 from app.ingest.reflow import build_reflow_page
 from app.pipelines.ocr_book import transcript
@@ -34,6 +36,7 @@ from app.schemas.bookpack import (
     LibraryBookItem,
     PageData,
     ReadingState,
+    ReflowBlock,
     ReflowPage,
     TocDocument,
 )
@@ -92,10 +95,14 @@ def import_book(req: ImportBookRequest, store: PackStore = Depends(get_store)) -
     try:
         path = Path(raw).expanduser().resolve()
         if not path.is_file():
-            raise HTTPException(404, "文件不存在，请检查本地 PDF 路径。")
-        if path.suffix.lower() != ".pdf":
-            raise HTTPException(400, "当前仅支持导入 .pdf 文件")
-        book, reused = import_pdf(store, path, local_digest(path), req.profile, req.title_override)
+            raise HTTPException(404, "文件不存在，请检查本地路径。")
+        suffix = path.suffix.lower()
+        if suffix == ".pdf":
+            book, reused = import_pdf(store, path, local_digest(path), req.profile, req.title_override)
+        elif suffix == ".epub":
+            book, reused = import_epub(store, path, local_digest(path), req.profile, req.title_override)
+        else:
+            raise HTTPException(400, "当前仅支持导入 .pdf 或 .epub 文件")
     except OSError as exc:
         raise _import_error(exc) from exc
     return ImportBookResponse(book_id=book.book_id, already_exists=reused, manifest=book)
@@ -128,26 +135,35 @@ def reading_sample(request: Request, store: PackStore = Depends(get_store)) -> I
 @router.post("/import-file", response_model=ImportBookResponse)
 async def import_file(request: Request, profile: Literal["auto", "article", "monograph"] = "auto",
                       store: PackStore = Depends(get_store)) -> ImportBookResponse:
-    """Stream a single browser File to the local library without buffering the entire PDF."""
+    """Stream a single browser File to the local library without buffering the entire file."""
     _require_local(request)
     headers = request.headers
-    if headers.get("content-type", "").split(";")[0].lower() != "application/pdf":
-        raise HTTPException(415, "只接受 PDF 文件。")
+    content_type = headers.get("content-type", "").split(";")[0].lower()
     name = unquote(headers.get("x-pdf-name", ""))
     title = unquote(headers.get("x-book-title", "")).strip() or None
-    if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]pdf', name, re.I) or len(name) > 255:
-        raise HTTPException(400, "请选择单个有效的 PDF 文件。")
+    is_epub = content_type == "application/epub+zip" or (
+        content_type in {"application/octet-stream", ""} and name.lower().endswith(".epub")
+    )
+    if is_epub:
+        if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]epub', name, re.I) or len(name) > 255:
+            raise HTTPException(400, "请选择单个有效的 EPUB 文件。")
+    else:
+        if content_type != "application/pdf":
+            raise HTTPException(415, "只接受 PDF 或 EPUB 文件。")
+        if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]pdf', name, re.I) or len(name) > 255:
+            raise HTTPException(400, "请选择单个有效的 PDF 或 EPUB 文件。")
     length = headers.get("content-length", "")
     if not length.isdecimal() or not int(length):
-        raise HTTPException(400, "文件为空或无法确定大小，请先下载 PDF。")
+        raise HTTPException(400, "文件为空或无法确定大小，请先下载到本地。")
     expected = int(length)
     digest = hashlib.sha256()
     received = 0
     try:
         if expected > shutil.disk_usage(store.root).free:
-            raise HTTPException(507, "空间不足，无法保存 PDF 副本。请改用路径导入。")
+            raise HTTPException(507, "空间不足，无法保存本地副本。请改用路径导入。")
+        ext = ".epub" if is_epub else ".pdf"
         with tempfile.TemporaryDirectory(prefix=".upload-", dir=store.root) as tmp:
-            path = Path(tmp) / "pdf" / "source.pdf"
+            path = Path(tmp) / "src" / f"source{ext}"
             path.parent.mkdir()
             with path.open("xb") as output:
                 def append(chunk: bytes) -> None:
@@ -161,14 +177,21 @@ async def import_file(request: Request, profile: Literal["auto", "article", "mon
                     if chunk:
                         await run_in_threadpool(append, chunk)
                 if received != expected:
-                    raise HTTPException(400, "PDF 传输不完整，请重新选择。")
+                    raise HTTPException(400, "文件传输不完整，请重新选择。")
                 output.flush()
                 await run_in_threadpool(os.fsync, output.fileno())
             with path.open("rb") as source:
-                if b"%PDF-" not in source.read(1024):
-                    raise HTTPException(422, "文件内容不是 PDF，请检查文件格式。")
+                head = source.read(1024)
+                if is_epub:
+                    if not head.startswith(b"PK\x03\x04"):
+                        raise HTTPException(422, "文件内容不是 EPUB，请检查文件格式。")
+                    importer = import_epub
+                else:
+                    if b"%PDF-" not in head:
+                        raise HTTPException(422, "文件内容不是 PDF，请检查文件格式。")
+                    importer = import_pdf
             book, reused = await run_in_threadpool(
-                import_pdf, store, path, digest.hexdigest(), profile, title, filename=name,
+                importer, store, path, digest.hexdigest(), profile, title, filename=name,
             )
     except ClientDisconnect as exc:
         raise HTTPException(400, "文件传输已中断。") from exc
@@ -289,6 +312,8 @@ def stream_pdf(
     doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
     if doc_info is None:
         raise HTTPException(status_code=404, detail=f"未挂载 {slot} 文档")
+    if doc_info.source_type != "pdf":
+        raise HTTPException(status_code=400, detail="本书为流式电子书，无原版 PDF 页面")
     pdf_path = Path(doc_info.abs_path)
     if not pdf_path.is_file():
         raise HTTPException(
@@ -399,17 +424,25 @@ def reparse_toc(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    notes_by_page = None
     try:
-        pdf_path = check_source(manifest, fresh=True)
+        src_path = check_source(manifest, fresh=True)
     except RepairConflict as exc:
         raise HTTPException(409, str(exc)) from exc
 
     try:
-        extracted = extract_pdf_book(
-            pdf_path,
-            profile=manifest.profile,
-            title_override=manifest.title,
-        )
+        if manifest.primary_doc.source_type == "epub":
+            extracted, notes_by_page = extract_epub_book(
+                src_path,
+                profile=manifest.profile,
+                title_override=manifest.title,
+            )
+        else:
+            extracted = extract_pdf_book(
+                src_path,
+                profile=manifest.profile,
+                title_override=manifest.title,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -426,6 +459,8 @@ def reparse_toc(
 
     store.save_toc(book_id, extracted.toc, slot="primary")
     store.save_pages(book_id, extracted.pages, slot="primary")
+    if notes_by_page is not None:
+        store.save_notes(book_id, notes_by_page, slot="primary")
     store.save_structure_map(book_id, new_smap)
 
     manifest.primary_doc.textless_pages = extracted.manifest.primary_doc.textless_pages
@@ -500,14 +535,17 @@ def get_reflow_pages(
 
     doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
     pack_dir = store.pack_dir(book_id)
+    is_epub = bool(doc_info and doc_info.source_type == "epub")
+    epub_notes = store.get_notes(book_id, slot=slot) if is_epub else {}
     scanned = set(doc_info.textless_pages) if doc_info else set()
     has_text_layer = doc_info.has_text_layer if doc_info else True
+    source_sha256 = doc_info.sha256 if doc_info else ""
 
     def resolve_page(page_num: int) -> tuple[PageData, str, str | None]:
         raw = pages_doc.pages[page_num - 1]
         if raw.page_num != page_num:
             raise HTTPException(409, "逐页文本页序异常")
-        if slot == "primary" and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
+        if not is_epub and slot == "primary" and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
             rec = read_cached(pack_dir, doc_info.sha256, page_num)
             if rec is not None:
                 meta = source(rec)
@@ -522,7 +560,7 @@ def get_reflow_pages(
         return raw, "native", None
 
     prev_mid = False
-    if safe_start > 1:
+    if not is_epub and safe_start > 1:
         prev_raw, prev_src, prev_rev = resolve_page(safe_start - 1)
         _, prev_mid = build_reflow_page(
             prev_raw,
@@ -539,13 +577,50 @@ def get_reflow_pages(
             matching = [n for n in flat_toc if n.start_page <= pnum <= n.end_page]
             if matching:
                 ch_title = max(matching, key=lambda n: n.level).title
-        reflowed, prev_mid = build_reflow_page(
-            pg,
-            chapter_title=ch_title,
-            toc_titles_on_page=titles_by_page.get(pnum),
-            prev_ended_mid_sentence=prev_mid,
-            source=src,
-            ocr_revision=rev,
+        if is_epub:
+            rblocks = [
+                ReflowBlock(
+                    block_id=f"p{pnum}-r{idx}",
+                    kind=(
+                        "heading"
+                        if b.kind == "heading"
+                        else (
+                            "footnote"
+                            if b.kind == "footnote"
+                            else ("quote" if len(b.bbox) == 4 and b.bbox[0] >= 0.14 else "paragraph")
+                        )
+                    ),
+                    text=b.text,
+                    bbox=b.bbox,
+                    level=1 if b.kind == "heading" else 0,
+                )
+                for idx, b in enumerate(pg.blocks, 1)
+                if b.kind != "header_footer" and b.text.strip()
+            ]
+            reflowed = ReflowPage(
+                page_num=pnum,
+                page_label=pg.page_label,
+                chapter_title=ch_title,
+                source="native" if rblocks else "scan_only",
+                blocks=rblocks,
+            )
+        else:
+            reflowed, prev_mid = build_reflow_page(
+                pg,
+                chapter_title=ch_title,
+                toc_titles_on_page=titles_by_page.get(pnum),
+                prev_ended_mid_sentence=prev_mid,
+                source=src,
+                ocr_revision=rev,
+            )
+        reflowed.notes = resolve_page_notes(
+            book_id=book_id,
+            source_sha256=source_sha256,
+            page_num=pnum,
+            reflow_blocks=reflowed.blocks,
+            pages_doc=pages_doc,
+            toc=toc,
+            stored_epub_notes=epub_notes.get(pnum),
         )
         out.append(reflowed)
     return out

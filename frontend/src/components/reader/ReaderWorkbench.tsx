@@ -180,6 +180,8 @@ export function ReaderWorkbench() {
 
   if (!manifest) return null;
 
+  const isEpub = manifest.primary_doc.source_type === "epub";
+  const effectiveMode: "pdf" | "reflow" = isEpub ? "reflow" : renderMode;
   const pageCount = manifest.primary_doc.page_count;
   const curPage = panes.primary.currentPage;
 
@@ -295,43 +297,45 @@ export function ReaderWorkbench() {
             </span>
           </form>
 
-          <div
-            role="group"
-            aria-label="阅读视图"
-            className="inline-flex items-center border rounded-[2px] overflow-hidden"
-            style={{ borderColor: "var(--border-hairline)" }}
-          >
-            <button
-              type="button"
-              aria-pressed={renderMode === "pdf"}
-              onClick={() => switchRenderMode("pdf")}
-              title="按原版 PDF 页面渲染"
-              className="px-2 py-0.5 cursor-pointer"
-              style={{
-                backgroundColor: renderMode === "pdf" ? "var(--border-heavy)" : "var(--bg-canvas)",
-                color: renderMode === "pdf" ? "var(--bg-canvas)" : "var(--text-secondary)",
-                fontWeight: renderMode === "pdf" ? 600 : 400,
-              }}
+          {!isEpub && (
+            <div
+              role="group"
+              aria-label="阅读视图"
+              className="inline-flex items-center border rounded-[2px] overflow-hidden"
+              style={{ borderColor: "var(--border-hairline)" }}
             >
-              原版
-            </button>
-            <button
-              type="button"
-              aria-pressed={renderMode === "reflow"}
-              onClick={() => switchRenderMode("reflow")}
-              title="按电子书式流式排版自动折行，支持 Aa 调节字体与版心"
-              className="px-2 py-0.5 cursor-pointer"
-              style={{
-                backgroundColor: renderMode === "reflow" ? "var(--border-heavy)" : "var(--bg-canvas)",
-                color: renderMode === "reflow" ? "var(--bg-canvas)" : "var(--text-secondary)",
-                fontWeight: renderMode === "reflow" ? 600 : 400,
-              }}
-            >
-              重排
-            </button>
-          </div>
+              <button
+                type="button"
+                aria-pressed={effectiveMode === "pdf"}
+                onClick={() => switchRenderMode("pdf")}
+                title="按原版 PDF 页面渲染"
+                className="px-2 py-0.5 cursor-pointer"
+                style={{
+                  backgroundColor: effectiveMode === "pdf" ? "var(--border-heavy)" : "var(--bg-canvas)",
+                  color: effectiveMode === "pdf" ? "var(--bg-canvas)" : "var(--text-secondary)",
+                  fontWeight: effectiveMode === "pdf" ? 600 : 400,
+                }}
+              >
+                原版
+              </button>
+              <button
+                type="button"
+                aria-pressed={effectiveMode === "reflow"}
+                onClick={() => switchRenderMode("reflow")}
+                title="按电子书式流式排版自动折行，支持 Aa 调节字体与版心"
+                className="px-2 py-0.5 cursor-pointer"
+                style={{
+                  backgroundColor: effectiveMode === "reflow" ? "var(--border-heavy)" : "var(--bg-canvas)",
+                  color: effectiveMode === "reflow" ? "var(--bg-canvas)" : "var(--text-secondary)",
+                  fontWeight: effectiveMode === "reflow" ? 600 : 400,
+                }}
+              >
+                重排
+              </button>
+            </div>
+          )}
 
-          {renderMode === "pdf" && (
+          {effectiveMode === "pdf" && (
             <div
               className="inline-flex items-center border rounded-[2px]"
               style={{ borderColor: "var(--border-hairline)" }}
@@ -362,18 +366,18 @@ export function ReaderWorkbench() {
 
         {/* 右侧工具 */}
         <div className="flex items-center gap-2">
-          {!!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
+          {!isEpub && !!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
             title="本地识别、校订和页批注" onClick={() => {
               if (compact) setShowToc(false);
               setRightCollapsed(false);
               setActiveRightTab("marginalia");
             }}/>}
-          <ReadingTool label="脚注与尾注" short="脚注" icon={BookMarked} onClick={()=>study.current?.("脚注与尾注")}/>
+          {!isEpub && <ReadingTool label="脚注与尾注" short="脚注" icon={BookMarked} onClick={()=>study.current?.("脚注与尾注")}/>}
           <ReadingTool label="全书笔记" short="笔记" icon={NotebookPen} onClick={()=>study.current?.("全书笔记")}/>
-          <ReadingTool label="全书检索" short="检索" icon={Search} title="搜索 PDF 文字与已识别页面"
+          <ReadingTool label="全书检索" short="检索" icon={Search} title="搜索全书正文关键词"
             onClick={() => setSearchOpen(v => !v)}/>
 
-          {renderMode === "pdf" && (
+          {effectiveMode === "pdf" && (
             <button type="button" aria-label="PDF 自适应底色" aria-pressed={!original}
               className="border px-2 py-1 rounded-sm cursor-pointer"
               style={{ borderColor: "var(--border-hairline)" }}
@@ -390,8 +394,8 @@ export function ReaderWorkbench() {
             <Maximize2 size={13}/>
           </button>
           <ReadingSettings
-            pdf={renderMode === "pdf" ? { scale, fit, change: changeScale } : undefined}
-            defaultSection={renderMode === "reflow" ? "reflow" : undefined}
+            pdf={effectiveMode === "pdf" ? { scale, fit, change: changeScale } : undefined}
+            defaultSection={effectiveMode === "reflow" ? "reflow" : undefined}
             rightInset={hideRight || stacked ? 0 : sidebarWidth}
           />
           <button
@@ -509,7 +513,7 @@ export function ReaderWorkbench() {
               </div>
             </div>
           ) : null}
-          {renderMode === "reflow" ? (
+          {effectiveMode === "reflow" ? (
             <ReflowPane
               key={manifest.book_id}
               study={study}
@@ -517,6 +521,7 @@ export function ReaderWorkbench() {
               slot="primary"
               dockLeft={dockReflowLeft}
               onSwitchToPdf={(pg) => {
+                if (isEpub) return;
                 switchRenderMode("pdf");
                 jumpToPage(pg);
               }}
@@ -535,7 +540,7 @@ export function ReaderWorkbench() {
         </div>
         <CitationConnector
           containerRef={workbenchRef}
-          renderMode={renderMode}
+          renderMode={effectiveMode}
           stacked={stacked}
         />
       </div>

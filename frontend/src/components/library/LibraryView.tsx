@@ -147,9 +147,9 @@ export function LibraryView() {
     setErrorMsg(null);
     const selected = files[0];
     if (!localFileImport) setErrorMsg("文件选择和拖放仅限本机使用。");
-    else if (directory || files.length !== 1) setErrorMsg("请一次选择一本 PDF。批量导入请点击「选择文件夹」。");
-    else if (!/\.pdf$/i.test(selected.name)) setErrorMsg("请选择扩展名为 .pdf 的文件。");
-    else if (!selected.size) setErrorMsg("文件为空。若使用 OneDrive，请先将 PDF 下载到本机。");
+    else if (directory || files.length !== 1) setErrorMsg("请一次选择一本书。批量导入请点击「选择文件夹」。");
+    else if (!/\.(pdf|epub)$/i.test(selected.name)) setErrorMsg("请选择扩展名为 .pdf 或 .epub 的文件。");
+    else if (!selected.size) setErrorMsg("文件为空。若使用 OneDrive，请先将原文件下载到本机。");
     else setFile(selected);
     requestAnimationFrame(() => {
       panel.current?.scrollIntoView({ block: "nearest" });
@@ -300,9 +300,9 @@ export function LibraryView() {
       style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
     >
       {dragging && <div className="fixed inset-3 z-50 grid place-items-center border-2 border-dashed border-[var(--accent-gold)] bg-[var(--bg-elevated)]/95 pointer-events-none">
-        <p className="font-editorial text-xl">松开鼠标，选中一本 PDF</p>
+        <p className="font-editorial text-xl">松开鼠标，选中一本 PDF 或 EPUB</p>
       </div>}
-      <input ref={picker} type="file" accept=".pdf,application/pdf" hidden disabled={!canPick}
+      <input ref={picker} type="file" accept=".pdf,.epub,application/pdf,application/epub+zip" hidden disabled={!canPick}
         onChange={e => {
           if (e.target.files?.length) choose(e.target.files);
           e.target.value = "";
@@ -418,17 +418,17 @@ export function LibraryView() {
               <FilePlus2 size={15}/>{showImport ? "收起导入" : "导入 PDF"}
             </button>
           </div>}
-        {(empty || showImport) && <section ref={panel} id="import-panel" aria-label="导入本地 PDF"
+        {(empty || showImport) && <section ref={panel} id="import-panel" aria-label="导入本地书籍"
           className={empty ? "mx-auto max-w-[720px] pt-[5vh] [@media(max-height:580px)]:pt-0" : "mb-6 px-4 py-4 border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"}>
           {empty && <div className="mb-6">
             <p className="text-sm text-[var(--accent-gold)] mb-2">书架尚空</p>
             <h1 className="font-editorial text-3xl font-semibold">打开第一本书</h1>
-            <p className="text-sm text-[var(--text-secondary)] mt-3">打开 PDF 就能阅读和记笔记，无需配置 AI。原件只读，笔记保存在独立书包。</p>
+            <p className="text-sm text-[var(--text-secondary)] mt-3">打开 PDF 或 EPUB 就能阅读和记笔记，无需配置 AI。原件只读，笔记保存在独立书包。</p>
           </div>}
           <form onSubmit={handleImport}>
             {localFileImport && <div className="mb-3 flex flex-wrap items-center gap-3 rounded-sm border border-dashed border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-4">
               <button type="button" disabled={!canPick} onClick={() => picker.current?.click()}
-                aria-keyshortcuts="Control+O Meta+O" title="Ctrl+O / ⌘O"
+                aria-keyshortcuts="Control+O Meta+O" title="支持 PDF 或 EPUB · Ctrl+O / ⌘O"
                 className="inline-flex items-center gap-2 cursor-pointer text-sm px-3 py-2 rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
                 <FilePlus2 size={15}/>{file ? "重新选择" : "选择 PDF"}
               </button>
@@ -438,9 +438,9 @@ export function LibraryView() {
                 <span className="text-xs text-[var(--text-secondary)]">{fileSize(file.size)}</span>
                 <button type="button" disabled={importing} className="text-xs cursor-pointer underline"
                   onClick={() => { setFile(undefined); setErrorMsg(null); }}>取消选择</button>
-              </> : <span className="text-sm text-[var(--text-secondary)]">或拖入一本 PDF · {/Mac/.test(navigator.platform) ? "⌘O" : "Ctrl+O"}</span>}
+              </> : <span className="text-sm text-[var(--text-secondary)]">或拖入 PDF / EPUB · {/Mac/.test(navigator.platform) ? "⌘O" : "Ctrl+O"}</span>}
               <div className="basis-full text-xs text-[var(--text-secondary)] flex flex-wrap gap-3 items-center">
-                <span>选择或拖放会在本机保存 PDF 副本。</span>
+                <span>选择或拖放会在本机保存原件副本。</span>
                 {!file && <button type="button" disabled={importing} aria-expanded={pathMode}
                   onClick={() => { setPathMode(!pathMode); setAbsPath(""); setErrorMsg(null); }}
                   className="underline underline-offset-4 cursor-pointer">{pathMode ? "收起路径" : "用路径打开（不复制）"}</button>}
@@ -452,11 +452,11 @@ export function LibraryView() {
             </div>}
             {(file || pathMode) && <div className="flex gap-2 items-center">
               {file ? <div className="flex-1 min-w-0 text-xs" role="status">
-                {importing ? transfer === 100 ? "正在核对指纹和解析 PDF…" : "正在保存至本机 · " + transfer + "%"
+                {importing ? transfer === 100 ? "正在核对指纹和解析原文…" : "正在保存至本机 · " + transfer + "%"
                   : "按 Enter 导入并开书。"}
                 {importing && transfer < 100 && <progress aria-label="本机导入进度" className="block mt-1 w-full" value={transfer} max={100}/>}
-              </div> : <input type="text" aria-label="本地 PDF 路径" value={absPath} required disabled={importing}
-                onChange={e => { setAbsPath(e.target.value); setErrorMsg(null); }} placeholder="粘贴本地 PDF 路径（不复制）"
+              </div> : <input type="text" aria-label="本地文件路径" value={absPath} required disabled={importing}
+                onChange={e => { setAbsPath(e.target.value); setErrorMsg(null); }} placeholder="粘贴本地 PDF / EPUB 路径（不复制）"
                 className="flex-1 min-w-0 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-sm px-3 py-2 text-sm"/>}
               <button ref={submit} type="submit" disabled={importing || (!file && !absPath.trim())}
                 className="bg-[var(--accent-gold)] text-[var(--bg-elevated)] px-4 py-2 text-sm font-medium rounded-sm cursor-pointer disabled:opacity-50">
@@ -552,7 +552,7 @@ export function LibraryView() {
                             color: "var(--text-secondary)",
                           }}
                         >
-                          {book.has_text_layer ? (book.language === "und" ? "PDF" : book.language.toUpperCase()) : "扫描件"} · {book.page_count} 页
+                          {book.source_type === "epub" ? "EPUB" : book.has_text_layer ? (book.language === "und" ? "PDF" : book.language.toUpperCase()) : "扫描件"} · {book.page_count} 页
                         </span>
                         <span
                           className="font-index text-[11px] px-1.5 py-0.5 rounded-[2px]"

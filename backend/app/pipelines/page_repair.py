@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from app.storage.local_files import is_placeholder
+from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.pdf_extractor import assign_chapter_ids, compute_sha256, extract_pdf_book
 from app.pipelines.citation_index import CitationIndex
 from app.schemas.bookpack import BookManifest, PagesDocument
@@ -55,14 +56,16 @@ def _pdf_hash(path: Path, revision: tuple[int, ...]) -> str:
 
 def check_source(manifest: BookManifest, *, fresh: bool = False) -> Path:
     source = manifest.primary_doc
-    pdf = Path(source.abs_path)
-    rev = _revision(pdf)
-    if not rev or not pdf.is_file() or pdf.suffix.lower() != ".pdf":
-        raise MissingPDF("未找到本地原始 PDF，请恢复原文件或重新导入同一份 PDF")
-    actual = compute_sha256(pdf) if fresh else _pdf_hash(pdf, rev)
+    expected_ext = ".epub" if source.source_type == "epub" else ".pdf"
+    label = "EPUB" if source.source_type == "epub" else "PDF"
+    src_path = Path(source.abs_path)
+    rev = _revision(src_path)
+    if not rev or not src_path.is_file() or src_path.suffix.lower() != expected_ext:
+        raise MissingPDF(f"未找到本地原始 {label}，请恢复原文件或重新导入同一份 {label}")
+    actual = compute_sha256(src_path) if fresh else _pdf_hash(src_path, rev)
     if not source.sha256 or actual != source.sha256:
-        raise ChangedPDF("原始 PDF 指纹不匹配，请恢复导入时的版本")
-    return pdf
+        raise ChangedPDF(f"原始 {label} 指纹不匹配，请恢复导入时的版本")
+    return src_path
 
 
 @lru_cache(maxsize=64)
@@ -119,11 +122,15 @@ def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:
         manifest = store.get_manifest(book_id)
         if manifest.book_id != book_id:
             raise RepairConflict("书包标识不匹配")
-        pdf = check_source(manifest, fresh=True)
-        extracted = extract_pdf_book(pdf, profile=manifest.profile, title_override=manifest.title)
+        src_file = check_source(manifest, fresh=True)
+        notes_by_page = None
+        if manifest.primary_doc.source_type == "epub":
+            extracted, notes_by_page = extract_epub_book(src_file, profile=manifest.profile, title_override=manifest.title)
+        else:
+            extracted = extract_pdf_book(src_file, profile=manifest.profile, title_override=manifest.title)
         source = manifest.primary_doc
         if extracted.pages.source_sha256 != source.sha256 or extracted.pages.page_count != source.page_count:
-            raise RepairConflict("原始 PDF 与书包记录不一致")
+            raise RepairConflict("原始文档与书包记录不一致")
         assign_chapter_ids(extracted.pages.pages, store.get_toc(book_id).nodes)
 
         # Build and re-read everything on the same filesystem. The final rename
@@ -132,6 +139,8 @@ def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:
             staged = PackStore(store.settings.model_copy(update={"data_dir": Path(temp)}))
             staged.save_manifest(manifest.model_copy(deep=True))
             staged.save_pages(book_id, extracted.pages)
+            if notes_by_page is not None:
+                staged.save_notes(book_id, notes_by_page)
             index = CitationIndex(staged, book_id, force=True)
             _ = index.pages  # Validate even when the book has no citations yet.
             report = index.reverify(store.get_prelude_bundle(book_id), store.get_threads(book_id))
@@ -140,7 +149,10 @@ def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:
                 raise RepairConflict("修复期间书包发生变化，请重新检查")
             (root / "workspace").mkdir(exist_ok=True)
             (root / "primary").mkdir(exist_ok=True)
-            for name in ("workspace/prelude_locations.json", "workspace/qa_locations.json", "primary/pages.json"):
+            replace_names = ["workspace/prelude_locations.json", "workspace/qa_locations.json", "primary/pages.json"]
+            if notes_by_page is not None:
+                replace_names.append("primary/notes.json")
+            for name in replace_names:
                 os.replace(staged.pack_dir(book_id) / name, root / name)
             return {"pages": source.page_count, **report}
     finally:

@@ -24,6 +24,7 @@ from app.storage.page_integrity import payload_digest, validate_pages
 from app.schemas.bookpack import (
     BookManifest,
     HighlightItem,
+    InlineNoteItem,
     LibraryBookItem,
     PagesDocument,
     ReadingState,
@@ -115,8 +116,8 @@ def _member_parts(info: zipfile.ZipInfo) -> list[str]:
             or not parts[0].endswith(".bookpack") or (len(parts) == 1 and not info.is_dir())):
         raise ValueError("书包 ZIP 含非法路径、链接、特殊文件或不支持的格式")
     validate_book_id(parts[0].removesuffix(".bookpack"))
-    if any(p.casefold().endswith(".pdf") or p.casefold() == "ai_config.json" for p in parts):
-        raise ValueError("书包 ZIP 禁止包含 PDF 或 ai_config.json")
+    if any(p.casefold().endswith((".pdf", ".epub")) or p.casefold() == "ai_config.json" for p in parts):
+        raise ValueError("书包 ZIP 禁止包含原书文件或 ai_config.json")
     return parts
 
 
@@ -143,11 +144,11 @@ def _snapshot(root: Path, *, removing: bool = False) -> dict[Path, tuple[int, ..
             for child in path.iterdir():
                 name = child.name.casefold()
                 if removing:
-                    if name.endswith(".pdf"):
-                        raise BackupConflict("书包目录里有 PDF。请先另存并移出 PDF，再移除书包。")
+                    if name.endswith((".pdf", ".epub")):
+                        raise BackupConflict("书包目录里有原书文件。请先另存并移出后再移除书包。")
                     pending.append(child)
                     continue
-                if name.startswith(".") or name.endswith((".tmp", ".pdf")) or name == "ai_config.json":
+                if name.startswith(".") or name.endswith((".tmp", ".pdf", ".epub")) or name == "ai_config.json":
                     continue
                 pending.append(child)
         elif stat.S_ISREG(info.st_mode):
@@ -167,10 +168,15 @@ class PackStore:
         self.root = settings.resolved_data_dir()
         self.index_path = self.root / "library_index.json"
 
-    def local_pdf(self, digest: str) -> Path:
+    def local_source(self, digest: str, suffix: str = ".pdf") -> Path:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise ValueError("无效 PDF 指纹")
-        return self.root / "pdfs" / digest / "source.pdf"
+            raise ValueError("无效原书指纹")
+        ext = ".epub" if suffix.lower() == ".epub" else ".pdf"
+        folder = "sources" if ext == ".epub" else "pdfs"
+        return self.root / folder / digest / f"source{ext}"
+
+    def local_pdf(self, digest: str) -> Path:
+        return self.local_source(digest, ".pdf")
 
     def pack_dir(self, book_id: str) -> Path:
         safe_id = Path(book_id).name
@@ -254,6 +260,7 @@ class PackStore:
                     authors=manifest.authors,
                     language=manifest.primary_doc.language,
                     page_count=manifest.primary_doc.page_count,
+                    source_type=manifest.primary_doc.source_type,
                     profile=manifest.profile,
                     prelude_status=manifest.prelude_state.status,
                     prelude_profile_used=manifest.prelude_state.profile_used,
@@ -261,7 +268,11 @@ class PackStore:
                     progress_blocked=blocked,
                     source_abs_path=manifest.primary_doc.abs_path,
                     local_copy=bool(re.fullmatch(r"[0-9a-f]{64}", manifest.primary_doc.sha256))
-                    and Path(manifest.primary_doc.abs_path) == self.local_pdf(manifest.primary_doc.sha256),
+                    and Path(manifest.primary_doc.abs_path)
+                    == self.local_source(
+                        manifest.primary_doc.sha256,
+                        ".epub" if manifest.primary_doc.source_type == "epub" else ".pdf",
+                    ),
                     source_exists=source_exists,
                     has_companion=manifest.companion_doc is not None,
                     has_text_layer=manifest.primary_doc.has_text_layer,
@@ -311,6 +322,31 @@ class PackStore:
     def save_structure_map(self, book_id: str, smap: StructureMap) -> None:
         pdir = self.ensure_pack_layout(book_id)
         atomic_write_json(pdir / "primary" / "structure_map.json", smap)
+
+    def save_notes(
+        self, book_id: str, notes_by_page: dict[int, list[InlineNoteItem]], slot: str = "primary"
+    ) -> None:
+        pdir = self.ensure_pack_layout(book_id)
+        payload = {
+            str(pg): [item.model_dump(mode="json") for item in items]
+            for pg, items in sorted(notes_by_page.items())
+            if items
+        }
+        atomic_write_json(pdir / slot / "notes.json", payload)
+
+    def get_notes(
+        self, book_id: str, slot: str = "primary"
+    ) -> dict[int, list[InlineNoteItem]]:
+        path = self.pack_dir(book_id) / slot / "notes.json"
+        if not path.is_file():
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        out: dict[int, list[InlineNoteItem]] = {}
+        for k, items in raw.items():
+            if not str(k).isdigit() or not isinstance(items, list):
+                continue
+            out[int(k)] = [InlineNoteItem.model_validate(item) for item in items]
+        return out
 
     def get_structure_map(self, book_id: str) -> StructureMap:
         path = self.pack_dir(book_id) / "primary" / "structure_map.json"
@@ -492,7 +528,8 @@ class PackStore:
                     if manifest.book_id != bid:
                         raise ValueError("清单与目录不符")
                     for doc in (manifest.primary_doc, manifest.companion_doc):
-                        if doc and (not doc.abs_path.lower().endswith(".pdf")
+                        expected_ext = ".epub" if doc and doc.source_type == "epub" else ".pdf"
+                        if doc and (not doc.abs_path.lower().endswith(expected_ext)
                                     or doc.abs_path.startswith(("//", "\\")) or "\x00" in doc.abs_path):
                             raise ValueError("原件路径非法")
                     reading = stage.get_reading_state(bid)

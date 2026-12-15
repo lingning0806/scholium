@@ -21,7 +21,7 @@ class DocSlotInfo(BaseModel):
     """单文档槽位元数据（primary 与 companion 共用同构契约）。"""
 
     slot: Literal["primary", "companion"]
-    source_type: Literal["pdf", "markdown"] = "pdf"
+    source_type: Literal["pdf", "epub", "markdown"] = "pdf"
     abs_path: str
     sha256: str
     file_size_bytes: int
@@ -30,7 +30,7 @@ class DocSlotInfo(BaseModel):
     has_text_layer: bool = True
     textless_pages: list[int] = Field(default_factory=list)
     avg_chars_per_page: float = 0.0
-    toc_source: Literal["pdf_outline", "heuristic", "markdown_headings"] = "pdf_outline"
+    toc_source: Literal["pdf_outline", "heuristic", "markdown_headings", "epub_toc"] = "pdf_outline"
     extracted_at: str
 
 
@@ -98,6 +98,7 @@ class LibraryBookItem(BaseModel):
     authors: list[str] = Field(default_factory=list)
     language: str
     page_count: int
+    source_type: Literal["pdf", "epub", "markdown"] = "pdf"
     profile: Literal["auto", "article", "monograph"]
     prelude_status: Literal["idle", "running", "paused", "ready", "error"]
     prelude_profile_used: Literal["article", "monograph"] | None = None
@@ -147,6 +148,14 @@ class ReflowBlock(BaseModel):
     margin_markers: list[str] = Field(default_factory=list)
 
 
+class InlineNoteItem(BaseModel):
+    label: str
+    raw_marker: str
+    text: str
+    source: Literal["page_footnote", "chapter_endnote", "epub_note"] = "page_footnote"
+    target_page: int
+
+
 class ReflowPage(BaseModel):
     page_num: int
     page_label: str
@@ -154,6 +163,7 @@ class ReflowPage(BaseModel):
     source: Literal["native", "ocr_reviewed", "ocr_machine", "scan_only"] = "native"
     ocr_revision: str | None = None
     blocks: list[ReflowBlock] = Field(default_factory=list)
+    notes: list[InlineNoteItem] = Field(default_factory=list)
 
 
 class PageData(BaseModel):

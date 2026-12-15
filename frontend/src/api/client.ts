@@ -97,10 +97,11 @@ export const api = {
   importFile: (file: File, options: ImportOptions, progress: (percent: number) => void) =>
     new Promise<ImportResult>((resolve, reject) => {
       if (!localFileImport) return reject(new Error("请在本机打开星注后再选择文件。"));
+      const isEpub = /\.epub$/i.test(file.name);
       const xhr = new XMLHttpRequest();
       xhr.open("POST", API_BASE + "/books/import-file?profile=" + options.profile);
       xhr.responseType = "json";
-      xhr.setRequestHeader("Content-Type", "application/pdf");
+      xhr.setRequestHeader("Content-Type", isEpub ? "application/epub+zip" : "application/pdf");
       xhr.setRequestHeader("X-PDF-Name", encodeURIComponent(file.name));
       if (options.title_override) xhr.setRequestHeader("X-Book-Title", encodeURIComponent(options.title_override));
       xhr.upload.onprogress = event => {

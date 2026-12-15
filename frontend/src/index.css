@@ -569,6 +569,46 @@ button:focus-visible, summary:focus-visible {
   border-radius: 2px;
 }
 
+.reflow-noteref {
+  display: inline;
+  padding: 0 2px;
+  margin: 0 1px;
+  border: none;
+  background: transparent;
+  color: var(--accent-vermilion);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.78em;
+  font-weight: 500;
+  vertical-align: 0.22em;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 2px;
+}
+
+.reflow-noteref:hover,
+.reflow-noteref[aria-expanded="true"] {
+  background: var(--accent-vermilion-soft);
+}
+
+.reflow-term {
+  display: inline;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  text-decoration: underline dotted var(--accent-gold);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.2em;
+}
+
+.reflow-term:hover,
+.reflow-term[aria-expanded="true"] {
+  background: var(--accent-gold-soft);
+}
+
 .reflow-prose ::selection {
   background: var(--selection-bg);
 }
