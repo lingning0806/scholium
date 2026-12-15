@@ -14,9 +14,18 @@ const widths = {
   full: ["铺满", "100%"],
 } as const;
 type WidthMode = keyof typeof widths;
-type TextStyle = { size: number; font: keyof typeof fonts; leading: number; gap: number; width?: WidthMode };
+const marginOptions = { show: "常显", hover: "悬停", hide: "隐藏" } as const;
+type MarginMode = keyof typeof marginOptions;
+type TextStyle = {
+  size: number;
+  font: keyof typeof fonts;
+  leading: number;
+  gap: number;
+  width?: WidthMode;
+  marginMarkers?: MarginMode;
+};
 const defaults: Record<"reflow" | "guide" | "qa", TextStyle> = {
-  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard" },
+  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard", marginMarkers: "show" },
   guide: { size: 16, font: "sans", leading: 1.85, gap: 12 },
   qa: { size: 14, font: "sans", leading: 1.72, gap: 7 },
 };
@@ -47,8 +56,13 @@ function readStyles() {
       const value = saved?.[section];
       if (!value) continue;
       if (typeof value.font === "string" && Object.hasOwn(fonts, value.font)) result[section].font = value.font;
-      if (section === "reflow" && typeof value.width === "string" && Object.hasOwn(widths, value.width)) {
-        result[section].width = value.width as WidthMode;
+      if (section === "reflow") {
+        if (typeof value.width === "string" && Object.hasOwn(widths, value.width)) {
+          result.reflow.width = value.width as WidthMode;
+        }
+        if (typeof value.marginMarkers === "string" && Object.hasOwn(marginOptions, value.marginMarkers)) {
+          result.reflow.marginMarkers = value.marginMarkers;
+        }
       }
       for (const field of ["size", "leading", "gap"] as const) {
         const n = value[field];
@@ -108,6 +122,7 @@ export function ReadingSettings({
       root.setProperty("--" + name + "-gap", p.gap + "px");
       if (name === "reflow") {
         root.setProperty("--reflow-width", widths[p.width ?? "standard"][1]);
+        document.documentElement.dataset.reflowMargins = p.marginMarkers ?? "show";
       }
     }
   }, [prefs]);
@@ -170,6 +185,19 @@ export function ReadingSettings({
                 onClick={() => update({ width: wId })}
               >
                 {widths[wId][0]}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {section === "reflow" && (
+        <div className="flex items-center gap-3">
+          <span>边码</span>
+          <div className="type-options flex-1" role="group" aria-label="原书边码显示">
+            {(Object.keys(marginOptions) as MarginMode[]).map(mode => (
+              <button key={mode} type="button" aria-pressed={(active.marginMarkers ?? "show") === mode}
+                onClick={() => update({ marginMarkers: mode })}>
+                {marginOptions[mode]}
               </button>
             ))}
           </div>

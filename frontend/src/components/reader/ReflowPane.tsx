@@ -581,7 +581,7 @@ export function ReflowPane({
           if (popover) setPopover(null);
         }}
         onMouseUp={handleMouseUp}
-        className="relative min-h-0 flex-1 overflow-auto px-3 py-4"
+        className="reflow-desk relative min-h-0 flex-1 overflow-auto py-4"
         aria-busy={loading}
         style={{ backgroundColor: "var(--reader-desk)", overflowAnchor: "none" }}
       >

@@ -44,7 +44,7 @@ async function assertCleanGeometry(page, label) {
 
 async function assertMarkers(page) {
   const result = await page.locator('[data-reflow-page="1"]').evaluate(section => {
-    const labels = [...section.querySelectorAll("[data-margin-markers]")];
+    const labels = [...section.querySelectorAll(".reflow-margin")];
     const range = document.createRange();
     range.selectNodeContents(section);
     const selection = window.getSelection();
@@ -54,10 +54,31 @@ async function assertMarkers(page) {
     selection.removeAllRanges();
     const sheet = section.closest(".reflow-sheet");
     const containers = [section, sheet, sheet.parentElement, ...labels];
+    const headerRight = section.querySelector("[data-reflow-page-header]").getBoundingClientRect().right;
     return {
       labels: labels.map(el => el.dataset.marginMarkers).join(" "),
       visible: labels.every(el => getComputedStyle(el, "::before").content.includes(el.dataset.marginMarkers)
-        && getComputedStyle(el).userSelect === "none" && el.getAttribute("aria-label").includes(el.dataset.marginMarkers)),
+        && getComputedStyle(el).userSelect === "none" && Number(getComputedStyle(el).opacity) > .5
+        && el.getAttribute("aria-label") === "原书边码 " + el.dataset.marginMarkers
+        && el.childNodes.length === 0 && el.getBoundingClientRect().height > 0),
+      sheetWidth: sheet.clientWidth,
+      sheetRight: sheet.getBoundingClientRect().right,
+      headerRight,
+      markers: labels.map(el => {
+        const block = el.closest("[data-block-id]");
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        const text = document.createRange();
+        text.selectNodeContents(block);
+        text.setStartAfter(el);
+        return {
+          label: el.dataset.marginMarkers,
+          display: style.display, position: style.position, border: style.borderTopWidth,
+          left: rect.left, right: rect.right, bottom: rect.bottom,
+          blockRight: block.getBoundingClientRect().right,
+          textTop: text.getClientRects()[0]?.top,
+        };
+      }),
       overflow: containers.map(el => el.scrollWidth - el.clientWidth),
       selected,
       domText: section.textContent,
@@ -66,6 +87,20 @@ async function assertMarkers(page) {
   assert.match(result.labels, /原 244.*Axix.*原 114\/115/);
   assert(result.visible);
   assert(result.overflow.every(delta => delta <= 0), JSON.stringify(result.overflow));
+  for (const marker of result.markers) {
+    const detail = JSON.stringify(marker);
+    assert.equal(marker.border, "0px", detail);
+    assert.equal(marker.blockRight, result.headerRight, detail);
+    assert(marker.right <= result.sheetRight, detail);
+    if (result.sheetWidth >= 580) {
+      assert.equal(marker.position, "absolute", detail);
+      assert(marker.left >= marker.blockRight, detail);
+    } else {
+      assert.equal(marker.display, "block", detail);
+      assert.equal(marker.position, "static", detail);
+      assert(marker.bottom <= marker.textTop, detail);
+    }
+  }
   assert.match(result.selected, /Appearance is always successive/);
   assert.doesNotMatch(result.selected + result.domText, /原 244|Axix|114\/115/);
 }
@@ -226,6 +261,36 @@ async function run() {
     const reflowTab = page.getByRole("button", { name: "重排正文", exact: true });
     assert.equal(await reflowTab.getAttribute("aria-pressed"), "true");
 
+    const margins = page.getByRole("group", { name: "原书边码显示" });
+    const show = margins.getByRole("button", { name: "常显" });
+    const firstMarker = page.locator(".reflow-margin").first();
+    const marginMode = () => page.evaluate(() => document.documentElement.dataset.reflowMargins);
+    assert.equal(await show.getAttribute("aria-pressed"), "true");
+    assert.equal(await marginMode(), "show");
+    assert(await page.locator(".reflow-sheet").evaluate(sheet => sheet.clientWidth >= 580));
+    await assertMarkers(page);
+
+    await mouseClick(page, margins.getByRole("button", { name: "悬停" }));
+    assert.equal(await marginMode(), "hover");
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".reflow-margin")).opacity === "0");
+    // The settings panel covers the right side of the paragraph.
+    await page.locator("[data-block-id]:has(> .reflow-margin)").first().hover({ position: { x: 10, y: 10 } });
+    await page.waitForFunction(() => Number(getComputedStyle(document.querySelector(".reflow-margin")).opacity) > .5);
+
+    await mouseClick(page, margins.getByRole("button", { name: "隐藏" }));
+    assert.equal(await marginMode(), "hide");
+    assert.equal(await firstMarker.evaluate(el => getComputedStyle(el).display), "none");
+    assert(await page.locator(".reflow-sheet").evaluate(sheet => {
+      const prose = getComputedStyle(sheet.querySelector(".reflow-prose"));
+      const section = getComputedStyle(sheet.querySelector("[data-reflow-page]"));
+      return prose.paddingLeft === prose.paddingRight && section.paddingRight === "0px";
+    }), "hidden markers must release the entire margin");
+
+    await mouseClick(page, page.getByRole("button", { name: "恢复重排默认" }));
+    assert.equal(await marginMode(), "show");
+    assert.equal(await show.getAttribute("aria-pressed"), "true");
+    await assertMarkers(page);
+
     const beforeStyle = await page.evaluate(() => {
       const p = document.querySelector(".reflow-prose p");
       const sheet = document.querySelector(".reflow-sheet");
@@ -256,6 +321,8 @@ async function run() {
     console.log("REFLOW_TYPOGRAPHY:", JSON.stringify({ beforeStyle, afterNarrow }));
     assert.notEqual(afterNarrow.fontSize, beforeStyle.fontSize);
     assert(afterNarrow.sheetW < beforeStyle.sheetW, "Narrow width should reduce sheet width");
+    assert(afterNarrow.sheetW < 580);
+    await assertMarkers(page);
     assert(afterNarrow.pHeight > beforeStyle.pHeight, "Larger font + narrow width must increase line wraps");
 
     // Reset back to standard width for visual screenshot

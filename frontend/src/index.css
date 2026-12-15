@@ -366,11 +366,19 @@ button:focus-visible, summary:focus-visible {
 }
 
 /* Reflow reading sheet & scholarly typography */
+.reflow-desk {
+  /* In a 600px center pane leave room for 580px of paper, borders and the scrollbar. */
+  padding-inline: clamp(6px, 50% - 294px, 12px);
+}
+
 .reflow-sheet {
+  container-type: inline-size;
+  container-name: reflow-sheet;
+  --sheet-inset: clamp(18px, 3vw, 38px);
   width: 100%;
   max-width: min(var(--reflow-width, 840px), 100%);
   margin: 0 auto;
-  padding: clamp(18px, 2.4vw, 32px) clamp(18px, 3vw, 38px);
+  padding-block: clamp(18px, 2.4vw, 32px);
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--pdf-page-shadow);
@@ -384,7 +392,14 @@ button:focus-visible, summary:focus-visible {
   margin-right: auto;
 }
 
+/* A container cannot query itself. Keep horizontal insets on its children
+   so the query measures the full paper width inside the border. */
+.reflow-sheet > :not(.reflow-prose) {
+  margin-inline: var(--sheet-inset);
+}
+
 .reflow-prose {
+  padding-inline: var(--sheet-inset);
   font: var(--reflow-size, 18px) / var(--reflow-leading, 1.9) var(--reflow-font, var(--font-serif));
   color: var(--text-primary);
   overflow-wrap: anywhere;
@@ -392,24 +407,19 @@ button:focus-visible, summary:focus-visible {
 }
 
 /* Generated content keeps page references out of text nodes and DOM ranges. */
-.reflow-prose [data-block-id]:has(.reflow-margin) {
-  display: flow-root;
-}
-
 .reflow-margin {
-  float: right;
-  max-width: 38%;
-  margin: .35em 0 .25em .85em;
-  padding: .12em .42em;
-  border: 1px solid var(--border-hairline);
-  border-radius: 2px;
-  color: var(--text-secondary);
-  background: var(--bg-elevated);
-  font: 500 .75rem/1.45 ui-monospace, Menlo, Consolas, monospace;
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: .78;
+  font: 400 .72rem/1.45 ui-monospace, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
-  text-align: start;
+  text-align: left;
   text-indent: 0;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   pointer-events: none;
   -webkit-user-select: none;
   user-select: none;
@@ -417,6 +427,64 @@ button:focus-visible, summary:focus-visible {
 
 .reflow-margin::before {
   content: attr(data-margin-markers);
+}
+
+@container reflow-sheet (min-width: 580px) {
+  :root:not([data-reflow-margins="hide"]) .reflow-sheet:has(.reflow-margin) > .reflow-prose {
+    padding-right: clamp(14px, 1.8vw, 24px);
+  }
+
+  :root:not([data-reflow-margins="hide"]) .reflow-sheet:has(.reflow-margin) section[data-reflow-page] {
+    padding-right: 84px;
+  }
+
+  .reflow-prose [data-block-id]:has(.reflow-margin) {
+    position: relative;
+  }
+
+  .reflow-margin {
+    position: absolute;
+    top: .34em;
+    left: calc(100% + 14px);
+    width: 70px;
+    max-width: none;
+  }
+
+  blockquote > .reflow-margin {
+    top: .65em;
+  }
+}
+
+@container reflow-sheet (width < 580px) {
+  section[data-reflow-page] {
+    padding-right: 0;
+  }
+
+  .reflow-margin {
+    position: static;
+    width: auto;
+    margin-bottom: .22em;
+    font-size: .7rem;
+    line-height: 1.35;
+    opacity: .72;
+  }
+
+  :root[data-reflow-margins="hover"] .reflow-margin {
+    --marker-rest-opacity: .16;
+  }
+}
+
+:root[data-reflow-margins="hover"] .reflow-margin {
+  opacity: var(--marker-rest-opacity, 0);
+  transition: opacity 150ms ease;
+}
+
+:root[data-reflow-margins="hover"] [data-block-id]:is(:hover, :focus-within) > .reflow-margin {
+  opacity: .88;
+}
+
+:root[data-reflow-margins="hide"] .reflow-margin {
+  display: none;
 }
 
 .reflow-prose h2,
