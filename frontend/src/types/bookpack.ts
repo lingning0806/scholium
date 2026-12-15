@@ -119,8 +119,10 @@ export interface InlineNoteItem {
   label: string;
   raw_marker: string;
   text: string;
-  source: "page_footnote" | "chapter_endnote" | "epub_note";
+  source: "page_footnote" | "chapter_endnote" | "epub_note" | "endnote_backref";
   target_page: number;
+  block_id?: string | null;
+  body_marker?: string | null;
 }
 
 export interface ReflowPage {

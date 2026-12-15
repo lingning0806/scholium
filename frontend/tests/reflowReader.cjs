@@ -394,7 +394,9 @@ async function run() {
     await page.keyboard.press("Escape");
     assert.equal(await page.locator('[data-reflow-page="1"] .reflow-term').count(), 0);
 
-    // 3. Test text selection -> popover -> 笔记 save + 追问此段
+    // 3. Test Plan C inline note popover, interactive highlights, highlight toast, and sidebar note edit
+    await mouseClick(page, page.getByRole("button", { name: "语境问答", exact: true }));
+    await page.getByText("全书语境伴读").waitFor();
     await page.evaluate(() => {
       const p = document.querySelector('[data-reflow-page="1"] p');
       const r = document.createRange();
@@ -409,10 +411,82 @@ async function run() {
     });
     await page.locator("[data-selection-tools]").waitFor();
     await mouseClick(page, page.getByRole("button", { name: "笔记", exact: true }));
-    await page.getByLabel("我的判断").fill("重排模式下划词记录笔记正常。");
-    await mouseClick(page, page.getByRole("button", { name: "保存到本书" }));
-    await page.getByText("已保存。点击页码可回到原文。").waitFor();
-    await mouseClick(page, page.getByRole("button", { name: "回到正文" }));
+    assert.equal(await page.locator("dialog[open]").count(), 0, "Inline note must not open blocking dialog[open]");
+    const inlinePop = page.locator('[data-inline-note-popover="true"]');
+    await inlinePop.waitFor();
+    const popBoxCheck = await inlinePop.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const hdr = document.querySelector("header")?.getBoundingClientRect();
+      return {
+        top: Math.round(r.top),
+        bottom: Math.round(r.bottom),
+        headerBottom: hdr ? Math.round(hdr.bottom) : 0,
+        insideViewport: r.left >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight && r.top >= (hdr ? hdr.bottom : 0),
+      };
+    });
+    assert(popBoxCheck.insideViewport, `Inline note popover clipped/obstructed: ${JSON.stringify(popBoxCheck)}`);
+    assert(await page.getByText("全书语境伴读").isVisible(), "Right sidebar QA tab must stay intact");
+
+    await inlinePop.getByLabel("我的判断").fill("重排模式下原地批注正常。");
+    await mouseClick(page, inlinePop.getByRole("button", { name: "疑问", exact: true }));
+    await inlinePop.getByLabel("我的判断").press("Control+Enter");
+    await inlinePop.waitFor({ state: "detached" });
+
+    // Click rendered highlight mark -> inspect -> edit -> switch color -> verify sidebar edit
+    const hlMark = page.locator('[data-reflow-page="1"] mark[data-reflow-highlight="true"][data-has-note="true"]').first();
+    await hlMark.waitFor();
+    await mouseClick(page, hlMark);
+    await inlinePop.waitFor();
+    assert.match(await inlinePop.textContent(), /疑问.*重排模式下原地批注正常/);
+    await page.screenshot({ path: path.join(shotsDir, "inline-note-inspect.png"), scale: "css" });
+
+    await mouseClick(page, inlinePop.getByRole("button", { name: "编辑", exact: true }));
+    await inlinePop.getByLabel("修订笔记").fill("已修订的原地批注。");
+    await mouseClick(page, inlinePop.getByRole("button", { name: "朱砂高亮" }));
+    await mouseClick(page, inlinePop.getByRole("button", { name: "保存修改" }));
+    await inlinePop.getByRole("button", { name: "编辑", exact: true }).waitFor();
+    await inlinePop.getByText("已修订的原地批注。").waitFor();
+    assert.equal(await hlMark.getAttribute("data-highlight-color"), "vermilion");
+    await page.keyboard.press("Escape");
+    await inlinePop.waitFor({ state: "detached" });
+
+    // Save highlight on blockquote -> toast -> quick append -> delete inside inspect popover
+    await page.evaluate(() => {
+      const bq = document.querySelector('[data-reflow-page="1"] blockquote');
+      const r = document.createRange();
+      const walker = document.createTreeWalker(bq, NodeFilter.SHOW_TEXT);
+      const node = walker.nextNode();
+      r.setStart(node, 0);
+      r.setEnd(node, Math.min(20, node.textContent.length));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      bq.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    await page.locator("[data-selection-tools]").waitFor();
+    await mouseClick(page, page.getByRole("button", { name: "高亮保存" }));
+    const toast = page.locator('[data-highlight-toast="true"]');
+    await toast.waitFor();
+    await mouseClick(page, toast.getByRole("button", { name: "补写笔记" }));
+    await inlinePop.waitFor();
+    await inlinePop.getByLabel("补写高亮笔记").fill("快捷补写的笔记");
+    await mouseClick(page, inlinePop.getByRole("button", { name: "保存笔记" }));
+    await inlinePop.getByLabel("补写高亮笔记").waitFor({ state: "detached" });
+    await inlinePop.getByText("快捷补写的笔记").waitFor();
+    await mouseClick(page, inlinePop.getByRole("button", { name: "删除高亮与笔记" }));
+    await mouseClick(page, inlinePop.getByRole("button", { name: "确认删除" }));
+    await inlinePop.waitFor({ state: "detached" });
+
+    // Right sidebar "笔记与 OCR" supports inline editing of saved passage note
+    await mouseClick(page, page.getByRole("button", { name: "笔记与 OCR", exact: true }));
+    const sidePanel = page.getByRole("region", { name: "本页识别与笔记" });
+    await sidePanel.getByText("已修订的原地批注。").waitFor();
+    await mouseClick(page, sidePanel.getByRole("button", { name: "编辑", exact: true }).first());
+    await sidePanel.getByLabel("修订本页笔记").fill("侧栏就地修订的批注。");
+    await mouseClick(page, sidePanel.getByRole("button", { name: "保存修改" }));
+    await sidePanel.getByLabel("修订本页笔记").waitFor({ state: "detached" });
+    await sidePanel.getByText("侧栏就地修订的批注。").waitFor();
+    await mouseClick(page, page.getByRole("button", { name: "语境问答", exact: true }));
 
     // 4. Jump via TOC to page 15 (far jump outside initial 1..9 window) & check scan fallback + 核对原页
     await mouseClick(page, page.locator("#nav-panel-toc button", { hasText: "Section 15" }));
@@ -478,8 +552,26 @@ async function run() {
     assert.match(await epubNotePop.textContent(), /EPUB 注释.*独立尾注页中的第二条注释/);
     await mouseClick(page, epubNotePop.getByRole("button", { name: /跳至注释页 p\.2/ }));
     await page.locator('[data-reflow-page="2"]').waitFor();
+
+    // Verify return-origin bar and endnote back-link in EPUB endnotes page
+    const returnBar = page.locator('[data-return-origin-bar="true"]');
+    await returnBar.waitFor();
+    assert.match(await returnBar.textContent(), /返回正文 p\.1.*注 2/);
+    const backBtn = page.locator('[data-reflow-page="2"] .reflow-noteback[data-note-backref="2"]').first();
+    await backBtn.waitFor();
     await assertCleanGeometry(page, "epub-reflow-1280x800");
     await page.screenshot({ path: path.join(shotsDir, "epub-reflow.png"), scale: "css" });
+
+    // Return via return-origin bar
+    await mouseClick(page, returnBar.getByRole("button", { name: /返回正文 p\.1/ }));
+    await returnBar.waitFor({ state: "detached" });
+    await page.locator('[data-reflow-page="1"] mark[data-reflow-citation="true"]').waitFor();
+
+    // Jump to p.2 via TOC and click back-link prefix directly back to body p.1
+    await mouseClick(page, page.locator("#nav-panel-toc button", { hasText: "第一章注释" }));
+    await backBtn.waitFor();
+    await mouseClick(page, backBtn);
+    await page.locator('[data-reflow-page="1"] mark[data-reflow-citation="true"]').waitFor();
 
     assert.deepEqual(serverErrors, []);
     assert.deepEqual(errors, []);

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import { api, offlineTrial } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
-import type { OcrEngine, OcrEngines } from "../../types/bookpack";
+import type { HighlightItem, OcrEngine, OcrEngines } from "../../types/bookpack";
 import { OcrVersions, onRevision } from "./OcrVersions";
 import { OcrProgress } from "./OcrProgress";
 import { usePageOcr } from "./usePageOcr";
@@ -34,6 +34,11 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [noteError, setNoteError] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [itemBusy, setItemBusy] = useState(false);
+  const [itemError, setItemError] = useState("");
   const editor = useRef<HTMLTextAreaElement>(null);
   const current = useRef(page);
   const viewport = useRef<HTMLElement>(null);
@@ -84,6 +89,9 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
     if (viewport.current) viewport.current.scrollTop = 0;
     setMessage("");
     setNoteError("");
+    setEditingId(null);
+    setConfirmDeleteId(null);
+    setItemError("");
   }, [book, page]);
 
   async function recognize() {
@@ -116,6 +124,42 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
       if (current.current === page) setNoteError("未能确认保存，草稿仍在。请检查连接和已有笔记。");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function saveItemEdit(item: HighlightItem) {
+    if (itemBusy) return;
+    const cleaned = editDraft.trim();
+    if (!cleaned && !item.text.trim()) {
+      setItemError("页批注内容不能为空。");
+      return;
+    }
+    setItemBusy(true);
+    setItemError("");
+    try {
+      await api.reviseNote(book, item, cleaned);
+      setEditingId(null);
+      await refreshHighlights(book);
+    } catch (err) {
+      setItemError(err instanceof Error ? err.message : "修订失败，请重试。");
+    } finally {
+      setItemBusy(false);
+    }
+  }
+
+  async function removeItem(item: HighlightItem) {
+    if (itemBusy) return;
+    setItemBusy(true);
+    setItemError("");
+    try {
+      await api.deleteHighlight(book, item.highlight_id);
+      setConfirmDeleteId(null);
+      if (editingId === item.highlight_id) setEditingId(null);
+      await refreshHighlights(book);
+    } catch (err) {
+      setItemError(err instanceof Error ? err.message : "删除失败，请重试。");
+    } finally {
+      setItemBusy(false);
     }
   }
 
@@ -216,19 +260,101 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
       </>}
       <div className="border-t border-[var(--border-hairline)] pt-3 space-y-2">
         <h3 className="font-editorial text-base font-medium">第 {page} 页笔记</h3>
-        <p className="text-[var(--text-secondary)]">草稿仅在当前标签页暂存，刷新或关闭前请保存。</p>
+        <p className="text-[var(--text-secondary)]">草稿仅在当前标签页暂存，刷新或关闭前请保存（支持 ⌘/Ctrl+Enter 提交）。</p>
         <textarea ref={editor} className={field + " w-full resize-y"} rows={3} placeholder="记录本页疑问或校读笔记…"
-          disabled={saving} value={draft} onChange={e => updateDraft(e.target.value)}/>
+          disabled={saving} value={draft} onChange={e => updateDraft(e.target.value)}
+          onKeyDown={e => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void saveNote();
+            }
+          }}/>
         <div className="flex gap-2 items-center">
           <button className={button + " shrink-0"} disabled={!draft.trim() || saving} onClick={saveNote}>保存页批注</button>
           {noteError && <span role="alert" className="text-[var(--accent-vermilion)]">{noteError}</span>}
         </div>
-        {notes.map(note => <div key={note.highlight_id} className="space-y-1 whitespace-pre-wrap break-words">
-          {note.study && <><strong>{note.study.kind} · {note.study.locator || "PDF p."+note.page_num}</strong>
-            <blockquote className="text-[var(--text-secondary)]">{note.ocr_revision && "OCR 转写 · "}{note.text}</blockquote>
-            {note.study.translation && <p>模型译文 · {note.study.translated_by}{"\n"}{note.study.translation}</p>}</>}
-          {note.note && <p>{note.note}</p>}
-        </div>)}
+        {itemError && <p role="alert" className="text-[var(--accent-vermilion)]">{itemError}</p>}
+        {notes.map(note => {
+          const isEditing = editingId === note.highlight_id;
+          const isConfirming = confirmDeleteId === note.highlight_id;
+          return (
+            <div key={note.highlight_id} data-sidebar-note-id={note.highlight_id}
+              className="border-t border-[var(--border-hairline)] pt-2.5 space-y-1.5 whitespace-pre-wrap break-words">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <button type="button"
+                  onClick={() => jumpToPage(note.page_num, note.rects[0] ?? null)}
+                  className="text-left underline cursor-pointer text-[var(--accent-gold)]">
+                  <strong>{note.study ? `${note.study.kind} · ${note.study.locator || "PDF p." + note.page_num}` : `页批注 · p.${note.page_num}`}</strong>
+                </button>
+                <div className="flex items-center gap-1.5">
+                  {!isEditing && (
+                    <button type="button" disabled={itemBusy}
+                      className="underline cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      onClick={() => {
+                        setEditingId(note.highlight_id);
+                        setEditDraft(note.note);
+                        setConfirmDeleteId(null);
+                        setItemError("");
+                      }}>
+                      编辑
+                    </button>
+                  )}
+                  {isConfirming ? (
+                    <>
+                      <button type="button" disabled={itemBusy}
+                        className="underline cursor-pointer text-[var(--accent-vermilion)]"
+                        onClick={() => void removeItem(note)}>
+                        确认删除
+                      </button>
+                      <button type="button" disabled={itemBusy}
+                        className="underline cursor-pointer text-[var(--text-secondary)]"
+                        onClick={() => setConfirmDeleteId(null)}>
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" disabled={itemBusy}
+                      className="underline cursor-pointer text-[var(--text-secondary)] hover:text-[var(--accent-vermilion)]"
+                      onClick={() => {
+                        setConfirmDeleteId(note.highlight_id);
+                        setItemError("");
+                      }}>
+                      删除
+                    </button>
+                  )}
+                </div>
+              </div>
+              {note.text && (
+                <blockquote className="border-l-2 border-[var(--accent-gold)] pl-2 text-[var(--text-secondary)]">
+                  {note.ocr_revision && "OCR 转写 · "}{note.text}
+                </blockquote>
+              )}
+              {note.study?.translation && <p>模型译文 · {note.study.translated_by}{"\n"}{note.study.translation}</p>}
+              {isEditing ? (
+                <div className="space-y-1.5 pt-1">
+                  <textarea aria-label="修订本页笔记" className={field + " w-full resize-y"} rows={3}
+                    disabled={itemBusy} value={editDraft} onChange={e => setEditDraft(e.target.value)}
+                    onKeyDown={e => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void saveItemEdit(note);
+                      }
+                    }}/>
+                  <div className="flex gap-2">
+                    <button type="button" className={button} disabled={itemBusy} onClick={() => void saveItemEdit(note)}>
+                      保存修改
+                    </button>
+                    <button type="button" className={button} disabled={itemBusy} onClick={() => setEditingId(null)}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                note.note && <p>{note.note}</p>
+              )}
+            </div>
+          );
+        })}
       </div>
     </section>
   );

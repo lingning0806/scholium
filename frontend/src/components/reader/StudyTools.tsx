@@ -9,7 +9,16 @@ import { PassageTranslation, type Version } from "./PassageTranslation";
 import { ReferencePages } from "./ReferencePages";
 
 type Section = "选段翻译" | "记录想法" | "脚注与尾注" | "全书笔记";
-export type StudyHandle = (section: Section, selection?: SelectionContext) => void;
+export interface StudyDraftPrefill {
+  note?: string;
+  kind?: StudyNote["kind"];
+  locator?: string;
+}
+export type StudyHandle = (
+  section: Section,
+  selection?: SelectionContext,
+  prefill?: StudyDraftPrefill
+) => void;
 const kinds: StudyNote["kind"][] = ["摘录","疑问","解释","假说","反例","待核查","译文"];
 function reference(item: HighlightItem, labels: string[]) {
   const label = item.study?.page_label || labels[item.page_num-1];
@@ -110,12 +119,19 @@ export function StudyTools({ control, pdf, page, connect }: {
     if (pdf) void pdf.getPageLabels().then(l=>{if(live)setLabels(l || []);}).catch(()=>{});
     return ()=>{live=false;};
   },[pdf]);
-  useImperativeHandle(control,()=> (next,selection)=>{
+  useImperativeHandle(control,()=> (next,selection,prefill)=>{
     if (saving) return;
     if (selection && selection !== selected) {
       if ((note || locator || translation) && !window.confirm("当前有未保存的研读内容，放弃并切换选段？")) return;
       setSelected(selection);
-      setNote(""); setLocator(""); setTranslation(undefined); setKind("摘录");
+      setNote(prefill?.note ?? "");
+      setLocator(prefill?.locator ?? "");
+      setTranslation(undefined);
+      setKind(prefill?.kind ?? "摘录");
+    } else if (prefill) {
+      if (prefill.note !== undefined) setNote(prefill.note);
+      if (prefill.locator !== undefined) setLocator(prefill.locator);
+      if (prefill.kind !== undefined) setKind(prefill.kind);
     }
     setSection(next); setOpened(true); setNotice("");
     dialog.current?.showModal();

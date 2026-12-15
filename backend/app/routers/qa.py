@@ -6,6 +6,7 @@ import json
 import re
 import uuid
 from threading import Lock
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -605,13 +606,16 @@ def add_highlight(
 class ReviseNote(BaseModel):
     note: str
     previous: str
+    color: Literal["gold", "vermilion", "slate"] | None = None
+    kind: Literal["摘录", "疑问", "解释", "假说", "反例", "待核查", "译文"] | None = None
+    locator: str | None = None
 
 
 @router.patch("/{book_id}/highlights/{highlight_id}")
 def revise_note(book_id: str, highlight_id: str, req: ReviseNote,
                 store: PackStore = Depends(get_store)) -> HighlightItem:
-    if not req.note.strip():
-        raise HTTPException(422, "请输入笔记内容。")
+    cleaned = req.note.strip()
+    has_meta_update = req.color is not None or req.kind is not None or req.locator is not None
     with _highlights_lock:
         items = store.get_highlights(book_id)
         item = next((i for i in items if i.highlight_id == highlight_id), None)
@@ -619,7 +623,23 @@ def revise_note(book_id: str, highlight_id: str, req: ReviseNote,
             raise HTTPException(404, "笔记不存在。")
         if item.note != req.previous:
             raise HTTPException(409, "此条笔记已在另一处修改，请保留草稿并重新打开书目。")
-        item.note = req.note.strip()
+        if not cleaned:
+            if not item.text.strip() or (not has_meta_update and not item.note.strip()):
+                raise HTTPException(422, "请输入笔记内容。")
+        item.note = cleaned
+        if req.color is not None:
+            item.color = req.color
+        if req.kind is not None or req.locator is not None:
+            if item.study is None:
+                item.study = StudyNote(
+                    kind=req.kind or ("摘录" if not cleaned else "解释"),
+                    locator=(req.locator or "").strip()[:160],
+                )
+            else:
+                if req.kind is not None:
+                    item.study.kind = req.kind
+                if req.locator is not None:
+                    item.study.locator = req.locator.strip()[:160]
         store.save_highlights(book_id, items)
         return item
 

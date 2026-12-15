@@ -152,8 +152,10 @@ class InlineNoteItem(BaseModel):
     label: str
     raw_marker: str
     text: str
-    source: Literal["page_footnote", "chapter_endnote", "epub_note"] = "page_footnote"
+    source: Literal["page_footnote", "chapter_endnote", "epub_note", "endnote_backref"] = "page_footnote"
     target_page: int
+    block_id: str | None = None
+    body_marker: str | None = None
 
 
 class ReflowPage(BaseModel):

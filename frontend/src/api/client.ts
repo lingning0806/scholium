@@ -263,9 +263,19 @@ export const api = {
     terms: {original: string; preferred: string}[];
   }) => apiJson<ModelTarget & {translation: string; source: string}>(
     `/books/${bookId}/translate`, { method: "POST", body: JSON.stringify(payload) }),
-  reviseNote: (bookId: string, item: HighlightItem, note: string) =>
+  reviseNote: (
+    bookId: string,
+    item: HighlightItem,
+    note: string,
+    updates?: {
+      color?: HighlightItem["color"];
+      kind?: HighlightItem["study"] extends infer S ? (S extends { kind: infer K } ? K : never) : never;
+      locator?: string;
+    }
+  ) =>
     apiJson<HighlightItem>(`/books/${bookId}/highlights/${item.highlight_id}`, {
-      method: "PATCH", body: JSON.stringify({previous: item.note, note}),
+      method: "PATCH",
+      body: JSON.stringify({ previous: item.note, note, ...updates }),
     }),
   deleteHighlight: (bookId: string, highlightId: string) =>
     apiJson<{ deleted: boolean }>(`/books/${bookId}/highlights/${highlightId}`, {

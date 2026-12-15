@@ -567,6 +567,39 @@ button:focus-visible, summary:focus-visible {
   color: inherit;
   padding: 0 1px;
   border-radius: 2px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.reflow-prose mark[data-reflow-highlight][data-highlight-color="vermilion"] {
+  background: var(--accent-vermilion-soft);
+}
+
+.reflow-prose mark[data-reflow-highlight][data-highlight-color="slate"] {
+  background: var(--accent-slate-soft);
+}
+
+.reflow-prose mark[data-reflow-highlight][data-has-note="true"] {
+  box-shadow: inset 0 -1.5px 0 var(--accent-gold);
+}
+
+.reflow-prose mark[data-reflow-highlight][data-highlight-color="vermilion"][data-has-note="true"] {
+  box-shadow: inset 0 -1.5px 0 var(--accent-vermilion);
+}
+
+.reflow-prose mark[data-reflow-highlight][data-highlight-color="slate"][data-has-note="true"] {
+  box-shadow: inset 0 -1.5px 0 var(--accent-slate);
+}
+
+.reflow-prose mark[data-reflow-highlight][data-has-note="true"][data-highlight-tail="true"]::after {
+  content: "•";
+  margin-left: 1px;
+  font-size: 0.72em;
+  vertical-align: 0.22em;
+  color: var(--accent-vermilion);
+  opacity: 0.82;
+  user-select: none;
+  pointer-events: none;
 }
 
 .reflow-noteref {
@@ -588,6 +621,29 @@ button:focus-visible, summary:focus-visible {
 .reflow-noteref:hover,
 .reflow-noteref[aria-expanded="true"] {
   background: var(--accent-vermilion-soft);
+}
+
+.reflow-noteback {
+  display: inline-block;
+  padding: 0 4px;
+  margin-right: 4px;
+  border: none;
+  border-bottom: 1px dotted var(--accent-vermilion);
+  background: var(--accent-vermilion-soft);
+  color: var(--accent-vermilion);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.84em;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  border-radius: 2px;
+  transition: background-color 120ms ease;
+}
+
+.reflow-noteback:hover {
+  background: var(--accent-gold-soft);
+  color: var(--text-primary);
+  border-bottom-color: var(--accent-gold);
 }
 
 .reflow-term {

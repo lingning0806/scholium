@@ -455,7 +455,7 @@ export function LibraryView() {
                 {importing ? transfer === 100 ? "正在核对指纹和解析原文…" : "正在保存至本机 · " + transfer + "%"
                   : "按 Enter 导入并开书。"}
                 {importing && transfer < 100 && <progress aria-label="本机导入进度" className="block mt-1 w-full" value={transfer} max={100}/>}
-              </div> : <input type="text" aria-label="本地文件路径" value={absPath} required disabled={importing}
+              </div> : <input type="text" aria-label="本地 PDF 路径" value={absPath} required disabled={importing}
                 onChange={e => { setAbsPath(e.target.value); setErrorMsg(null); }} placeholder="粘贴本地 PDF / EPUB 路径（不复制）"
                 className="flex-1 min-w-0 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-sm px-3 py-2 text-sm"/>}
               <button ref={submit} type="submit" disabled={importing || (!file && !absPath.trim())}

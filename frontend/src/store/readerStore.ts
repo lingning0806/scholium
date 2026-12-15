@@ -45,6 +45,13 @@ export interface PendingJump {
   sourceEl?: HTMLElement | null;
 }
 
+export interface JumpReturnOrigin {
+  fromPage: number;
+  toPage: number;
+  label?: string;
+  rawMarker?: string;
+}
+
 interface ReaderStore {
   theme: "paper" | "dark";
   viewMode: "library" | "prelude" | "reader";
@@ -74,6 +81,8 @@ interface ReaderStore {
   dictionaryQuery: string;
   setDictionaryQuery: (query: string) => void;
   pendingJump: PendingJump | null;
+  jumpReturn: JumpReturnOrigin | null;
+  setJumpReturn: (origin: JumpReturnOrigin | null) => void;
 
   modelPresets: ModelPreset[];
   defaultPreludeModel: ModelTarget;
@@ -170,6 +179,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   activeSelection: null,
   dictionaryQuery: "",
   pendingJump: null,
+  jumpReturn: null,
 
   modelPresets: [],
   defaultPreludeModel: { provider: "disabled", model: "" },
@@ -279,6 +289,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   setDictionaryQuery: (dictionaryQuery) => set({ dictionaryQuery }),
   setActiveSelection: (activeSelection) => set({ activeSelection }),
+  setJumpReturn: (jumpReturn) => set({ jumpReturn }),
   setActiveThreadId: (activeThreadId) => {
     set({ activeThreadId });
     schedulePersist(get);
@@ -363,6 +374,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       activeRightTab: readingState.active_right_tab || (manifest.primary_doc.has_text_layer ? "qa" : "marginalia"),
       activeSelection: null,
       dictionaryQuery: "",
+      jumpReturn: null,
       panes: {
         primary: {
           docSlot: "primary",
@@ -460,6 +472,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       activeSelection: null,
       dictionaryQuery: "",
       pendingJump: null,
+      jumpReturn: null,
     });
   },
 }));

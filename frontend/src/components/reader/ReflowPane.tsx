@@ -1,4 +1,4 @@
-import { BookOpenCheck, ChevronDown, ChevronUp, FileImage, X } from "lucide-react";
+import { BookOpenCheck, ChevronDown, ChevronUp, CornerUpLeft, FileImage, X } from "lucide-react";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { CitationTarget } from "../../store/readerStore";
@@ -16,22 +16,44 @@ import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
 import { useReflowTermHints } from "../common/ReadingSettings";
 import { watchOcrRevisions } from "./usePageOcr";
 import { QuickDefinition } from "./Dictionary";
-import { StudyTools, type StudyHandle } from "./StudyTools";
+import { anchorNotePopover, InlineNotePopover, type InlineNoteAnchor } from "./InlineNotePopover";
+import { StudyTools, type StudyDraftPrefill, type StudyHandle } from "./StudyTools";
+
+interface AnchorRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 
 interface PopoverState {
   x: number;
   y: number;
   below: boolean;
   width: number;
+  anchorRect: AnchorRect;
   selection: SelectionContext;
+}
+
+type InlineNoteState =
+  | { mode: "create"; anchor: InlineNoteAnchor; selection: SelectionContext }
+  | { mode: "inspect"; anchor: InlineNoteAnchor; highlight: HighlightItem };
+
+interface HighlightToastState {
+  highlight: HighlightItem;
+  x: number;
+  y: number;
+  below: boolean;
 }
 
 interface TextSpanMark {
   start: number;
   end: number;
-  kind: "citation" | "highlight" | "noteref" | "term";
+  kind: "citation" | "highlight" | "noteref" | "noteback" | "term";
   note?: InlineNoteItem;
   term?: GlossaryEntry;
+  highlight?: HighlightItem;
+  isHighlightTail?: boolean;
 }
 
 interface FloatingBox {
@@ -94,45 +116,58 @@ function isWordBoundary(text: string, start: number, end: number): boolean {
 function collectBlockSpans(
   text: string,
   kind: ReflowBlock["kind"],
+  blockId: string,
   baseSpans: TextSpanMark[],
   notes: InlineNoteItem[],
   termMatchers: TermMatcher[]
 ): TextSpanMark[] {
   const candidates: TextSpanMark[] = [...baseSpans];
-  if (kind !== "footnote") {
-    for (const note of notes) {
-      let from = 0;
-      while (from < text.length) {
-        const idx = text.indexOf(note.raw_marker, from);
-        if (idx < 0) break;
+  const leadOffset = text.length - text.trimStart().length;
+  for (const note of notes) {
+    if (note.source === "endnote_backref") {
+      if (note.block_id && note.block_id !== blockId) continue;
+      if (text.startsWith(note.raw_marker, leadOffset)) {
         candidates.push({
-          start: idx,
-          end: idx + note.raw_marker.length,
-          kind: "noteref",
+          start: leadOffset,
+          end: leadOffset + note.raw_marker.length,
+          kind: "noteback",
           note,
         });
-        from = idx + note.raw_marker.length;
       }
+      continue;
     }
-    if (termMatchers.length > 0) {
-      const lowerText = text.toLowerCase();
-      const matchedIds = new Set<string>();
-      for (const m of termMatchers) {
-        if (matchedIds.has(m.entry.id)) continue;
-        const needle = m.ascii ? m.pattern.toLowerCase() : m.pattern;
-        const haystack = m.ascii ? lowerText : text;
-        let from = 0;
-        while (from < haystack.length) {
-          const idx = haystack.indexOf(needle, from);
-          if (idx < 0) break;
-          const end = idx + m.pattern.length;
-          if (!m.ascii || isWordBoundary(text, idx, end)) {
-            candidates.push({ start: idx, end, kind: "term", term: m.entry });
-            matchedIds.add(m.entry.id);
-            break;
-          }
-          from = idx + 1;
+    if (kind === "footnote") continue;
+    let from = 0;
+    while (from < text.length) {
+      const idx = text.indexOf(note.raw_marker, from);
+      if (idx < 0) break;
+      candidates.push({
+        start: idx,
+        end: idx + note.raw_marker.length,
+        kind: "noteref",
+        note,
+      });
+      from = idx + note.raw_marker.length;
+    }
+  }
+  if (kind !== "footnote" && termMatchers.length > 0) {
+    const lowerText = text.toLowerCase();
+    const matchedIds = new Set<string>();
+    for (const m of termMatchers) {
+      if (matchedIds.has(m.entry.id)) continue;
+      const needle = m.ascii ? m.pattern.toLowerCase() : m.pattern;
+      const haystack = m.ascii ? lowerText : text;
+      let from = 0;
+      while (from < haystack.length) {
+        const idx = haystack.indexOf(needle, from);
+        if (idx < 0) break;
+        const end = idx + m.pattern.length;
+        if (!m.ascii || isWordBoundary(text, idx, end)) {
+          candidates.push({ start: idx, end, kind: "term", term: m.entry });
+          matchedIds.add(m.entry.id);
+          break;
         }
+        from = idx + 1;
       }
     }
   }
@@ -140,6 +175,7 @@ function collectBlockSpans(
     citation: 0,
     highlight: 1,
     noteref: 2,
+    noteback: 2,
     term: 3,
   };
   candidates.sort((a, b) => {
@@ -203,7 +239,7 @@ function pageMarks(page: ReflowPage, highlights: HighlightItem[], citation?: Cit
   if (!citation && !highlights.length) return byBlock;
   const blocks = [...page.blocks.filter(b => b.kind !== "footnote"), ...page.blocks.filter(b => b.kind === "footnote")];
   const text = blocks.map(b => b.text).join("\n");
-  function add(needle: string, kind: TextSpanMark["kind"], rects?: number[][]) {
+  function add(needle: string, kind: TextSpanMark["kind"], rects?: number[][], highlight?: HighlightItem) {
     // Prefer the exact block(s) selected in reflow when a phrase repeats.
     // PDF selections use finer rectangles, so retain the text fallback.
     const first = rects?.[0];
@@ -219,16 +255,26 @@ function pageMarks(page: ReflowPage, highlights: HighlightItem[], citation?: Cit
     match ??= findNormalizedSpan(text, needle);
     if (!match) return false;
     let offset = 0;
+    const added: { blockId: string; mark: TextSpanMark }[] = [];
     for (const block of blocks) {
       if (offset >= match[1]) break;
       const start = Math.max(0, match[0] - offset);
       const end = Math.min(block.text.length, match[1] - offset);
       if (start < end) {
-        const marks = byBlock.get(block.block_id) ?? [];
-        marks.push({ start, end, kind });
-        byBlock.set(block.block_id, marks);
+        added.push({
+          blockId: block.block_id,
+          mark: { start, end, kind, highlight },
+        });
       }
       offset += block.text.length + 1;
+    }
+    if (kind === "highlight" && added.length > 0) {
+      added[added.length - 1].mark.isHighlightTail = true;
+    }
+    for (const entry of added) {
+      const marks = byBlock.get(entry.blockId) ?? [];
+      marks.push(entry.mark);
+      byBlock.set(entry.blockId, marks);
     }
     return true;
   }
@@ -257,7 +303,7 @@ function pageMarks(page: ReflowPage, highlights: HighlightItem[], citation?: Cit
     }
   }
   for (const h of highlights) {
-    if (h.text && (!h.ocr_revision || h.ocr_revision === page.ocr_revision)) add(h.text, "highlight", h.rects);
+    if (h.text && (!h.ocr_revision || h.ocr_revision === page.ocr_revision)) add(h.text, "highlight", h.rects, h);
   }
   return byBlock;
 }
@@ -273,7 +319,9 @@ function renderMarkedText(
   onHoverNote: (el: HTMLElement, pageNum: number, note: InlineNoteItem) => void,
   onLeaveNote: () => void,
   onClickNote: (el: HTMLElement, pageNum: number, note: InlineNoteItem) => void,
-  onClickTerm: (el: HTMLElement, blockId: string, entry: GlossaryEntry) => void
+  onClickBackref: (note: InlineNoteItem) => void,
+  onClickTerm: (el: HTMLElement, blockId: string, entry: GlossaryEntry) => void,
+  onClickHighlight: (el: HTMLElement, hl: HighlightItem) => void
 ): React.ReactNode {
   if (!spans.length) return text;
 
@@ -288,9 +336,25 @@ function renderMarkedText(
           {slice}
         </mark>
       );
-    } else if (m.kind === "highlight") {
+    } else if (m.kind === "highlight" && m.highlight) {
+      const hl = m.highlight;
+      const hasNote = Boolean(hl.note?.trim() || hl.study?.translation?.trim());
       out.push(
-        <mark key={`h-${idx}`} data-reflow-highlight="true">
+        <mark
+          key={`h-${idx}-${hl.highlight_id}`}
+          data-reflow-highlight="true"
+          data-highlight-id={hl.highlight_id}
+          data-highlight-color={hl.color}
+          data-has-note={hasNote ? "true" : undefined}
+          data-highlight-tail={m.isHighlightTail ? "true" : undefined}
+          title={hasNote ? "点击查看或编辑批注" : "点击补写笔记或改色"}
+          onClick={(e) => {
+            const sel = window.getSelection();
+            if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+            e.stopPropagation();
+            onClickHighlight(e.currentTarget, hl);
+          }}
+        >
           {slice}
         </mark>
       );
@@ -311,6 +375,27 @@ function renderMarkedText(
           onClick={(e) => {
             e.stopPropagation();
             onClickNote(e.currentTarget, pageNum, note);
+          }}
+        >
+          {slice}
+        </button>
+      );
+    } else if (m.kind === "noteback" && m.note) {
+      const note = m.note;
+      out.push(
+        <button
+          key={`nb-${idx}-${note.label}`}
+          type="button"
+          className="reflow-noteback"
+          data-note-backref={note.label}
+          aria-label={`注 ${note.label}，返回正文第 ${note.target_page} 页`}
+          title={`返回正文 p.${note.target_page}${note.body_marker ? ` · ${note.body_marker}` : ""}`}
+          onMouseEnter={(e) => onHoverNote(e.currentTarget, pageNum, note)}
+          onMouseLeave={onLeaveNote}
+          onMouseUp={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickBackref(note);
           }}
         >
           {slice}
@@ -365,9 +450,10 @@ export function ReflowPane({
   const panes = useReaderStore(s => s.panes);
   const highlights = useReaderStore(s => s.highlights);
   const pendingJump = useReaderStore(s => s.pendingJump);
+  const jumpReturn = useReaderStore(s => s.jumpReturn);
   const termHintsEnabled = useReflowTermHints();
   const { setCurrentPage, setActiveSelection, setRightCollapsed, setActiveRightTab,
-    setDictionaryQuery, jumpToPage, refreshHighlights } = useReaderStore.getState();
+    setDictionaryQuery, jumpToPage, refreshHighlights, setJumpReturn } = useReaderStore.getState();
 
   const paneState = panes[slot] ?? panes.primary;
   const doc = slot === "primary" ? manifest?.primary_doc : manifest?.companion_doc;
@@ -391,6 +477,9 @@ export function ReflowPane({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [popover, setPopover] = useState<PopoverState | null>(null);
+  const [inlineNote, setInlineNote] = useState<InlineNoteState | null>(null);
+  const [inlineNoteDirty, setInlineNoteDirty] = useState(false);
+  const [highlightToast, setHighlightToast] = useState<HighlightToastState | null>(null);
   const [notePopover, setNotePopover] = useState<NotePopoverState | null>(null);
   const [termPopover, setTermPopover] = useState<TermPopoverState | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
@@ -424,6 +513,7 @@ export function ReflowPane({
         target.closest("[data-note-popover]") ||
         target.closest("[data-term-popover]") ||
         target.closest(".reflow-noteref") ||
+        target.closest(".reflow-noteback") ||
         target.closest(".reflow-term")
       ) {
         return;
@@ -458,6 +548,8 @@ export function ReflowPane({
     visibleRef.current = {};
     setPages([]);
     setPopover(null);
+    setInlineNote(null);
+    setHighlightToast(null);
     setNotePopover(null);
     setTermPopover(null);
     setLoadError(null);
@@ -716,6 +808,7 @@ export function ReflowPane({
       clearHoverTimers();
       setNotePopover(null);
       setPopover(null);
+      setInlineNote(null);
       setTermPopover((cur) => {
         if (cur?.blockId === blockId && cur.entry.id === entry.id) return null;
         return { ...anchorFloatingBox(el.getBoundingClientRect()), blockId, entry };
@@ -723,6 +816,58 @@ export function ReflowPane({
     },
     [clearHoverTimers]
   );
+
+  const handleClickBackref = useCallback(
+    (note: InlineNoteItem) => {
+      clearHoverTimers();
+      setNotePopover(null);
+      setTermPopover(null);
+      setPopover(null);
+      setInlineNote(null);
+      setJumpReturn(null);
+      jumpToPage(
+        note.target_page,
+        null,
+        slot,
+        note.body_marker ? { phrase: note.body_marker, search: true } : undefined
+      );
+    },
+    [clearHoverTimers, jumpToPage, setJumpReturn, slot]
+  );
+
+  const handleClickHighlight = useCallback(
+    (el: HTMLElement, hl: HighlightItem) => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+      clearHoverTimers();
+      setPopover(null);
+      setNotePopover(null);
+      setTermPopover(null);
+      setHighlightToast(null);
+      setInlineNote((cur) => {
+        if (cur?.mode === "inspect" && cur.highlight.highlight_id === hl.highlight_id) return null;
+        return {
+          mode: "inspect",
+          highlight: hl,
+          anchor: anchorNotePopover(el.getBoundingClientRect()),
+        };
+      });
+    },
+    [clearHoverTimers]
+  );
+
+  const activeInlineNote = useMemo(() => {
+    if (!inlineNote) return null;
+    if (inlineNote.mode === "create") return inlineNote;
+    const latest = highlights.find((h) => h.highlight_id === inlineNote.highlight.highlight_id);
+    return latest ? { ...inlineNote, highlight: latest } : null;
+  }, [inlineNote, highlights]);
+
+  useEffect(() => {
+    if (!highlightToast) return;
+    const timer = window.setTimeout(() => setHighlightToast(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [highlightToast]);
 
   const { marksByPage, targetPageLoaded, targetPageCitationMatched } = useMemo(() => {
     const map = new Map<number, Map<string, TextSpanMark[]>>();
@@ -803,6 +948,12 @@ export function ReflowPane({
       below,
       width,
       y,
+      anchorRect: {
+        left: first.left,
+        top: first.top,
+        width: Math.max(24, first.width),
+        height: Math.max(16, last.bottom - first.top),
+      },
       selection: {
         doc_slot: slot,
         page_num: pgNum,
@@ -824,9 +975,11 @@ export function ReflowPane({
 
   const handleSaveHighlight = async () => {
     if (!popover || saving) return;
+    const savedAnchor = popover.anchorRect;
     setSaving(true);
+    let created: HighlightItem;
     try {
-      await api.addHighlight(bookId, {
+      created = await api.addHighlight(bookId, {
         doc_slot: popover.selection.doc_slot,
         page_num: popover.selection.page_num,
         text: popover.selection.selected_text,
@@ -845,14 +998,35 @@ export function ReflowPane({
       setSaving(false);
     }
     if (useReaderStore.getState().activeBookId === bookId) {
+      const box = anchorNotePopover(
+        new DOMRect(savedAnchor.left, savedAnchor.top, savedAnchor.width, savedAnchor.height),
+        60
+      );
       setPopover(null);
       window.getSelection()?.removeAllRanges();
+      setHighlightToast({ highlight: created, x: box.x, y: box.y, below: box.below });
     }
   };
 
-  const studySelection = (section: "选段翻译" | "记录想法") => {
+  const openInlineCreate = () => {
     if (!popover) return;
-    study.current?.(section, popover.selection);
+    const r = popover.anchorRect;
+    setNotePopover(null);
+    setTermPopover(null);
+    setHighlightToast(null);
+    setInlineNote({
+      mode: "create",
+      selection: popover.selection,
+      anchor: anchorNotePopover(new DOMRect(r.left, r.top, r.width, r.height)),
+    });
+    setPopover(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const studySelection = (section: "选段翻译" | "记录想法", prefill?: StudyDraftPrefill) => {
+    if (!popover && !prefill) return;
+    const sel = popover?.selection;
+    if (sel) study.current?.(section, sel, prefill);
     setPopover(null);
     window.getSelection()?.removeAllRanges();
   };
@@ -911,6 +1085,50 @@ export function ReflowPane({
         </div>
       ) : null}
 
+      {jumpReturn && paneState.currentPage !== jumpReturn.fromPage ? (
+        <div
+          data-return-origin-bar="true"
+          role="group"
+          aria-label="返回原正文"
+          className="flex shrink-0 items-center justify-center gap-3 border-b px-3 py-1.5 text-xs whitespace-nowrap"
+          style={{
+            borderColor: "var(--border-hairline)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const origin = jumpReturn;
+              setJumpReturn(null);
+              jumpToPage(
+                origin.fromPage,
+                null,
+                slot,
+                origin.rawMarker ? { phrase: origin.rawMarker, search: true } : undefined
+              );
+            }}
+            className="inline-flex items-center gap-1.5 cursor-pointer font-medium hover:underline"
+            style={{ color: "var(--accent-vermilion)" }}
+          >
+            <CornerUpLeft size={12} />
+            <span>
+              返回正文 p.{jumpReturn.fromPage}
+              {jumpReturn.label ? ` · 注 ${jumpReturn.label}` : ""}
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-label="关闭返回提示"
+            onClick={() => setJumpReturn(null)}
+            className="cursor-pointer p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
       <div
         ref={containerRef}
         onScroll={(e) => {
@@ -918,6 +1136,8 @@ export function ReflowPane({
           if (popover) setPopover(null);
           if (notePopover) setNotePopover(null);
           if (termPopover) setTermPopover(null);
+          if (highlightToast) setHighlightToast(null);
+          if (inlineNote?.mode === "inspect" && !inlineNoteDirty) setInlineNote(null);
         }}
         onMouseUp={handleMouseUp}
         className="reflow-desk relative min-h-0 flex-1 overflow-auto py-4"
@@ -975,6 +1195,7 @@ export function ReflowPane({
                   const spans = collectBlockSpans(
                     blk.text,
                     blk.kind,
+                    blk.block_id,
                     marks.get(blk.block_id) ?? [],
                     pgNotes,
                     termMatchers
@@ -1000,7 +1221,9 @@ export function ReflowPane({
                         scheduleHoverNote,
                         cancelHoverNote,
                         handleClickNote,
-                        handleClickTerm
+                        handleClickBackref,
+                        handleClickTerm,
+                        handleClickHighlight
                       )}
                     </>
                   );
@@ -1183,7 +1406,7 @@ export function ReflowPane({
               </button>
               <button
                 type="button"
-                onClick={() => studySelection("记录想法")}
+                onClick={openInlineCreate}
                 className="px-1 py-1 text-xs cursor-pointer"
               >
                 笔记
@@ -1214,6 +1437,78 @@ export function ReflowPane({
               expand={handleSearchTerm}
             />
           </div>
+        ) : null}
+
+        {/* 高亮保存后轻提示 */}
+        {highlightToast ? (
+          <div
+            data-highlight-toast="true"
+            role="status"
+            className={
+              "fixed z-50 -translate-x-1/2 rounded-[2px] border px-2.5 py-1 shadow-sm text-xs flex items-center gap-2 whitespace-nowrap " +
+              (highlightToast.below ? "" : "-translate-y-full")
+            }
+            style={{
+              left: highlightToast.x,
+              top: highlightToast.y,
+              borderColor: "var(--accent-gold)",
+              backgroundColor: "var(--bg-elevated)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <span>已高亮</span>
+            <button
+              type="button"
+              onClick={() => {
+                const targetHl =
+                  highlights.find((h) => h.highlight_id === highlightToast.highlight.highlight_id) ??
+                  highlightToast.highlight;
+                const box = anchorNotePopover(
+                  new DOMRect(highlightToast.x - 40, highlightToast.y - 10, 80, 20)
+                );
+                setHighlightToast(null);
+                setInlineNote({
+                  mode: "inspect",
+                  highlight: targetHl,
+                  anchor: box,
+                });
+              }}
+              className="underline cursor-pointer"
+              style={{ color: "var(--accent-gold)" }}
+            >
+              补写笔记
+            </button>
+          </div>
+        ) : null}
+
+        {/* 原地轻量批注 / 高亮回看编辑气泡 */}
+        {activeInlineNote ? (
+          activeInlineNote.mode === "create" ? (
+            <InlineNotePopover
+              key={`create-${activeInlineNote.selection.page_num}-${activeInlineNote.selection.selected_text.slice(0, 24)}`}
+              mode="create"
+              bookId={bookId}
+              anchor={activeInlineNote.anchor}
+              selection={activeInlineNote.selection}
+              onClose={() => setInlineNote(null)}
+              onDirtyChange={setInlineNoteDirty}
+              onExpandToModal={(draft) => {
+                const sel = activeInlineNote.selection;
+                setInlineNote(null);
+                study.current?.("记录想法", sel, draft);
+              }}
+            />
+          ) : (
+            <InlineNotePopover
+              key={`inspect-${activeInlineNote.highlight.highlight_id}`}
+              mode="inspect"
+              bookId={bookId}
+              anchor={activeInlineNote.anchor}
+              highlight={activeInlineNote.highlight}
+              onClose={() => setInlineNote(null)}
+              onDirtyChange={setInlineNoteDirty}
+            />
+          )
         ) : null}
 
         {/* 原地脚注 / 尾注浮层 */}
@@ -1249,6 +1544,8 @@ export function ReflowPane({
                     ? "本页脚注"
                     : notePopover.note.source === "chapter_endnote"
                     ? "章末注释"
+                    : notePopover.note.source === "endnote_backref"
+                    ? "正文出处"
                     : "EPUB 注释"}
                 </span>
               </div>
@@ -1264,13 +1561,28 @@ export function ReflowPane({
             <div className="max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-words font-sans">
               {notePopover.note.text}
             </div>
-            {notePopover.note.target_page !== notePopover.pageNum && (
+            {notePopover.note.source === "endnote_backref" ? (
+              <div className="flex justify-end pt-1 border-t border-[var(--border-hairline)]">
+                <button
+                  type="button"
+                  onClick={() => handleClickBackref(notePopover.note)}
+                  className="text-[11px] cursor-pointer underline"
+                  style={{ color: "var(--accent-vermilion)" }}
+                >
+                  回到正文 p.{notePopover.note.target_page}
+                </button>
+              </div>
+            ) : notePopover.note.target_page !== notePopover.pageNum ? (
               <div className="flex justify-end pt-1 border-t border-[var(--border-hairline)]">
                 <button
                   type="button"
                   onClick={() => {
                     const target = notePopover.note.target_page;
+                    const fromPage = notePopover.pageNum;
+                    const label = notePopover.note.label;
+                    const rawMarker = notePopover.note.raw_marker;
                     setNotePopover(null);
+                    setJumpReturn({ fromPage, toPage: target, label, rawMarker });
                     jumpToPage(target, null, slot);
                   }}
                   className="text-[11px] cursor-pointer underline"
@@ -1279,7 +1591,7 @@ export function ReflowPane({
                   跳至注释页 p.{notePopover.note.target_page}
                 </button>
               </div>
-            )}
+            ) : null}
           </div>
         ) : null}
 

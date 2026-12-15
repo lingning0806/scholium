@@ -40,6 +40,41 @@ def test_study(local, monkeypatch):
     current, = local.get(base+"/highlights").json()
     assert current == {**item,"note":"乙"}
 
+    # Update color, kind, locator together, then change color only without touching note.
+    patched = local.patch(
+        url,
+        json={"previous": "乙", "note": "丙", "color": "vermilion", "kind": "疑问", "locator": "B75"},
+    ).raise_for_status().json()
+    assert patched["note"] == "丙"
+    assert patched["color"] == "vermilion"
+    assert patched["study"]["kind"] == "疑问"
+    assert patched["study"]["locator"] == "B75"
+
+    color_only = local.patch(
+        url,
+        json={"previous": "丙", "note": "丙", "color": "slate"},
+    ).raise_for_status().json()
+    assert color_only["color"] == "slate"
+    assert color_only["note"] == "丙"
+
+    # Passage highlight can clear its note back to a plain highlight/excerpt.
+    cleared = local.patch(
+        url,
+        json={"previous": "丙", "note": "", "kind": "摘录"},
+    ).raise_for_status().json()
+    assert cleared["note"] == ""
+    assert cleared["study"]["kind"] == "摘录"
+
+    # Page-only note (empty text) still rejects empty note edits.
+    page_note = local.post(
+        base + "/highlights",
+        json={"text": "", "note": "页批注", "page_num": 1, "rects": []},
+    ).raise_for_status().json()
+    assert local.patch(
+        base + "/highlights/" + page_note["highlight_id"],
+        json={"previous": "页批注", "note": "   "},
+    ).status_code == 422
+
 
 def test_ocr_translation_must_match(local,tmp_path,monkeypatch):
     from app.pipelines import page_ocr

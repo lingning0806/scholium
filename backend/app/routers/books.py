@@ -621,6 +621,7 @@ def get_reflow_pages(
             pages_doc=pages_doc,
             toc=toc,
             stored_epub_notes=epub_notes.get(pnum),
+            all_epub_notes=epub_notes or None,
         )
         out.append(reflowed)
     return out

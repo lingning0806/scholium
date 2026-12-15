@@ -138,6 +138,16 @@ def test_epub_import_reflow_notes_search_and_backup(tmp_path: Path, monkeypatch)
     assert p1_notes["2"]["target_page"] == 2
     assert "独立尾注页" in p1_notes["2"]["text"]
 
+    # EPUB endnotes page (p.2) also resolves endnote_backref items back to body p.1
+    p2_notes = reflow[1]["notes"]
+    assert len(p2_notes) == 1
+    assert p2_notes[0]["source"] == "endnote_backref"
+    assert p2_notes[0]["label"] == "2"
+    assert p2_notes[0]["raw_marker"] == "2."
+    assert p2_notes[0]["target_page"] == 1
+    assert p2_notes[0]["body_marker"] == "〔2〕"
+    assert "章末详注" in p2_notes[0]["text"]
+
     # 5. Full-text search and health inspection + repair
     hits = client.get(f"/api/v1/books/{book_id}/search", params={"q": "感性条件"}).json()
     assert len(hits) == 1 and hits[0]["page_num"] == 1
@@ -279,3 +289,88 @@ def test_notes_resolver_pdf_footnotes_and_chapter_endnotes() -> None:
     ]
     assert "第1页底部" in items[0].text
     assert "跨页续写第3条" in items[1].text
+
+
+def test_notes_resolver_pdf_endnote_backrefs() -> None:
+    pages_doc = PagesDocument(
+        page_count=3,
+        pages=[
+            PageData(
+                page_num=1,
+                page_label="1",
+                width_pt=420,
+                height_pt=595,
+                text="第一段讲康德的时间样式〔1〕。第二段涉及类比〔5〕。",
+                blocks=[
+                    PageBlock(
+                        block_id="p1-b1",
+                        kind="paragraph",
+                        text="第一段讲康德的时间样式〔1〕。第二段涉及类比〔",
+                        bbox=[0.1, 0.1, 0.9, 0.4],
+                    ),
+                    PageBlock(
+                        block_id="p1-b2",
+                        kind="paragraph",
+                        text="5〕。",
+                        bbox=[0.1, 0.4, 0.3, 0.5],
+                    ),
+                ],
+            ),
+            PageData(
+                page_num=2,
+                page_label="2",
+                width_pt=420,
+                height_pt=595,
+                text="第9章注释\n1 康德在A177处提到时间样式。\n5 我们在第12章看到。",
+                blocks=[
+                    PageBlock(block_id="p2-h", kind="heading", text="第9章注释", bbox=[0.1, 0.1, 0.5, 0.15]),
+                    PageBlock(block_id="p2-n1", kind="paragraph", text="1 康德在A177处提到时间样式。", bbox=[0.1, 0.2, 0.9, 0.35]),
+                    PageBlock(block_id="p2-n5", kind="footnote", text="5 我们在第12章看到。", bbox=[0.1, 0.4, 0.9, 0.55]),
+                ],
+            ),
+            PageData(
+                page_num=3,
+                page_label="3",
+                width_pt=420,
+                height_pt=595,
+                text="6 另外 1994 年的文献也可参看。",
+                blocks=[
+                    PageBlock(block_id="p3-x", kind="paragraph", text="19 世纪末的讨论延续了这一点。", bbox=[0.1, 0.1, 0.9, 0.2]),
+                ],
+            ),
+        ],
+    )
+    toc = TocDocument(
+        nodes=[
+            TocNode(
+                node_id="ch9",
+                title="第9章",
+                level=1,
+                start_page=1,
+                end_page=3,
+                children=[
+                    TocNode(node_id="ch9-body", title="正文", level=2, start_page=1, end_page=1),
+                    TocNode(node_id="ch9-notes", title="第9章注释", level=2, start_page=2, end_page=3),
+                ],
+            )
+        ]
+    )
+    reflow_p2 = [
+        ReflowBlock(block_id="p2-h", kind="heading", text="第9章注释", bbox=[0.1, 0.1, 0.5, 0.15]),
+        ReflowBlock(block_id="p2-n1", kind="paragraph", text="1 康德在A177处提到时间样式。", bbox=[0.1, 0.2, 0.9, 0.35]),
+        ReflowBlock(block_id="p2-n5", kind="footnote", text="5 我们在第12章看到。", bbox=[0.1, 0.4, 0.9, 0.55]),
+        ReflowBlock(block_id="p2-ordinary", kind="paragraph", text="19 世纪末的研究并没有〔1〕对应。", bbox=[0.1, 0.6, 0.9, 0.7]),
+    ]
+    backrefs = resolve_page_notes(
+        book_id="pdf-backref-test",
+        source_sha256="sha1",
+        page_num=2,
+        reflow_blocks=reflow_p2,
+        pages_doc=pages_doc,
+        toc=toc,
+    )
+    assert [(b.label, b.raw_marker, b.source, b.target_page, b.block_id, b.body_marker) for b in backrefs] == [
+        ("1", "1", "endnote_backref", 1, "p2-n1", "〔1〕"),
+        ("5", "5", "endnote_backref", 1, "p2-n5", "〔5〕"),
+    ]
+    assert "时间样式" in backrefs[0].text

@@ -1,4 +1,5 @@
-import { memo, type Ref, useImperativeHandle, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CornerUpLeft } from "lucide-react";
+import { memo, type Ref, useCallback, useImperativeHandle, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   GlobalWorkerOptions,
   TextLayer,
@@ -9,6 +10,7 @@ import {
 import "pdfjs-dist/web/pdf_viewer.css";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { paintPage, type PageTone } from "./pageTone";
+import { anchorNotePopover, InlineNotePopover, type InlineNoteAnchor } from "./InlineNotePopover";
 import { StudyTools, type StudyHandle } from "./StudyTools";
 import { QuickDefinition } from "./Dictionary";
 import { OcrLayer, selectedOcrRows } from "./OcrLayer";
@@ -20,12 +22,31 @@ import type { DocSlot, HighlightItem, SelectionContext } from "../../types/bookp
 
 GlobalWorkerOptions.workerSrc = pdfWorker;
 
+interface AnchorRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 interface PopoverState {
   x: number;
   y: number;
   below: boolean;
   width: number;
+  anchorRect: AnchorRect;
   selection: SelectionContext;
+}
+
+type InlineNoteState =
+  | { mode: "create"; anchor: InlineNoteAnchor; selection: SelectionContext }
+  | { mode: "inspect"; anchor: InlineNoteAnchor; highlight: HighlightItem };
+
+interface HighlightToastState {
+  highlight: HighlightItem;
+  x: number;
+  y: number;
+  below: boolean;
 }
 
 interface PdfPageCanvasProps {
@@ -46,6 +67,7 @@ interface PdfPageCanvasProps {
   pulseWholePage: boolean;
   onReportVisible: (pageNum: number, ratio: number) => void;
   onTextSelected: (popover: PopoverState) => void;
+  onInspectHighlight: (hl: HighlightItem, rect: DOMRect) => void;
 }
 
 // PDF widths are in points. Bound the automatic mode only; manual zoom goes to 240%.
@@ -70,6 +92,7 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
   pulseWholePage,
   onReportVisible,
   onTextSelected,
+  onInspectHighlight,
 }: PdfPageCanvasProps) {
   const { record } = usePageOcr(isVisibleWindow ? scanBook : null, pageNum);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -243,6 +266,12 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
       x: Math.max(pane.left + width/2 + 6, Math.min(pane.right - width/2 - 6, first.left + first.width / 2)),
       below, width,
       y,
+      anchorRect: {
+        left: first.left,
+        top: first.top,
+        width: Math.max(24, first.width),
+        height: Math.max(16, last.bottom - first.top),
+      },
       selection: {
         doc_slot: "primary",
         page_num: pageNum,
@@ -253,11 +282,36 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
     });
   };
 
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!highlights.length || !wrapperRef.current) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+    if (e.target instanceof Element && e.target.closest("button")) return;
+    const rect = wrapperRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    const hit = highlights.find((hl) =>
+      hl.rects.some(
+        (r) =>
+          nx >= r[0] - 0.005 &&
+          nx <= r[2] + 0.005 &&
+          ny >= r[1] - 0.005 &&
+          ny <= r[3] + 0.005
+      )
+    );
+    if (hit) {
+      e.stopPropagation();
+      onInspectHighlight(hit, new DOMRect(e.clientX - 12, e.clientY - 12, 24, 24));
+    }
+  };
+
   return (
     <div
       ref={wrapperRef}
       data-page-num={pageNum}
       onMouseUp={handleMouseUp}
+      onClick={handleClick}
       className={`scholium-pdf-page relative mx-auto mb-9 border select-text ${
         pulseWholePage ? "scholium-jump-pulse" : ""
       }`}
@@ -290,28 +344,61 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
 
       {/* 持久用户高亮叠加层 */}
       <div className="pointer-events-none absolute inset-0">
-        {highlights.map((hl) =>
-          hl.rects.map((r, idx) => (
-            <div
-              key={`${hl.highlight_id}-${idx}`}
-              data-highlight-id={hl.highlight_id}
-              className="absolute"
-              style={{
-                left: `${r[0] * 100}%`,
-                top: `${r[1] * 100}%`,
-                width: `${Math.max(0.01, r[2] - r[0]) * 100}%`,
-                height: `${Math.max(0.01, r[3] - r[1]) * 100}%`,
-                backgroundColor:
-                  hl.color === "vermilion"
-                    ? "rgba(158, 62, 45, 0.22)"
-                    : hl.color === "slate"
-                    ? "rgba(67, 86, 109, 0.22)"
-                    : "rgba(150, 111, 45, 0.24)",
-                borderBottom: "1px solid var(--accent-gold)",
-              }}
-            />
-          ))
-        )}
+        {highlights.map((hl) => {
+          const hasNote = Boolean(hl.note?.trim() || hl.study?.translation?.trim());
+          const borderColor =
+            hl.color === "vermilion"
+              ? "var(--accent-vermilion)"
+              : hl.color === "slate"
+              ? "var(--accent-slate)"
+              : "var(--accent-gold)";
+          const lastRect = hl.rects.at(-1);
+          return (
+            <div key={hl.highlight_id}>
+              {hl.rects.map((r, idx) => (
+                <div
+                  key={`${hl.highlight_id}-${idx}`}
+                  data-highlight-id={hl.highlight_id}
+                  data-has-note={hasNote ? "true" : undefined}
+                  className="absolute"
+                  style={{
+                    left: `${r[0] * 100}%`,
+                    top: `${r[1] * 100}%`,
+                    width: `${Math.max(0.01, r[2] - r[0]) * 100}%`,
+                    height: `${Math.max(0.01, r[3] - r[1]) * 100}%`,
+                    backgroundColor:
+                      hl.color === "vermilion"
+                        ? "rgba(158, 62, 45, 0.22)"
+                        : hl.color === "slate"
+                        ? "rgba(67, 86, 109, 0.22)"
+                        : "rgba(150, 111, 45, 0.24)",
+                    borderBottom: hasNote ? `2px solid ${borderColor}` : `1px solid ${borderColor}`,
+                  }}
+                />
+              ))}
+              {hasNote && lastRect ? (
+                <button
+                  type="button"
+                  aria-label="查看高亮批注"
+                  title={hl.note ? hl.note.slice(0, 60) : "查看高亮批注"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onInspectHighlight(hl, e.currentTarget.getBoundingClientRect());
+                  }}
+                  className="pointer-events-auto absolute w-3.5 h-3.5 rounded-full flex items-center justify-center text-[8px] cursor-pointer shadow-xs"
+                  style={{
+                    left: `min(calc(100% - 14px), ${lastRect[2] * 100}%)`,
+                    top: `max(0px, calc(${lastRect[1] * 100}% - 6px))`,
+                    backgroundColor: borderColor,
+                    color: "var(--bg-canvas)",
+                  }}
+                >
+                  •
+                </button>
+              ) : null}
+            </div>
+          );
+        })}
 
         {/* 反向跳转定位脉冲框 */}
         {phraseRects?.map(([x, y, right, bottom], i) => (
@@ -368,6 +455,9 @@ export function PdfPane({
     panes,
     highlights,
     pendingJump,
+    jumpReturn,
+    setJumpReturn,
+    jumpToPage,
     setCurrentPage,
     setActiveSelection,
     setDictionaryQuery,
@@ -442,6 +532,35 @@ export function PdfPane({
   // first page here can overwrite the saved location during a slow fetch.
   const [visibleMap, setVisibleMap] = useState<Record<number, number>>({});
   const [popover, setPopover] = useState<PopoverState | null>(null);
+  const [inlineNote, setInlineNote] = useState<InlineNoteState | null>(null);
+  const [inlineNoteDirty, setInlineNoteDirty] = useState(false);
+  const [highlightToast, setHighlightToast] = useState<HighlightToastState | null>(null);
+
+  const activeInlineNote = useMemo(() => {
+    if (!inlineNote) return null;
+    if (inlineNote.mode === "create") return inlineNote;
+    const latest = highlights.find((h) => h.highlight_id === inlineNote.highlight.highlight_id);
+    return latest ? { ...inlineNote, highlight: latest } : null;
+  }, [inlineNote, highlights]);
+
+  useEffect(() => {
+    if (!highlightToast) return;
+    const timer = window.setTimeout(() => setHighlightToast(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [highlightToast]);
+
+  const handleInspectHighlight = useCallback((hl: HighlightItem, rect: DOMRect) => {
+    setPopover(null);
+    setHighlightToast(null);
+    setInlineNote((cur) => {
+      if (cur?.mode === "inspect" && cur.highlight.highlight_id === hl.highlight_id) return null;
+      return {
+        mode: "inspect",
+        highlight: hl,
+        anchor: anchorNotePopover(rect),
+      };
+    });
+  }, []);
   useEffect(() => {
     if (!popover) return;
     const close = () => setPopover(null);
@@ -662,7 +781,8 @@ export function PdfPane({
 
   const handleSaveHighlight = async () => {
     if (!popover) return;
-    await api.addHighlight(bookId, {
+    const savedAnchor = popover.anchorRect;
+    const created = await api.addHighlight(bookId, {
       doc_slot: slot,
       page_num: popover.selection.page_num,
       text: popover.selection.selected_text,
@@ -671,6 +791,24 @@ export function PdfPane({
       color: "gold",
     });
     await refreshHighlights(bookId);
+    const box = anchorNotePopover(
+      new DOMRect(savedAnchor.left, savedAnchor.top, savedAnchor.width, savedAnchor.height),
+      60
+    );
+    setPopover(null);
+    window.getSelection()?.removeAllRanges();
+    setHighlightToast({ highlight: created, x: box.x, y: box.y, below: box.below });
+  };
+
+  const openInlineCreate = () => {
+    if (!popover) return;
+    const r = popover.anchorRect;
+    setHighlightToast(null);
+    setInlineNote({
+      mode: "create",
+      selection: popover.selection,
+      anchor: anchorNotePopover(new DOMRect(r.left, r.top, r.width, r.height)),
+    });
     setPopover(null);
     window.getSelection()?.removeAllRanges();
   };
@@ -697,6 +835,49 @@ export function PdfPane({
     <>
     <StudyTools control={study} pdf={pdfDoc} page={paneState.currentPage}
       connect={()=>{onShowSidebar?.();useReaderStore.getState().requestConnection();}}/>
+    {jumpReturn && paneState.currentPage !== jumpReturn.fromPage ? (
+      <div
+        data-return-origin-bar="true"
+        role="group"
+        aria-label="返回原正文"
+        className="flex shrink-0 items-center justify-center gap-3 border-b px-3 py-1.5 text-xs whitespace-nowrap"
+        style={{
+          borderColor: "var(--border-hairline)",
+          backgroundColor: "var(--bg-elevated)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            const origin = jumpReturn;
+            setJumpReturn(null);
+            jumpToPage(
+              origin.fromPage,
+              null,
+              slot,
+              origin.rawMarker ? { phrase: origin.rawMarker, search: true } : undefined
+            );
+          }}
+          className="inline-flex items-center gap-1.5 cursor-pointer font-medium hover:underline"
+          style={{ color: "var(--accent-vermilion)" }}
+        >
+          <CornerUpLeft size={12} />
+          <span>
+            返回正文 p.{jumpReturn.fromPage}
+            {jumpReturn.label ? ` · 注 ${jumpReturn.label}` : ""}
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-label="关闭返回提示"
+          onClick={() => setJumpReturn(null)}
+          className="cursor-pointer p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        >
+          ×
+        </button>
+      </div>
+    ) : null}
     {jump && failure && (
       <div role="status" className="flex shrink-0 items-center justify-center gap-2 border-b px-2 py-1 text-xs"
         style={{ background: "var(--bg-elevated)", color: "var(--accent-vermilion)", borderColor: "currentColor" }}>
@@ -730,6 +911,8 @@ export function PdfPane({
       ref={containerRef}
       onScroll={() => {
         if (popover) setPopover(null);
+        if (highlightToast) setHighlightToast(null);
+        if (inlineNote?.mode === "inspect" && !inlineNoteDirty) setInlineNote(null);
       }}
       className="relative min-h-0 flex-1 overflow-auto overscroll-contain px-4 py-4"
     >
@@ -780,6 +963,7 @@ export function PdfPane({
             )}
             onReportVisible={handleReportVisible}
             onTextSelected={setPopover}
+            onInspectHighlight={handleInspectHighlight}
           />
         ))
       )}
@@ -800,7 +984,7 @@ export function PdfPane({
           </button>
           <span className="opacity-30">|</span>
           <button type="button" onClick={()=>studySelection("选段翻译")} className="px-1 py-1 text-xs cursor-pointer">翻译</button>
-          <button type="button" onClick={()=>studySelection("记录想法")} className="px-1 py-1 text-xs cursor-pointer">笔记</button>
+          <button type="button" onClick={openInlineCreate} className="px-1 py-1 text-xs cursor-pointer">笔记</button>
           {popover.selection.ocr_revision && <span className="text-[10px]">OCR 转写</span>}<button
             type="button"
             onClick={handleSearchTerm}
@@ -819,6 +1003,78 @@ export function PdfPane({
           </div>
           <QuickDefinition text={popover.selection.selected_text} expand={handleSearchTerm}/>
         </div>
+      ) : null}
+
+      {/* 高亮保存后轻提示 */}
+      {highlightToast ? (
+        <div
+          data-highlight-toast="true"
+          role="status"
+          className={
+            "fixed z-50 -translate-x-1/2 rounded-[2px] border px-2.5 py-1 shadow-sm text-xs flex items-center gap-2 whitespace-nowrap " +
+            (highlightToast.below ? "" : "-translate-y-full")
+          }
+          style={{
+            left: highlightToast.x,
+            top: highlightToast.y,
+            borderColor: "var(--accent-gold)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <span>已高亮</span>
+          <button
+            type="button"
+            onClick={() => {
+              const targetHl =
+                highlights.find((h) => h.highlight_id === highlightToast.highlight.highlight_id) ??
+                highlightToast.highlight;
+              const box = anchorNotePopover(
+                new DOMRect(highlightToast.x - 40, highlightToast.y - 10, 80, 20)
+              );
+              setHighlightToast(null);
+              setInlineNote({
+                mode: "inspect",
+                highlight: targetHl,
+                anchor: box,
+              });
+            }}
+            className="underline cursor-pointer"
+            style={{ color: "var(--accent-gold)" }}
+          >
+            补写笔记
+          </button>
+        </div>
+      ) : null}
+
+      {/* 原地轻量批注 / 高亮回看编辑气泡 */}
+      {activeInlineNote ? (
+        activeInlineNote.mode === "create" ? (
+          <InlineNotePopover
+            key={`create-${activeInlineNote.selection.page_num}-${activeInlineNote.selection.selected_text.slice(0, 24)}`}
+            mode="create"
+            bookId={bookId}
+            anchor={activeInlineNote.anchor}
+            selection={activeInlineNote.selection}
+            onClose={() => setInlineNote(null)}
+            onDirtyChange={setInlineNoteDirty}
+            onExpandToModal={(draft) => {
+              const sel = activeInlineNote.selection;
+              setInlineNote(null);
+              study.current?.("记录想法", sel, draft);
+            }}
+          />
+        ) : (
+          <InlineNotePopover
+            key={`inspect-${activeInlineNote.highlight.highlight_id}`}
+            mode="inspect"
+            bookId={bookId}
+            anchor={activeInlineNote.anchor}
+            highlight={activeInlineNote.highlight}
+            onClose={() => setInlineNote(null)}
+            onDirtyChange={setInlineNoteDirty}
+          />
+        )
       ) : null}
     </div>
     </>
