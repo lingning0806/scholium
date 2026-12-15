@@ -10,6 +10,7 @@ import type {
   ReflowPage,
   SelectionContext,
 } from "../../types/bookpack";
+import { watchOcrRevisions } from "./usePageOcr";
 import { QuickDefinition } from "./Dictionary";
 import { StudyTools, type StudyHandle } from "./StudyTools";
 
@@ -53,38 +54,53 @@ function findNormalizedSpan(text: string, needle: string): [number, number] | nu
   return [start, end];
 }
 
-function resolvePageCitationPhrase(
-  blocks: ReflowBlock[],
-  citation?: CitationTarget
-): string | null {
-  if (!citation?.phrase) return null;
-  const candidates = [citation.phrase, ...(citation.altPhrases ?? [])];
-  for (const raw of candidates) {
-    const cand = raw.trim();
-    if (cand.length < 2) continue;
-    if (blocks.some((b) => findNormalizedSpan(b.text, cand) !== null)) {
-      return cand;
+// Work only with book text. Page furniture and marker labels have no offsets.
+function pageMarks(page: ReflowPage, highlights: HighlightItem[], citation?: CitationTarget) {
+  const byBlock = new Map<string, TextSpanMark[]>();
+  if (!citation && !highlights.length) return byBlock;
+  const blocks = [...page.blocks.filter(b => b.kind !== "footnote"), ...page.blocks.filter(b => b.kind === "footnote")];
+  const text = blocks.map(b => b.text).join("\n");
+  function add(needle: string, kind: TextSpanMark["kind"], rects?: number[][]) {
+    // Prefer the exact block(s) selected in reflow when a phrase repeats.
+    // PDF selections use finer rectangles, so retain the text fallback.
+    const first = rects?.[0];
+    const index = first?.length === 4 ? blocks.findIndex(b => b.bbox.every((v, i) => v === first[i])) : -1;
+    let match: [number, number] | null = null;
+    if (index >= 0 && rects) {
+      const local = findNormalizedSpan(blocks.slice(index, index + rects.length).map(b => b.text).join("\n"), needle);
+      if (local) {
+        const base = blocks.slice(0, index).reduce((n, b) => n + b.text.length + 1, 0);
+        match = [base + local[0], base + local[1]];
+      }
+    }
+    match ??= findNormalizedSpan(text, needle);
+    if (!match) return false;
+    let offset = 0;
+    for (const block of blocks) {
+      if (offset >= match[1]) break;
+      const start = Math.max(0, match[0] - offset);
+      const end = Math.min(block.text.length, match[1] - offset);
+      if (start < end) {
+        const marks = byBlock.get(block.block_id) ?? [];
+        marks.push({ start, end, kind });
+        byBlock.set(block.block_id, marks);
+      }
+      offset += block.text.length + 1;
+    }
+    return true;
+  }
+  if (citation && !citation.unverified && (!citation.ocrRevision || citation.ocrRevision === page.ocr_revision)) {
+    for (const candidate of [citation.phrase, ...(citation.altPhrases ?? [])]) {
+      if (add(candidate, "citation")) break;
     }
   }
-  return citation.phrase;
+  for (const h of highlights) {
+    if (h.text && (!h.ocr_revision || h.ocr_revision === page.ocr_revision)) add(h.text, "highlight", h.rects);
+  }
+  return byBlock;
 }
 
-function renderMarkedText(
-  text: string,
-  citationPhrase: string | null,
-  pageHighlights: HighlightItem[],
-  citationNonce = 0
-): React.ReactNode {
-  const spans: TextSpanMark[] = [];
-  if (citationPhrase) {
-    const span = findNormalizedSpan(text, citationPhrase);
-    if (span) spans.push({ start: span[0], end: span[1], kind: "citation" });
-  }
-  for (const h of pageHighlights) {
-    if (!h.text) continue;
-    const span = findNormalizedSpan(text, h.text);
-    if (span) spans.push({ start: span[0], end: span[1], kind: "highlight" });
-  }
+function renderMarkedText(text: string, spans: TextSpanMark[] = [], citationNonce = 0): React.ReactNode {
   if (!spans.length) return text;
 
   // Keep highest-priority non-overlapping spans (citation wins over saved highlight).
@@ -143,21 +159,16 @@ export function ReflowPane({
   dockLeft?: boolean;
   onSwitchToPdf: (pageNum: number) => void;
 }) {
-  const {
-    manifest,
-    panes,
-    highlights,
-    pendingJump,
-    setCurrentPage,
-    setActiveSelection,
-    setRightCollapsed,
-    setActiveRightTab,
-    setDictionaryQuery,
-    refreshHighlights,
-  } = useReaderStore();
+  const manifest = useReaderStore(s => s.manifest);
+  const panes = useReaderStore(s => s.panes);
+  const highlights = useReaderStore(s => s.highlights);
+  const pendingJump = useReaderStore(s => s.pendingJump);
+  const { setCurrentPage, setActiveSelection, setRightCollapsed, setActiveRightTab,
+    setDictionaryQuery, refreshHighlights } = useReaderStore.getState();
 
   const paneState = panes[slot] ?? panes.primary;
-  const pageCount = manifest?.primary_doc.page_count ?? 1;
+  const doc = slot === "primary" ? manifest?.primary_doc : manifest?.companion_doc;
+  const pageCount = doc?.page_count ?? 1;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cacheRef = useRef<Map<number, ReflowPage>>(new Map());
   const visibleRef = useRef<Record<number, number>>({});
@@ -170,28 +181,54 @@ export function ReflowPane({
     Math.min(pageCount, initialCenter + 8),
   ]);
   const [pages, setPages] = useState<ReflowPage[]>([]);
+  const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [popover, setPopover] = useState<PopoverState | null>(null);
   const [dismissedNonce, setDismissedNonce] = useState<number>(0);
 
-  const activeJump = pendingJump?.docSlot === slot ? pendingJump : null;
+  // A prior PDF jump may predate manual scrolling before the mode switch.
+  const staleOpeningNonce = useRef(pendingJump?.pageNum !== initialCenter ? pendingJump?.nonce : undefined);
+  const activeJump = pendingJump?.docSlot === slot && pendingJump.nonce !== staleOpeningNonce.current
+    ? pendingJump : null;
   const citationBannerVisible =
     Boolean(activeJump?.citation?.phrase) && dismissedNonce !== activeJump?.nonce;
+
+  const handledJumpRef = useRef<number>(0);
+  const mountedAnchorRef = useRef(false);
 
   // Reset cache cleanly on book switch.
   useEffect(() => {
     cacheRef.current = new Map();
     visibleRef.current = {};
+    setPages([]);
     setPopover(null);
     setLoadError(null);
+    prependAnchorRef.current = null;
+    mountedAnchorRef.current = false;
+    handledJumpRef.current = 0;
     const cur = useReaderStore.getState().panes[slot]?.currentPage || 1;
-    setWindowRange([Math.max(1, cur - 2), Math.min(pageCount, cur + 8)]);
+    const start = Math.max(1, cur - 2);
+    const end = Math.min(pageCount, cur + 8);
+    setWindowRange(range => range[0] === start && range[1] === end ? range : [start, end]);
   }, [bookId, slot, pageCount]);
+
+  // The next page also depends on the corrected page's sentence ending.
+  useEffect(() => watchOcrRevisions((book, page) => {
+    if (book !== bookId || slot !== "primary") return;
+    cacheRef.current.delete(page);
+    cacheRef.current.delete(page + 1);
+    if (page <= windowRange[1] && page + 1 >= windowRange[0]) {
+      setPopover(null);
+      setRevision(value => value + 1);
+    }
+  }), [bookId, slot, windowRange]);
 
   // Fetch missing pages inside windowRange and materialize ordered slice.
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const [start, end] = windowRange;
     const clampedStart = Math.max(1, Math.min(start, pageCount));
     const clampedEnd = Math.min(pageCount, Math.max(clampedStart, end));
@@ -202,6 +239,10 @@ export function ReflowPane({
         const hit = cacheRef.current.get(p);
         if (hit) list.push(hit);
       }
+      // Far jumps discard the old range. Keep only pages still rendered.
+      for (const n of cacheRef.current.keys()) {
+        if (n < clampedStart || n > clampedEnd) cacheRef.current.delete(n);
+      }
       setPages(list);
     };
 
@@ -210,6 +251,8 @@ export function ReflowPane({
       if (!cacheRef.current.has(p)) missing.push(p);
     }
     if (!missing.length) {
+      setLoading(false);
+      setLoadError(null);
       materialize();
       return;
     }
@@ -218,36 +261,36 @@ export function ReflowPane({
     setLoadError(null);
 
     const fetchBatches = async () => {
-      let cur = missing[0];
-      const maxMissing = missing[missing.length - 1];
-      while (cur <= maxMissing) {
-        const batchEnd = Math.min(maxMissing, cur + 29);
-        const fetched = await api.getReflowPages(bookId, cur, batchEnd, slot);
-        if (cancelled) return;
+      for (let i = 0; i < missing.length;) {
+        const cur = missing[i++];
+        let batchEnd = cur;
+        while (missing[i] === batchEnd + 1 && batchEnd - cur < 29) batchEnd = missing[i++];
+        const fetched = await api.getReflowPages(bookId, cur, batchEnd, slot, controller.signal);
+        if (controller.signal.aborted) return;
         for (const pg of fetched) {
           cacheRef.current.set(pg.page_num, pg);
         }
-        cur = batchEnd + 1;
       }
-      if (!cancelled) {
+      if (!controller.signal.aborted) {
         materialize();
       }
     };
 
     void fetchBatches()
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
+          prependAnchorRef.current = null;
           setLoadError(err instanceof Error ? err.message : "重排内容加载失败");
         }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [bookId, slot, windowRange, pageCount]);
+  }, [bookId, slot, windowRange, pageCount, revision]);
 
   // Keep scroll steady when prepending earlier pages.
   useLayoutEffect(() => {
@@ -262,24 +305,27 @@ export function ReflowPane({
   }, [pages]);
 
   // Handle jumps from TOC, page box, search, or prelude citations.
-  const handledJumpRef = useRef<number>(0);
   useEffect(() => {
-    if (!activeJump) return;
+    if (!activeJump || handledJumpRef.current === activeJump.nonce) return;
     const target = Math.max(1, Math.min(pageCount, activeJump.pageNum));
     const [wStart, wEnd] = windowRange;
-    if (target < wStart || target > wEnd) {
+    if (target < wStart || target > wEnd ||
+        (activeJump.citation?.segments && target === wEnd && wEnd < pageCount)) {
+      prependAnchorRef.current = null;
       suppressObserverUntil.current = Date.now() + 600;
       setWindowRange([Math.max(1, target - 2), Math.min(pageCount, target + 8)]);
       return;
     }
-    if (handledJumpRef.current === activeJump.nonce) return;
 
     const container = containerRef.current;
     if (!container) return;
     const section = container.querySelector<HTMLElement>(`[data-reflow-page="${target}"]`);
     if (!section) return;
+    if (activeJump.citation?.segments && target < pageCount &&
+        !container.querySelector(`[data-reflow-page="${target + 1}"]`)) return;
 
     handledJumpRef.current = activeJump.nonce;
+    mountedAnchorRef.current = true;
     suppressObserverUntil.current = Date.now() + 500;
     const mark = section.querySelector<HTMLElement>('[data-reflow-citation="true"]');
     const anchorEl = mark ?? section;
@@ -292,7 +338,6 @@ export function ReflowPane({
   }, [activeJump, pages, windowRange, pageCount]);
 
   // Scroll to currentPage on initial switch into reflow mode.
-  const mountedAnchorRef = useRef(false);
   useEffect(() => {
     if (mountedAnchorRef.current || !pages.length || activeJump) return;
     const container = containerRef.current;
@@ -349,6 +394,28 @@ export function ReflowPane({
     return map;
   }, [highlights, slot]);
 
+  // A cross-page citation is valid only if both supplied segments match.
+  const citations = useMemo(() => {
+    const matches = new Map<number, CitationTarget>();
+    if (!citationBannerVisible || !activeJump?.citation) return matches;
+    const { citation, pageNum } = activeJump;
+    if (citation.unverified) return matches;
+    if (!citation.segments) {
+      matches.set(pageNum, citation);
+      return matches;
+    }
+    for (const [i, phrase] of citation.segments.entries()) {
+      const pg = pages.find(page => page.page_num === pageNum + i);
+      if (!pg || pg.source !== "native" ||
+          !findNormalizedSpan(pg.blocks.map(b => b.text).join("\n"), phrase)) {
+        matches.clear();
+        break;
+      }
+      matches.set(pg.page_num, { phrase });
+    }
+    return matches;
+  }, [activeJump, citationBannerVisible, pages]);
+
   const loadEarlier = useCallback(() => {
     if (windowRange[0] <= 1 || loading) return;
     if (containerRef.current) {
@@ -362,9 +429,12 @@ export function ReflowPane({
     setWindowRange(([s, e]) => [s, Math.min(pageCount, e + 10)]);
   }, [windowRange, pageCount, loading]);
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (event: React.MouseEvent) => {
+    if ((event.target as Element).closest("[data-selection-tools]")) return;
+    setSaveError("");
+    setPopover(null);
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !containerRef.current) return;
+    if (!sel || sel.isCollapsed || !sel.rangeCount || !containerRef.current) return;
     const txt = sel.toString().trim();
     if (txt.length < 2) return;
 
@@ -378,16 +448,10 @@ export function ReflowPane({
     const pgNum = Number(pageEl.dataset.reflowPage);
     if (!pgNum) return;
 
-    const blockEl = el.closest<HTMLElement>("[data-block-bbox]");
-    let rects: number[][] = [[0.1, 0.15, 0.9, 0.35]];
-    if (blockEl?.dataset.blockBbox) {
-      try {
-        const parsed = JSON.parse(blockEl.dataset.blockBbox) as number[];
-        if (Array.isArray(parsed) && parsed.length === 4) rects = [parsed];
-      } catch {
-        // Keep safe fallback bbox
-      }
-    }
+    const rects = Array.from(pageEl.querySelectorAll<HTMLElement>("[data-block-bbox]"))
+      .filter(block => range.intersectsNode(block))
+      .map(block => JSON.parse(block.dataset.blockBbox!) as number[]);
+    if (!rects.length) return;
     const ocrRevision = pageEl.dataset.ocrRevision || undefined;
 
     const rawRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
@@ -426,7 +490,8 @@ export function ReflowPane({
   };
 
   const handleSaveHighlight = async () => {
-    if (!popover) return;
+    if (!popover || saving) return;
+    setSaving(true);
     try {
       await api.addHighlight(bookId, {
         doc_slot: popover.selection.doc_slot,
@@ -438,7 +503,15 @@ export function ReflowPane({
         color: "gold",
       });
       await refreshHighlights(bookId);
+    } catch (error) {
+      if (useReaderStore.getState().activeBookId === bookId) {
+        setSaveError(error instanceof Error ? error.message : "高亮保存失败");
+      }
+      return;
     } finally {
+      setSaving(false);
+    }
+    if (useReaderStore.getState().activeBookId === bookId) {
       setPopover(null);
       window.getSelection()?.removeAllRanges();
     }
@@ -509,7 +582,8 @@ export function ReflowPane({
         }}
         onMouseUp={handleMouseUp}
         className="relative min-h-0 flex-1 overflow-auto px-3 py-4"
-        style={{ backgroundColor: "var(--reader-desk)" }}
+        aria-busy={loading}
+        style={{ backgroundColor: "var(--reader-desk)", overflowAnchor: "none" }}
       >
         <div className="reflow-sheet space-y-6" data-dock={dockLeft ? "left" : "center"}>
           {windowRange[0] > 1 && (
@@ -542,7 +616,8 @@ export function ReflowPane({
               <p className="font-semibold" style={{ color: "var(--accent-vermilion)" }}>
                 重排加载失败
               </p>
-              <p>{loadError}</p>
+              <p role="alert">{loadError}</p>
+              <button type="button" className="underline" onClick={() => setRevision(v => v + 1)}>重试</button>
             </div>
           ) : pages.length === 0 && loading ? (
             <div className="py-16 text-center font-index text-xs" style={{ color: "var(--text-muted)" }}>
@@ -551,20 +626,25 @@ export function ReflowPane({
           ) : (
             <div className="reflow-prose space-y-8">
               {pages.map((pg) => {
-                const pgCitation =
-                  activeJump && activeJump.pageNum === pg.page_num
-                    ? resolvePageCitationPhrase(pg.blocks, activeJump.citation)
-                    : null;
-                const pgHighlights = highlightsByPage[pg.page_num] ?? [];
+                const citation = citations.get(pg.page_num);
+                const marks = pageMarks(pg, highlightsByPage[pg.page_num] ?? [], citation);
                 const bodyBlocks = pg.blocks.filter((b) => b.kind !== "footnote");
                 const footnotes = pg.blocks.filter((b) => b.kind === "footnote");
 
                 const renderBlock = (blk: ReflowBlock) => {
-                  const content = renderMarkedText(
-                    blk.text,
-                    pgCitation,
-                    pgHighlights,
-                    pgCitation ? activeJump?.nonce ?? 0 : 0
+                  const label = blk.margin_markers?.join(" · ");
+                  const content = (
+                    <>
+                      {label && (
+                        <span
+                          className="reflow-margin select-none"
+                          role="note"
+                          aria-label={`原书边码 ${label}`}
+                          data-margin-markers={label}
+                        />
+                      )}
+                      {renderMarkedText(blk.text, marks.get(blk.block_id), activeJump?.nonce)}
+                    </>
                   );
                   const commonProps = {
                     "data-block-id": blk.block_id,
@@ -759,12 +839,14 @@ export function ReflowPane({
               <span className="opacity-30">|</span>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => void handleSaveHighlight()}
                 className="px-2 py-0.5 text-xs hover:opacity-80 cursor-pointer"
               >
                 高亮保存
               </button>
             </div>
+            {saveError && <span role="alert" className="bg-[var(--bg-elevated)]">{saveError}</span>}
             <QuickDefinition
               text={popover.selection.selected_text}
               expand={handleSearchTerm}

@@ -7,7 +7,16 @@ type Snapshot = { key: string; record?: PageOcr | null; failed?: boolean };
 type Watcher = (state: Snapshot) => void;
 const pages = new Map<string, { state: Snapshot; watchers: Set<Watcher> }>();
 
+type RevisionWatcher = (book: string, page: number) => void;
+const revisionWatchers = new Set<RevisionWatcher>();
+
+export function watchOcrRevisions(watcher: RevisionWatcher) {
+  revisionWatchers.add(watcher);
+  return () => { revisionWatchers.delete(watcher); };
+}
+
 export function publishOcr(book: string, record: PageOcr) {
+  revisionWatchers.forEach(update => update(book, record.page_num));
   const key = book + "/" + record.page_num;
   const entry = pages.get(key);
   if (!entry) return;

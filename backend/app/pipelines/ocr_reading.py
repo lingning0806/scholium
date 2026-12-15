@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 
 from app.citation_text import fold_text
+from app.ingest.reflow import matches_reflow_selection
 from app.llm.base import StreamChunk
 from app.pipelines.page_ocr import PageOcr
 from app.pipelines.verifier import verify_qa_citations
@@ -24,7 +25,8 @@ def transcript(record: PageOcr, count: int) -> PagesDocument:
 
 def selection_matches(pages: PagesDocument, text: str) -> bool:
     needle = fold_text(text)
-    return bool(needle and needle in fold_text(pages.pages[0].text))
+    page = pages.pages[0]
+    return bool(needle) and (needle in fold_text(page.text) or matches_reflow_selection(page, needle))
 
 
 def ocr_labels(text: str) -> str:

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { useReaderStore } from "../../store/readerStore";
 
 interface ConnectorGeometry {
+  nonce: number;
   width: number;
   height: number;
   path: string;
@@ -156,7 +157,7 @@ export function CitationConnector({
   const measure = useCallback(() => {
     const root = containerRef.current;
     const srcEl = activeJump?.sourceEl;
-    if (!root || !srcEl || !srcEl.isConnected) {
+    if (!root || !srcEl || !root.contains(srcEl)) {
       clearLinkedAttr();
       setGeom(null);
       return;
@@ -181,8 +182,10 @@ export function CitationConnector({
     // Ensure source pill sits inside its scrollable sidebar viewport.
     const srcScroll = findScrollContainer(srcEl, root);
     const srcViewport = srcScroll ? srcScroll.getBoundingClientRect() : rootRect;
+    const srcCenterX = srcRect.left + srcRect.width / 2;
     const srcCenterY = srcRect.top + srcRect.height / 2;
-    if (srcCenterY < srcViewport.top + 4 || srcCenterY > srcViewport.bottom - 4) {
+    if (srcCenterY < srcViewport.top + 4 || srcCenterY > srcViewport.bottom - 4 ||
+        srcCenterX < srcViewport.left || srcCenterX > srcViewport.right) {
       clearLinkedAttr();
       setGeom(null);
       return;
@@ -218,21 +221,15 @@ export function CitationConnector({
       return;
     }
 
-    const dstRect = dstEl.getBoundingClientRect();
-    if (dstRect.width <= 0 || dstRect.height <= 0) {
-      clearLinkedAttr();
-      setGeom(null);
-      return;
-    }
-
-    // Ensure target falls within visible <main> viewport (allow banner margin at top).
-    const dstCenterY = dstRect.top + dstRect.height / 2;
-    if (dstRect.bottom < mainRect.top + 10 || dstRect.top > mainRect.bottom - 10) {
-      clearLinkedAttr();
-      setGeom(null);
-      return;
-    }
-    if (dstCenterY < mainRect.top - 12 || dstCenterY > mainRect.bottom + 12) {
+    // A wrapped mark's bounding box includes whitespace and sometimes lies
+    // under the citation strip. Anchor to a visible text fragment instead.
+    const viewport = findScrollContainer(dstEl, mainEl)?.getBoundingClientRect() ?? mainRect;
+    const dstRect = Array.from(dstEl.getClientRects()).find(rect =>
+      rect.width > 0 && rect.height > 0 &&
+      rect.right > viewport.left && rect.left < viewport.right &&
+      rect.top + rect.height / 2 >= viewport.top && rect.bottom <= viewport.bottom + 2
+    );
+    if (!dstRect) {
       clearLinkedAttr();
       setGeom(null);
       return;
@@ -313,6 +310,7 @@ export function CitationConnector({
 
     const path = buildRoundedOrthoPath(points, 5.5);
     setGeom({
+      nonce: activeJump.nonce,
       width: rootRect.width,
       height: rootRect.height,
       path,
@@ -334,28 +332,29 @@ export function CitationConnector({
       });
     };
 
+    const root = containerRef.current;
+    if (!root || !activeJump) {
+      clearLinkedAttr();
+      setGeom(null);
+      return;
+    }
     schedule();
     // Double-check shortly after jump in case ReflowPane/PdfPane finishes scroll positioning.
     const t1 = window.setTimeout(schedule, 60);
     const t2 = window.setTimeout(schedule, 180);
 
-    const root = containerRef.current;
-    if (!root || !activeJump) {
-      return () => {
-        if (raf) cancelAnimationFrame(raf);
-        window.clearTimeout(t1);
-        window.clearTimeout(t2);
-      };
-    }
-
-    const mainEl = root.querySelector("main");
-    let observer: MutationObserver | null = null;
-    if (mainEl) {
-      observer = new MutationObserver(schedule);
-      observer.observe(mainEl, { childList: true, subtree: true });
-    }
+    const observer = new MutationObserver(records => {
+      // Ignore the connector's own SVG updates.
+      if (records.some(r => !(r.target instanceof SVGElement))) schedule();
+    });
+    observer.observe(root, { childList: true, subtree: true });
     const resizeObserver = new ResizeObserver(schedule);
     resizeObserver.observe(root);
+    const main = root.querySelector("main");
+    if (main) resizeObserver.observe(main);
+    const sheet = main?.querySelector(".reflow-sheet");
+    if (sheet) resizeObserver.observe(sheet);
+    if (activeJump.sourceEl) resizeObserver.observe(activeJump.sourceEl);
 
     root.addEventListener("scroll", schedule, { capture: true, passive: true });
     window.addEventListener("resize", schedule, { passive: true });
@@ -363,7 +362,7 @@ export function CitationConnector({
       if (raf) cancelAnimationFrame(raf);
       window.clearTimeout(t1);
       window.clearTimeout(t2);
-      observer?.disconnect();
+      observer.disconnect();
       resizeObserver.disconnect();
       root.removeEventListener("scroll", schedule, true);
       window.removeEventListener("resize", schedule);
@@ -382,7 +381,7 @@ export function CitationConnector({
 
   useLayoutEffect(() => {
     const pathEl = pathRef.current;
-    if (!pathEl || !activeJump || !geom) return;
+    if (!pathEl || !activeJump || geom?.nonce !== activeJump.nonce) return;
     if (lastAnimatedNonce.current === activeJump.nonce) return;
     lastAnimatedNonce.current = activeJump.nonce;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -397,7 +396,7 @@ export function CitationConnector({
     );
   }, [activeJump, geom]);
 
-  if (!activeJump || !geom) return null;
+  if (!activeJump || geom?.nonce !== activeJump.nonce) return null;
 
   return (
     <svg

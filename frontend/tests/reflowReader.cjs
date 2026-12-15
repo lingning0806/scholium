@@ -42,6 +42,34 @@ async function assertCleanGeometry(page, label) {
   return res;
 }
 
+async function assertMarkers(page) {
+  const result = await page.locator('[data-reflow-page="1"]').evaluate(section => {
+    const labels = [...section.querySelectorAll("[data-margin-markers]")];
+    const range = document.createRange();
+    range.selectNodeContents(section);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const selected = selection.toString();
+    selection.removeAllRanges();
+    const sheet = section.closest(".reflow-sheet");
+    const containers = [section, sheet, sheet.parentElement, ...labels];
+    return {
+      labels: labels.map(el => el.dataset.marginMarkers).join(" "),
+      visible: labels.every(el => getComputedStyle(el, "::before").content.includes(el.dataset.marginMarkers)
+        && getComputedStyle(el).userSelect === "none" && el.getAttribute("aria-label").includes(el.dataset.marginMarkers)),
+      overflow: containers.map(el => el.scrollWidth - el.clientWidth),
+      selected,
+      domText: section.textContent,
+    };
+  });
+  assert.match(result.labels, /原 244.*Axix.*原 114\/115/);
+  assert(result.visible);
+  assert(result.overflow.every(delta => delta <= 0), JSON.stringify(result.overflow));
+  assert.match(result.selected, /Appearance is always successive/);
+  assert.doesNotMatch(result.selected + result.domText, /原 244|Axix|114\/115/);
+}
+
 async function run() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
@@ -82,6 +110,8 @@ async function run() {
     assert(reflowCheck.p.includes("first line flows naturally into the second line"), reflowCheck.p);
     assert(reflowCheck.bq.includes("Appearance is always successive"), reflowCheck.bq);
     assert.equal(reflowCheck.hasFooterNum, false);
+
+    await assertMarkers(page);
 
     // 1b. Verify 本章导读 dock spacing, citation connector, and contrast on blockquote
     await mouseClick(page, page.getByRole("tab", { name: "本章导读" }));
@@ -127,6 +157,8 @@ async function run() {
     assert.equal(linkMetrics.linked, "true");
     assert(linkMetrics.d.length > 10, "connector path empty");
     assert(linkMetrics.pathLeft < linkMetrics.asideRight && linkMetrics.pathRight >= linkMetrics.markLeft);
+    assert(linkMetrics.markLeft > 0, "citation mark missing in blockquote");
+    assert(linkMetrics.markBg.length > 0 && linkMetrics.markInk.length > 0, "citation mark styles missing");
     assert.notEqual(linkMetrics.markBg, linkMetrics.bqBg, "citation highlight must contrast against blockquote");
     assert.notEqual(linkMetrics.markInk, linkMetrics.bqInk, "citation text must sharpen over blockquote ink");
 
@@ -269,6 +301,7 @@ async function run() {
     await mouseClick(page, page.getByRole("button", { name: "切换日夜主题" }));
     const darkGeo = await assertCleanGeometry(page, "reflow-dark-975x514");
     assert.equal(darkGeo.theme, "dark");
+    await assertMarkers(page);
     await page.screenshot({ path: path.join(shotsDir, "reflow-compact-dark.png"), scale: "css" });
 
     assert.deepEqual(serverErrors, []);

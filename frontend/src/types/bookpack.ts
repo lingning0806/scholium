@@ -111,6 +111,7 @@ export interface ReflowBlock {
   bbox: number[];
   level: number;
   continued_from_prev: boolean;
+  margin_markers?: string[];
 }
 
 export interface ReflowPage {

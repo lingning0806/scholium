@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 
+from app.ingest.reading_order import line_bands, reading_columns
 from app.schemas.bookpack import (
     BlockKind,
     BookManifest,
@@ -207,27 +208,11 @@ def _extract_block_features(
 
 def _sort_blocks_reading_order(blocks: list[dict], page_width: float) -> list[dict]:
     """支持单栏与双栏学术 PDF 的阅读顺序排序（左栏先于右栏）。"""
-    if len(blocks) <= 2 or page_width <= 0:
-        return sorted(blocks, key=lambda b: (b["bbox"][1], b["bbox"][0]))
+    def bbox(block: dict):
+        return block["bbox"]
 
-    mid_x = page_width * 0.5
-    left_col = [b for b in blocks if b["bbox"][2] <= mid_x + page_width * 0.04]
-    right_col = [b for b in blocks if b["bbox"][0] >= mid_x - page_width * 0.04]
-    spanning = [
-        b for b in blocks if b not in left_col and b not in right_col
-    ]
-
-    # 只有左右两栏都有足够文本块且跨越块很少时，按双栏顺序重排
-    if len(left_col) >= 2 and len(right_col) >= 2 and len(spanning) <= 2:
-        top_spans = sorted([b for b in spanning if b["bbox"][1] < 140], key=lambda b: b["bbox"][1])
-        bot_spans = sorted([b for b in spanning if b["bbox"][1] >= 140], key=lambda b: b["bbox"][1])
-        return (
-            top_spans
-            + sorted(left_col, key=lambda b: b["bbox"][1])
-            + sorted(right_col, key=lambda b: b["bbox"][1])
-            + bot_spans
-        )
-    return sorted(blocks, key=lambda b: (b["bbox"][1], b["bbox"][0]))
+    columns = reading_columns(blocks, page_width, bbox, lambda b: b.get("text", ""))
+    return [block for column in columns for band in line_bands(column, bbox, page_width) for block in band]
 
 
 def _detect_heading_level(text: str) -> int | None:

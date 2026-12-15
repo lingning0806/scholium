@@ -378,7 +378,9 @@ button:focus-visible, summary:focus-visible {
 }
 
 .reflow-sheet[data-dock="left"] {
-  margin-left: clamp(0px, 0.8vw, 10px);
+  --dock-inset: clamp(0px, 0.8vw, 10px);
+  width: calc(100% - var(--dock-inset));
+  margin-left: var(--dock-inset);
   margin-right: auto;
 }
 
@@ -387,6 +389,34 @@ button:focus-visible, summary:focus-visible {
   color: var(--text-primary);
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+/* Generated content keeps page references out of text nodes and DOM ranges. */
+.reflow-prose [data-block-id]:has(.reflow-margin) {
+  display: flow-root;
+}
+
+.reflow-margin {
+  float: right;
+  max-width: 38%;
+  margin: .35em 0 .25em .85em;
+  padding: .12em .42em;
+  border: 1px solid var(--border-hairline);
+  border-radius: 2px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  font: 500 .75rem/1.45 ui-monospace, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  text-align: start;
+  text-indent: 0;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.reflow-margin::before {
+  content: attr(data-margin-markers);
 }
 
 .reflow-prose h2,

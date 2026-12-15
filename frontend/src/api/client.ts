@@ -170,10 +170,11 @@ export const api = {
     bookId: string,
     start: number,
     end: number,
-    slot: "primary" | "companion" = "primary"
+    slot: "primary" | "companion" = "primary",
+    signal?: AbortSignal
   ) =>
     apiJson<ReflowPage[]>(
-      `/books/${bookId}/reflow?start=${start}&end=${end}&slot=${slot}`
+      `/books/${bookId}/reflow?start=${start}&end=${end}&slot=${slot}`, { signal }
     ),
   searchBook: (bookId: string, q: string) =>
     apiJson<SearchHit[]>(`/books/${bookId}/search?q=${encodeURIComponent(q)}`),

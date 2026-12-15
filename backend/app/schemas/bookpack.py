@@ -144,6 +144,7 @@ class ReflowBlock(BaseModel):
     bbox: list[float]  # 归一化 [x0, y0, x1, y1], 0..1
     level: int = 0
     continued_from_prev: bool = False
+    margin_markers: list[str] = Field(default_factory=list)
 
 
 class ReflowPage(BaseModel):

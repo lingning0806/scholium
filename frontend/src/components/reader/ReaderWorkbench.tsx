@@ -511,6 +511,7 @@ export function ReaderWorkbench() {
           ) : null}
           {renderMode === "reflow" ? (
             <ReflowPane
+              key={manifest.book_id}
               study={study}
               bookId={manifest.book_id}
               slot="primary"

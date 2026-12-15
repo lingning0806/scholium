@@ -1,6 +1,3 @@
-import hashlib
-from pathlib import Path
-
 import pymupdf
 from test_file_import import send
 from test_page_ocr import local  # noqa: F401
@@ -99,3 +96,266 @@ def test_reflow_api_and_ocr_fallback(local):  # noqa: F811
     res2 = local.get(f"/api/v1/books/{bid}/reflow?start=2&end=2").raise_for_status().json()
     assert res2[0]["source"] == "ocr_reviewed"
     assert res2[0]["blocks"][0]["text"] == "人工校订的扫描页正文。"
+
+
+def _page(*rows):
+    blocks = [
+        PageBlock(block_id=f"b{i}", text=text, bbox=box, kind=kind[0] if kind else "paragraph")
+        for i, (text, box, *kind) in enumerate(rows)
+    ]
+    return PageData(page_num=1, page_label="1", width_pt=420, height_pt=595,
+                    text="\n\n".join(b.text for b in blocks), blocks=blocks)
+
+
+def test_margin_before_first_line_is_not_a_quote_or_part_of_the_bbox():
+    page = _page(
+        ("原 244", [.8992, .5457, .9395, .5554]),
+        ("因此，在类比中，我们从对知觉之先验条件的考察，转向对与这些知觉", [.174, .565, .8686, .5808]),
+        ("相对应的存在之客观时间秩序的认识的先验条件的考察。", [.1292, .5916, .8686, .6073]),
+    )
+    before = page.model_dump_json()
+    result, mid = build_reflow_page(page)
+    block, = result.blocks
+    assert block.kind == "paragraph" and "知觉相对应" in block.text and "244" not in block.text
+    assert block.bbox == [.1292, .565, .8686, .6073]
+    assert block.margin_markers == ["原 244"] and not mid
+    assert before == page.model_dump_json()
+
+
+def test_outer_markers_order_dedup_and_footnote_zone():
+    page = _page(
+        ("在这里引用特拉松修道", [.129, .17, .87, .186]),
+        ("Axix", [.8985, .1846, .9234, .1938]),
+        ("院长说过的话。", [.129, .197, .87, .213]),
+        ("Axix", [.8985, .211, .9234, .22]),
+        ("原 114/115", [.03, .22, .11, .23]),
+        ("原 118", [.90, .73, .94, .74], "footnote"),
+        ("Axxi", [.90, .743, .94, .753], "footnote"),
+        ("我希望亲自交付这样一套", [.174, .76, .87, .776]),
+        ("B234", [.035, .78, .09, .79]),
+    )
+    result, mid = build_reflow_page(page)
+    a, b = result.blocks
+    assert a.text == "在这里引用特拉松修道院长说过的话。"
+    assert a.margin_markers == ["Axix", "原 114/115"]
+    assert b.kind == "paragraph" and b.text == "我希望亲自交付这样一套"
+    assert b.margin_markers == ["原 118", "Axxi", "B234"] and mid
+
+
+def test_multiline_markers_preserve_inset_and_inline_references():
+    page = _page(
+        ("关于时间的段落中，他这样说：", [.1292, .33, .8686, .346]),
+        ("原 250\n〔步骤四。〕然而，既然时间本身不能被知觉，对象在时间中的存在", [.1765, .378, .9395, .4092]),
+        ("必须通过对照来确定。", [.1765, .42, .8272, .4356]),
+        ("(A189/B234)\n〔A189/B234〕\nPro 4:310", [.1292, .52, .8686, .568]),
+        ("哥尼斯贝格，1787年4月23日\n原 111/112", [.1292, .64, .9395, .672]),
+    )
+    result, mid = build_reflow_page(page)
+    _, quote, ref, date = result.blocks
+    assert quote.kind == "quote" and quote.text.startswith("〔步骤四。〕")
+    assert quote.bbox == [.1765, .3936, .8686, .4356] and quote.margin_markers == ["原 250"]
+    assert all(t in ref.text for t in ("(A189/B234)", "〔A189/B234〕", "Pro 4:310"))
+    assert date.text.endswith("23日") and date.margin_markers == ["原 111/112"] and mid
+
+
+def test_same_baseline_superscript_and_columns():
+    from app.ingest.pdf_extractor import _sort_blocks_reading_order
+
+    page = _page(
+        ("①——则被限于单个的论题、解释及其中的悖", [.433, .2886, .8474, .3052], "heading"),
+        ("首先就是卡西尔和列维的著作", [.1528, .2891, .4332, .3041]),
+    )
+    right, left = [b.model_dump() for b in page.blocks]
+    assert _sort_blocks_reading_order([right, left], 1) == [left, right]
+    result, _ = build_reflow_page(page)
+    block, = result.blocks
+    assert block.text.startswith("首先就是卡西尔和列维的著作①——") and block.kind == "paragraph"
+    assert block.bbox == [.1528, .2886, .8474, .3052]
+
+    columns = _page(
+        ("右一", [.52, .2, .89, .215]),
+        ("左二", [.1, .23, .48, .245]),
+        ("右二", [.52, .23, .89, .245]),
+        ("左一", [.1, .201, .48, .216]),
+    )
+    ordered = _sort_blocks_reading_order([b.model_dump() for b in columns.blocks], 1)
+    assert [b["text"] for b in ordered] == ["左一", "左二", "右一", "右二"]
+    result, _ = build_reflow_page(columns)
+    assert [b.text for b in result.blocks] == ["左一左二", "右一右二"]
+
+
+def test_indented_first_line_after_quote_and_deep_fragments():
+    page = _page(
+        ("正文说明引文的出处如下：", [.129, .16, .869, .176]),
+        ("对显象杂多的领会总是相继的，", [.176, .19, .827, .206]),
+        ("这就是这里的论点。", [.176, .217, .827, .233]),
+        ("因此，在类比中，我们从", [.174, .244, .869, .26]),
+        ("先验条件的考察继续前进。", [.129, .271, .869, .287]),
+        ("这里仍是普通的段落", [.174, .32, .869, .336]),
+        ("右移的碎片", [.54, .347, .83, .363]),
+    )
+    result, _ = build_reflow_page(page)
+    quotes = [b.text for b in result.blocks if b.kind == "quote"]
+    assert quotes == ["对显象杂多的领会总是相继的，这就是这里的论点。"]
+    assert result.blocks[2].text == "因此，在类比中，我们从先验条件的考察继续前进。"
+
+
+def test_running_headers_prose_false_headings_and_circled_notes():
+    for title, box in [
+        ("论主体性的统一\n97", [.6812, .0982, .8514, .1405]),
+        ("130\n清华西方哲学研究 第三卷第一期（2017 年夏季卷）", [.1528, .1089, .5492, .1509]),
+    ]:
+        page = _page(
+            (title, box),
+            ("这种意图，科恩把这些段落当作他的评注的引线。", [.1528, .2048, .5386, .2198], "heading"),
+            ("①人们不应该将感性和知性作为两种不相", [.5386, .2038, .8474, .2204], "heading"),
+            ("干的认识能力来加以讨论。", [.1528, .23, .8474, .245], "heading"),
+            ("①注释第一条", [.1528, .45, .84, .462]),
+            ("这是延续的注释。", [.1528, .468, .84, .48]),
+            ("⑳另一条注释。", [.1528, .486, .84, .498]),
+            ("接下来是恢复正常字号的主体。", [.1528, .505, .84, .52]),
+        )
+        result, _ = build_reflow_page(page)
+        assert [b.kind for b in result.blocks] == ["paragraph", "footnote", "footnote", "paragraph"]
+        assert result.blocks[0].text.startswith("这种意图") and "引线。①人们" in result.blocks[0].text
+        assert result.blocks[1].text == "①注释第一条这是延续的注释。"
+
+
+def test_heading_caps_and_toc_exceptions():
+    page = _page(*[("小标题", [.15, .2 + i*.02, .32, .216 + i*.02], "heading") for i in range(4)])
+    result, _ = build_reflow_page(page)
+    assert result.blocks[0].kind == "paragraph" and result.blocks[0].level == 0
+    page = _page(("第三章\n97", [.15, .09, .52, .135], "heading"))
+    assert build_reflow_page(page)[0].blocks[0].kind == "heading"
+    title = "章标题" * 32
+    page = _page((title, [.1, .25, .88, .274], "heading"))
+    assert build_reflow_page(page)[0].blocks[0].kind == "paragraph"
+    assert build_reflow_page(page, toc_titles_on_page={title})[0].blocks[0].kind == "heading"
+
+
+def test_dot_leaders_reassemble_each_entry_without_cross_page_continuation():
+    page = _page(
+        ("第一章", [.176, .201, .31, .216]),
+        ("......", [.34, .20, .81, .216]),
+        ("12", [.85, .20, .89, .216]),
+        ("第二章………24", [.176, .227, .89, .243]),
+        ("第三章. . . . 36\n第四章………。48", [.176, .254, .89, .286]),
+    )
+    result, mid = build_reflow_page(page, prev_ended_mid_sentence=True)
+    assert [b.text.replace(" ", "") for b in result.blocks] == [
+        "第一章......12", "第二章………24", "第三章....36", "第四章………。48",
+    ]
+    assert not mid and all(b.kind == "paragraph" and not b.continued_from_prev for b in result.blocks)
+
+
+def test_legacy_bookpack_readonly_ranges_and_matching(local):
+    from test_file_import import sample
+    from app.pipelines.ocr_reading import selection_matches
+    from app.schemas.bookpack import PagesDocument
+
+    bid = send(local, sample()).raise_for_status().json()["book_id"]
+    store = PackStore(get_settings())
+    manifest = store.get_manifest(bid)
+    manifest.primary_doc.page_count = 33
+    store.save_manifest(manifest)
+    page = _page(
+        ("这里要提到特拉松修道", [.129, .17, .87, .186]),
+        ("Axix", [.8985, .1846, .9234, .1938]),
+        ("院长所说的那句话", [.129, .197, .87, .213]),
+    )
+    pages = [page.model_copy(update={"page_num": i}) for i in range(1, 34)]
+    pages[1] = _page(("到这里结束。", [.129, .17, .87, .186])).model_copy(update={"page_num": 2})
+    legacy = PagesDocument(page_count=33, pages=pages)
+    store.save_pages(bid, legacy)
+    path = store.pack_dir(bid) / "primary/pages.json"
+    before = path.read_bytes()
+    url = f"/api/v1/books/{bid}/reflow"
+    response = local.get(url + "?start=1&end=100").raise_for_status()
+    assert response.headers["cache-control"] == "private, no-store"
+    data = response.json()
+    assert len(data) == 30 and data[0]["blocks"][0]["margin_markers"] == ["Axix"]
+    assert data[1]["blocks"][0]["continued_from_prev"]
+    assert not data[2]["blocks"][0]["continued_from_prev"]
+    assert local.get(url + "?start=2&end=1").json() == data[1:2]
+    assert local.get(url + "?start=99").json()[0]["page_num"] == 33
+    assert local.get(url + "?start=0").status_code == local.get(url + "?end=0").status_code == 422
+    assert local.get(url + "?slot=invalid").status_code == 422
+    assert path.read_bytes() == before
+    assert selection_matches(legacy, "特拉松修道院长")
+    assert not selection_matches(legacy, "特拉松修道院长错误文本")
+
+
+def test_sort_inside_columns_no_duplicate_center_and_real_word_hyphen():
+    from app.ingest.pdf_extractor import _sort_blocks_reading_order
+
+    page = _page(
+        ("全宽标题", [.1, .1, .9, .13]),
+        ("conscious", [.28, .2, .46, .216]),
+        ("self-", [.1, .201, .28, .216]),
+        ("左下", [.1, .23, .46, .246]),
+        ("右上", [.54, .2, .88, .216]),
+        ("右下", [.54, .23, .88, .246]),
+        ("①", [.47, .199, .485, .212]),
+    )
+    ordered = _sort_blocks_reading_order([b.model_dump() for b in page.blocks], 1)
+    assert [b["text"] for b in ordered] == ["全宽标题", "self-", "conscious", "①", "左下", "右上", "右下"]
+    result, _ = build_reflow_page(page)
+    assert result.blocks[1].text.startswith("self-conscious")
+
+
+def test_unknown_small_outer_marker_and_small_inline_reference():
+    page = _page(
+        ("这是一行足够宽的正文", [.129, .2, .87, .216]),
+        ("页边注", [.02, .211, .095, .222]),
+        ("(A189/B234)", [.874, .23, .97, .24]),
+        ("Pro 4:310", [.875, .26, .97, .27]),
+        ("〔A189/B234〕", [.875, .29, .97, .30]),
+    )
+    result, _ = build_reflow_page(page)
+    assert result.blocks[0].margin_markers == ["页边注"]
+    assert all(t in "".join(b.text for b in result.blocks) for t in ("(A189/B234)", "Pro 4:310", "〔A189/B234〕"))
+
+
+def test_header_without_line_break_and_toc_roman_page_label():
+    page = _page(
+        ("论主体性的统一 97", [.6812, .0982, .8514, .1405]),
+        ("导论………", [.17, .2, .77, .216]),
+        ("iv", [.85, .201, .89, .214]),
+        ("第二章......18", [.17, .23, .89, .246]),
+    )
+    result, _ = build_reflow_page(page)
+    assert [b.text.replace(" ", "") for b in result.blocks] == ["导论………iv", "第二章......18"]
+    assert not any(b.margin_markers for b in result.blocks)
+
+
+def test_paired_ab_margin_markers_trimmed_footnote_body_and_inter_para_anchor():
+    # Covers Allison p.279 inter-para anchor & Kant p.18/p.56 paired A/B + trimmed footnote body
+    page = _page(
+        ("上一自然段在此结束。", [.1292, .49, .8641, .506]),
+        ("原 244", [.8992, .520, .9395, .530]),
+        ("因此，在类比中，新的论证从这里展开。", [.174, .540, .8686, .556]),
+        ("原 118\nAxxi\n我希望亲自交付这样一套体系，", [.174, .780, .9234, .810], "footnote"),
+        ("A19/B33", [.8985, .820, .9390, .830]),
+        ("无论认识同对象发生什么关系。", [.1292, .820, .8686, .836]),
+    )
+    result, _ = build_reflow_page(page)
+    p1, p2, p3 = result.blocks
+    assert p1.margin_markers == []
+    assert p2.kind == "paragraph" and p2.margin_markers == ["原 244"]
+    assert p3.kind == "paragraph" and "我希望亲自交付" in p3.text and "无论认识同对象" in p3.text
+    assert p3.margin_markers == ["原 118", "Axxi", "A19/B33"]
+
+
+def test_lower_page_circled_footnote_inflated_height_and_prose_with_period_heading():
+    page = _page(
+        ("注对于“预先提醒”就是“必须的”（B29）。然而很清楚可以看出的是，这", [.1528, .55, .8476, .5665], "heading"),
+        ("个预先提醒仅涉及知识枝干的双重性。", [.1528, .574, .8049, .5875]),
+        ("① 恩斯特·卡西尔：“康德与形而上学问题，”卷36。", [.1853, .830, .8479, .8466]),
+        ("尔的康德诠释，”《逻各斯》卷21，1932 年。", [.2071, .848, .8511, .859], "footnote"),
+        ("A426/B454\n原 483", [.0673, .590, .9651, .601]),
+    )
+    result, _ = build_reflow_page(page)
+    assert [b.kind for b in result.blocks] == ["paragraph", "footnote"]
+    assert "然而很清楚可以看出的是，这个预先提醒" in result.blocks[0].text
+    assert result.blocks[0].margin_markers == ["A426/B454", "原 483"]
+    assert result.blocks[1].text.startswith("① 恩斯特·卡西尔") and "尔的康德诠释" in result.blocks[1].text

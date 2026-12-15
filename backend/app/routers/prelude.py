@@ -97,7 +97,7 @@ def get_prelude(book_id: str, store: PackStore = Depends(get_store)) -> PreludeB
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if bundle.citations or bundle.reading_map_md or bundle.context_memo_md:
+    if bundle.citations or bundle.reading_map_md or bundle.context_memo_md or bundle.chapter_briefs:
         try:
             return CitationIndex(store, book_id).prelude(bundle)
         except (OSError, ValueError):

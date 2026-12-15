@@ -464,6 +464,7 @@ def get_reflow_pages(
     end: int = Query(default=20, ge=1),
     slot: Literal["primary", "companion"] = "primary",
     store: PackStore = Depends(get_store),
+    response: Response = None,  # type: ignore[assignment]
 ) -> list[ReflowPage]:
     """基于已提取页面块与目录做只读几何语义重排，绝不改写原始书包。"""
     try:
@@ -475,7 +476,11 @@ def get_reflow_pages(
     except ValueError as exc:
         raise HTTPException(409, "逐页文本不可用，请先修复") from exc
 
+    if response is not None:
+        response.headers["Cache-Control"] = "private, no-store"
     total = pages_doc.page_count
+    if pages_doc.doc_slot != slot or total != len(pages_doc.pages):
+        raise HTTPException(409, "逐页文本缺页或文档槽位错误")
     if total <= 0:
         return []
     safe_start = max(1, min(start, total))
@@ -500,6 +505,8 @@ def get_reflow_pages(
 
     def resolve_page(page_num: int) -> tuple[PageData, str, str | None]:
         raw = pages_doc.pages[page_num - 1]
+        if raw.page_num != page_num:
+            raise HTTPException(409, "逐页文本页序异常")
         if slot == "primary" and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
             rec = read_cached(pack_dir, doc_info.sha256, page_num)
             if rec is not None:

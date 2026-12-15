@@ -72,6 +72,7 @@ def run(root: Path) -> None:
     from app.ingest.book_import import import_pdf, local_digest
     from app.ingest.pdf_extractor import flatten_toc
     from app.main import create_app
+    from app.schemas.bookpack import PageBlock
     from app.schemas.prelude import ChapterBrief, GlossaryEntry
     from app.storage.pack_store import PackStore
 
@@ -79,6 +80,13 @@ def run(root: Path) -> None:
     pdf_path = _make_reflow_pdf(work / "重排测试书.pdf")
     store = PackStore(get_settings())
     book, _ = import_pdf(store, pdf_path, local_digest(pdf_path), "monograph", "重排测试书")
+    # Exercise the legacy page-block path on the synthetic book only.
+    pages = store.get_pages(book.book_id)
+    first = pages.pages[0]
+    for i, (label, top) in enumerate([("原 244", .16), ("Axix", .25), ("原 114/115", .265)]):
+        first.blocks.append(PageBlock(block_id=f"m{i}", text=label, bbox=[.945, top, .99, top + .009]))
+    first.text = "\n\n".join(b.text for b in first.blocks if b.kind != "header_footer")
+    store.save_pages(book.book_id, pages)
     nodes = flatten_toc(store.get_toc(book.book_id).nodes)
     first_node = nodes[0]
     store.save_chapter_briefs(
@@ -117,7 +125,9 @@ def run(root: Path) -> None:
     frontend = ROOT / "frontend"
     dist = root / "dist"
     subprocess.run(
-        ["node", "node_modules/vite/bin/vite.js", "build", "--outDir", str(dist)],
+        ["node", "--input-type=module", "-e",
+         "import { build } from 'vite'; await build({envDir:process.argv[1],build:{outDir:process.argv[2]}})",
+         str(work), str(dist)],
         cwd=frontend,
         check=True,
     )

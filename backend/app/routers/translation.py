@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.citation_text import fold_text
+from app.ingest.reflow import matches_reflow_selection
 from app.config import Settings, get_settings
 from app.llm.router import resolve_provider
 from app.pipelines.ocr_reading import selection_matches, transcript
@@ -53,7 +54,8 @@ def verify_passage(store: PackStore, book_id: str, req: Translation) -> str:
             return "人工校订" if record.corrected else "OCR 待核对"
         page = store.get_pages(book_id).pages[req.page_num-1]
         needle = fold_text(req.text)
-        if not needle or needle not in fold_text("\n".join(b.text for b in page.blocks)):
+        original = fold_text("\n".join(b.text for b in page.blocks))
+        if not needle or (needle not in original and not matches_reflow_selection(page, needle)):
             raise HTTPException(409, "无法在本页核对选段，请重新选择连续的句段。")
         return "PDF 文字层"
     except (RepairConflict, OSError, ValueError, IndexError) as exc:
