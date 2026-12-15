@@ -191,27 +191,22 @@ export function CitationConnector({
       return;
     }
 
-    // Locate target element inside <main>.
+    // Locate genuinely matched target inside <main>; do not fall back to the
+    // page header (whose right edge is the "核对原页" button) or whole page.
     const pg = activeJump.pageNum;
     let dstEl: HTMLElement | null = null;
     if (renderMode === "reflow") {
       dstEl = mainEl.querySelector<HTMLElement>(
         `[data-reflow-page="${pg}"] [data-reflow-citation="true"]`
       );
-      if (!dstEl) {
-        dstEl =
-          mainEl.querySelector<HTMLElement>(
-            `[data-reflow-page="${pg}"] [data-reflow-page-header="true"]`
-          ) ?? mainEl.querySelector<HTMLElement>(`[data-reflow-page="${pg}"]`);
-      }
     } else {
       dstEl = mainEl.querySelector<HTMLElement>(
         `[data-page-num="${pg}"] [data-citation-fragment="0"]`
       );
-      if (!dstEl) {
-        dstEl =
-          mainEl.querySelector<HTMLElement>(`[data-page-num="${pg}"] .scholium-jump-pulse`) ??
-          mainEl.querySelector<HTMLElement>(`[data-page-num="${pg}"]`);
+      if (!dstEl && !activeJump.citation?.phrase) {
+        dstEl = mainEl.querySelector<HTMLElement>(
+          `[data-page-num="${pg}"] .scholium-jump-pulse:not([data-page-num])`
+        );
       }
     }
 

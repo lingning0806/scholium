@@ -171,9 +171,13 @@ export function normalize(text: string) {
 const bare = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "");
 export function lookup(query: string, personal: Term[], book: GlossaryEntry[], exact = false): Match[] {
   const q = normalize(query);
+  const splitForms = (raw: string) => {
+    const parts = Array.from(new Set(raw.split(/\s*[/;；、]\s*/).map(s => s.trim()).filter(Boolean)));
+    return parts.length ? parts : [raw];
+  };
   const combined: Match[] = [
     ...personal.map(t => ({ ...t, source: "个人词库" as const })),
-    ...book.map(b => ({ zh: b.standard_zh, forms: [b.original_term], gloss: b.book_specific_sense,
+    ...book.map(b => ({ zh: b.standard_zh, forms: splitForms(b.original_term), gloss: b.book_specific_sense,
       source: "本书术语" as const, book: b })),
     ...basics.map(t => ({ ...t, source: "星注简释" as const })),
   ];

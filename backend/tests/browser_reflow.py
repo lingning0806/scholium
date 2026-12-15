@@ -1,6 +1,7 @@
 """Isolated Playwright E2E for Reflow reading mode, Aa live reflow, selection tools, and PDF round-trip."""
 from __future__ import annotations
 
+import base64
 import os
 import socket
 import subprocess
@@ -30,11 +31,13 @@ def _make_reflow_pdf(path: Path) -> Path:
         p1.insert_text((205, 566), "279", fontsize=9)
         toc.append([1, "A. Transcendental Idealism", 1])
 
-        # Pages 2..14: normal text pages
+        # Pages 2..14: normal text pages (Page 2 also carries a Chinese variant for term matching)
         for n in range(2, 15):
             pg = doc.new_page(width=420, height=595)
             pg.insert_text((54, 68), f"Section {n}: Continuing Inquiry", fontsize=14)
             pg.insert_text((54, 100), f"Page {n} provides semantic paragraphs for continuous reflow scrolling.", fontsize=11)
+            if n == 2:
+                pg.insert_text((54, 132), "它关乎从人的立场看物之认识的条件。", fontname="china-s", fontsize=11)
             toc.append([1, f"Section {n}", n])
 
         # Page 15: blank / textless scan-like page to verify graceful switch-to-PDF card
@@ -118,9 +121,29 @@ def run(root: Path) -> None:
                 book_specific_sense="康德用以指感性条件与认识形式下的现象立场。",
                 first_page=1,
                 key_pages=[1],
-            )
+            ),
+            GlossaryEntry(
+                id="term-epistemic",
+                original_term="epistemic condition / condition of cognition",
+                language="en",
+                standard_zh="认识条件",
+                book_specific_sense="使对象表象成为可能的先验条件；第3页仅作未命中回退校验。",
+                first_page=2,
+                key_pages=[2, 3],
+            ),
         ],
     )
+
+    # Also import a synthetic JPXDecode (JPEG 2000) scan PDF to verify PDF.js WASM/ICC assets.
+    jpx_pdf = work / "JPX扫描测试书.pdf"
+    jpx_stream = base64.b64decode(
+        "AAAADGpQICANCocKAAAAFGZ0eXBqcDIgAAAAAGpwMiAAAAAtanAyaAAAABZpaGRyAAAAeAAAAHgAAQcHAAAAAAAPY29scgEAAAAAABEAAALKanAyY/9P/1EAKQAAAAAAeAAAAHgAAAAAAAAAAAAAAHgAAAB4AAAAAAAAAAAAAQcBAf9SAAwAAAABAAUEBAAB/1wAE0BASEhQSEhQSEhQSEhQSEhQ/2QAJQABQ3JlYXRlZCBieSBPcGVuSlBFRyB2ZXJzaW9uIDIuNS40/5AACgAAAAACSQAB/5PfgKAOk2ipRNAESCQ1LZ8yMs2nQXKwf9+YlPwEo/ASIKSL3yAmZuETfoY10PDqUHltGBUgrytwtztVGEoh/zQoyDTrIXbpuZ4iSAAxbZrXaxZFv30Hz8B6fgRQ+0VAGG5aTLpV+Gh1zoETBoOYvaszl/nnhJ241ms68XA3YVNFBEr0ProWflkZevZF3Ln0sHbdnkQREk3sPdUkBUeOHEyo9DGoOu6wd5IuavItfGOLox7gf8faZT8DWD6hcGk7PdURj53Q94WCc6CcLJmgix5Sqxf/SvzMYOnCxubuQhIaDLgxqR9JhEKcsRL2aUp/JM06yDtTJ0LMtSNZnsk4QC3koAsyRncdsE6SE5VsjqQ9qNtzkR714V50VAWTN8ZG1JXwjR8frZX1QEbQrFNp909whi+7k69gAxknBM/A9n4HkPtFgI7HU3Anzp1Z0b06r9eq+laHPEznMSk9EKRHbCP0NAh2ZhkBTs0V6SwKBmQjaePR8SyPcOgkeDXVwnW+ti+RAsSVt+4Lcxl/i1SF3qQAl9vbwqFGuJwAAMEKglGf095AyDpujtIYxquQGgAAAAYk4A5Mh6XDo9qOaL+O8Xti/qWVm+KE51l6mrqpGJvk/winz8CqPtK4PqCw3OHiEGnf1/VtAClHaqWdLEHrzRew0JD15uuaoNYLCQl5hHAMJCXQLoEf3TL6W3Mbqzmk2HiiLXpFaSSIvWMHRmSFAABhIS+B9QDCQl61vgMJAZYvndz5PE7MRCMxDsEM/9k="
+    )
+    with pymupdf.open() as jdoc:
+        jpg = jdoc.new_page(width=420, height=595)
+        jpg.insert_image(jpg.rect, stream=jpx_stream)
+        jdoc.save(jpx_pdf)
+    import_pdf(store, jpx_pdf, local_digest(jpx_pdf), "monograph", "JPX扫描测试书")
 
     frontend = ROOT / "frontend"
     dist = root / "dist"

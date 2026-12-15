@@ -252,9 +252,33 @@ async function run() {
     assert.equal(await page.locator('[data-citation-connector="true"]').count(), 0);
     assert.equal(await rightP1Btn.getAttribute("data-citation-linked"), null);
 
+    // 1d. Verify Chinese 4-char term ("认识条件" -> "认识的条件") match + missing-literal no-connector guard
+    const epistemicCard = page.locator('[aria-label="离线词典"] article', { hasText: "认识条件" }).first();
+    const epistemicP2 = epistemicCard.locator('button[data-inline-page="2"]').first();
+    const epistemicP3 = epistemicCard.locator('button[data-inline-page="3"]').first();
+    await mouseClick(page, epistemicP2);
+    await page.locator('[data-citation-connector="true"][data-direction="right-to-left"] > path').waitFor();
+    await page.waitForTimeout(260);
+    const epistemicHit = await page.evaluate(() => ({
+      text: document.querySelector('[data-reflow-page="2"] mark[data-reflow-citation="true"]')?.textContent || "",
+      strip: document.querySelector('[aria-label="页内引文定位"]')?.textContent || "",
+    }));
+    console.log("REFLOW_VARIANT_HIT:", JSON.stringify(epistemicHit));
+    assert.equal(epistemicHit.text, "认识的条件");
+    assert(!epistemicHit.strip.includes("未见精确字面"), epistemicHit.strip);
+
+    await mouseClick(page, epistemicP3);
+    await page.getByText(/p\.3\s*·\s*未见精确字面，已定位到该页/).waitFor();
+    await page.waitForTimeout(260);
+    assert.equal(await page.locator('[data-reflow-page="3"] mark[data-reflow-citation="true"]').count(), 0);
+    assert.equal(await page.locator('[data-citation-connector="true"]').count(), 0, "must not connect to 核对原页 when literal is absent");
+    await mouseClick(page, page.getByRole("button", { name: "关闭引文定位" }));
+
     // Switch back to 1280x800 and 目录 tab for typography & selection tests
     await page.setViewportSize({ width: 1280, height: 800 });
     await mouseClick(page, page.getByRole("tab", { name: "目录" }));
+    await mouseClick(page, page.locator("#nav-panel-toc button", { hasText: "Transcendental" }));
+    await page.locator('[data-reflow-page="1"]').waitFor();
 
     // 2. Open Aa -> verify default tab is 重排正文 -> change font, size & width -> verify real reflow
     await mouseClick(page, page.getByRole("button", { name: "阅读设置" }));
@@ -370,6 +394,30 @@ async function run() {
     assert.equal(darkGeo.theme, "dark");
     await assertMarkers(page);
     await page.screenshot({ path: path.join(shotsDir, "reflow-compact-dark.png"), scale: "css" });
+
+    // 5. Return to shelf and verify JPXDecode (JPEG 2000) PDF renders non-blank raster via openjpeg.wasm
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await mouseClick(page, page.getByRole("button", { name: "书架" }));
+    const jpxBookBtn = page.getByText("JPX扫描测试书").first();
+    await jpxBookBtn.waitFor();
+    await mouseClick(page, jpxBookBtn);
+    await page.locator('[data-page-num="1"] canvas[data-tone]').waitFor();
+    await page.waitForTimeout(200);
+    const jpxStats = await page.locator('[data-page-num="1"] canvas[data-tone]').evaluate((canvas) => {
+      const ctx = canvas.getContext("2d");
+      const { width, height } = canvas;
+      const data = ctx.getImageData(0, 0, width, height).data;
+      let nonPaper = 0;
+      const bgR = data[0], bgG = data[1], bgB = data[2];
+      for (let i = 0; i < data.length; i += 16) {
+        if (Math.abs(data[i] - bgR) > 30 || Math.abs(data[i + 1] - bgG) > 30 || Math.abs(data[i + 2] - bgB) > 30) {
+          nonPaper++;
+        }
+      }
+      return { width, height, nonPaper };
+    });
+    console.log("JPX_RENDER_STATS:", JSON.stringify(jpxStats));
+    assert(jpxStats.width > 100 && jpxStats.height > 100 && jpxStats.nonPaper > 500, `JPXDecode scan rendered blank: ${JSON.stringify(jpxStats)}`);
 
     assert.deepEqual(serverErrors, []);
     assert.deepEqual(errors, []);

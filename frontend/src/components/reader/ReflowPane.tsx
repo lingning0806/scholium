@@ -90,8 +90,27 @@ function pageMarks(page: ReflowPage, highlights: HighlightItem[], citation?: Cit
     return true;
   }
   if (citation && !citation.unverified && (!citation.ocrRevision || citation.ocrRevision === page.ocr_revision)) {
-    for (const candidate of [citation.phrase, ...(citation.altPhrases ?? [])]) {
-      if (add(candidate, "citation")) break;
+    const candidates = [citation.phrase, ...(citation.altPhrases ?? [])];
+    let matched = false;
+    for (const candidate of candidates) {
+      if (add(candidate, "citation")) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched && citation.search) {
+      const raw = citation.phrase.trim();
+      if (/^[\u4e00-\u9fff]{4}$/.test(raw)) {
+        const variants: string[] = [];
+        for (const sep of ["的", "之"]) {
+          variants.push(raw.slice(0, 2) + sep + raw.slice(2));
+          variants.push(raw.slice(0, 1) + sep + raw.slice(1));
+          variants.push(raw.slice(0, 3) + sep + raw.slice(3));
+        }
+        for (const variant of variants) {
+          if (add(variant, "citation")) break;
+        }
+      }
     }
   }
   for (const h of highlights) {
@@ -416,6 +435,31 @@ export function ReflowPane({
     return matches;
   }, [activeJump, citationBannerVisible, pages]);
 
+  const { marksByPage, targetPageLoaded, targetPageCitationMatched } = useMemo(() => {
+    const map = new Map<number, Map<string, TextSpanMark[]>>();
+    let loaded = false;
+    let matched = false;
+    for (const pg of pages) {
+      const cit = citations.get(pg.page_num);
+      const pgMarks = pageMarks(pg, highlightsByPage[pg.page_num] ?? [], cit);
+      map.set(pg.page_num, pgMarks);
+      if (activeJump && pg.page_num === activeJump.pageNum) {
+        loaded = true;
+        for (const list of pgMarks.values()) {
+          if (list.some((m) => m.kind === "citation")) {
+            matched = true;
+            break;
+          }
+        }
+      }
+    }
+    return {
+      marksByPage: map,
+      targetPageLoaded: loaded,
+      targetPageCitationMatched: matched,
+    };
+  }, [pages, citations, highlightsByPage, activeJump]);
+
   const loadEarlier = useCallback(() => {
     if (windowRange[0] <= 1 || loading) return;
     if (containerRef.current) {
@@ -555,6 +599,7 @@ export function ReflowPane({
           </span>
           <span className="font-index text-[11px]" style={{ color: "var(--text-muted)" }}>
             p.{activeJump.pageNum}
+            {targetPageLoaded && !targetPageCitationMatched ? " · 未见精确字面，已定位到该页" : ""}
           </span>
           <button
             type="button"
@@ -626,8 +671,7 @@ export function ReflowPane({
           ) : (
             <div className="reflow-prose space-y-8">
               {pages.map((pg) => {
-                const citation = citations.get(pg.page_num);
-                const marks = pageMarks(pg, highlightsByPage[pg.page_num] ?? [], citation);
+                const marks = marksByPage.get(pg.page_num) ?? new Map<string, TextSpanMark[]>();
                 const bodyBlocks = pg.blocks.filter((b) => b.kind !== "footnote");
                 const footnotes = pg.blocks.filter((b) => b.kind === "footnote");
 

@@ -472,6 +472,14 @@ export function PdfPane({
     // request the ranges it needs instead of streaming the entire file.
     const ranged = pageCount >= 100 && !!manifest?.primary_doc.textless_pages?.length;
     const url = api.pdfUrl(bookId, slot);
+    const pdfjsBase = new URL("pdfjs/", document.baseURI).href;
+    const pdfjsAssets = {
+      wasmUrl: `${pdfjsBase}wasm/`,
+      cMapUrl: `${pdfjsBase}cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `${pdfjsBase}standard_fonts/`,
+      iccUrl: `${pdfjsBase}iccs/`,
+    };
     const controller = new AbortController();
     let task: ReturnType<typeof getDocument> | undefined;
     async function load() {
@@ -484,14 +492,15 @@ export function PdfPane({
         if (Number(response.headers.get("content-length")) === size) {
           const data = await response.arrayBuffer();
           if (cancelled) return;
-          task = getDocument({ data });
+          task = getDocument({ data, ...pdfjsAssets });
         } else {
           await response.body?.cancel();
         }
       }
       if (cancelled) return;
       task ??= getDocument({
-        url, rangeChunkSize: ranged ? 524288 : 262144,
+        url, ...pdfjsAssets,
+        rangeChunkSize: ranged ? 524288 : 262144,
         disableStream: ranged, disableAutoFetch: ranged,
       });
       const doc = await task.promise;
