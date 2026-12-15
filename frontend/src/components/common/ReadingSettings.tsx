@@ -8,9 +8,9 @@ const fonts = {
   kai: ["楷体", '"Kaiti SC", STKaiti, KaiTi, "DFKai-SB", var(--font-serif)'],
 };
 const widths = {
-  narrow: ["窄", "58ch"],
-  standard: ["标准", "68ch"],
-  wide: ["宽", "82ch"],
+  narrow: ["窄", "520px"],
+  standard: ["标准", "840px"],
+  wide: ["宽", "1040px"],
   full: ["铺满", "100%"],
 } as const;
 type WidthMode = keyof typeof widths;

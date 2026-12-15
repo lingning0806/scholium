@@ -14,7 +14,13 @@ function normalizeTitle(t: string): string {
 
 type Tab = "toc" | "chapter";
 
-export function TocSidebar({onShowTerms}: {onShowTerms: () => void}) {
+export function TocSidebar({
+  onShowTerms,
+  onTabChange,
+}: {
+  onShowTerms: () => void;
+  onTabChange?: (tab: Tab) => void;
+}) {
   const {
     activeBookId, toc, prelude, panes, jumpToPage, reparseToc, setViewMode,
     setRightCollapsed, setActiveRightTab, setDictionaryQuery,
@@ -80,13 +86,14 @@ export function TocSidebar({onShowTerms}: {onShowTerms: () => void}) {
   function selectTab(next: Tab) {
     browsing.current = false;
     setTab(next);
+    onTabChange?.(next);
   }
 
-  const jumpFromBrief = (pg: number, quote?: string) => {
+  const jumpFromBrief = (pg: number, quote?: string, sourceEl?: HTMLElement | null) => {
     const ref = prelude?.inline_citations?.find(c => c.page_num === pg && c.requested_quote === quote);
     jumpToPage(pg, ref?.bbox, "primary", quote ? {
       phrase: quote, segments: ref?.segments, unverified: !ref?.verified,
-    } : undefined);
+    } : undefined, sourceEl);
   };
 
   async function handleReparse() {

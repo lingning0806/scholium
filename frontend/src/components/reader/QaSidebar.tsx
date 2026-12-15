@@ -1251,7 +1251,9 @@ export function QaSidebar() {
                 <MessageBubble
                   key={msg.message_id}
                   msg={msg}
-                  onJumpPage={(pg, bbox, citation) => jumpToPage(pg, bbox, "primary", citation)}
+                  onJumpPage={(pg, bbox, citation, sourceEl) =>
+                    jumpToPage(pg, bbox, "primary", citation, sourceEl)
+                  }
                 />
               ))
             )}
@@ -1286,7 +1288,9 @@ export function QaSidebar() {
                   <ScholarlyMarkdown
                     variant="qa"
                     content={streamingText}
-                    onJumpPage={(pg) => jumpToPage(pg)}
+                    onJumpPage={(pg, quote, sourceEl) =>
+                      jumpToPage(pg, null, "primary", quote ? { phrase: quote } : undefined, sourceEl)
+                    }
                   />
                 ) : (
                   <span className="text-xs flex items-center gap-1.5" style={{ color: "var(--text-muted)" }}>
@@ -1578,7 +1582,12 @@ function MessageBubble({
   onJumpPage,
 }: {
   msg: QaMessage;
-  onJumpPage: (pg: number, bbox?: number[] | null, citation?: CitationTarget) => void;
+  onJumpPage: (
+    pg: number,
+    bbox?: number[] | null,
+    citation?: CitationTarget,
+    sourceEl?: HTMLElement | null
+  ) => void;
 }) {
   const [showCitations, setShowCitations] = useState(false);
   const many = msg.citations.length > 3;
@@ -1634,11 +1643,11 @@ function MessageBubble({
       <ScholarlyMarkdown
         variant="qa"
         content={msg.content}
-        onJumpPage={(pg, quote) => {
+        onJumpPage={(pg, quote, sourceEl) => {
           const refs = msg.citations.filter(c => c.page_num === pg);
           const hit = refs.find(c => (c.requested_quote ?? c.phrase ?? undefined) === quote)
             ?? (refs.length === 1 && !refs[0].requested_quote && !refs[0].phrase ? refs[0] : undefined);
-          onJumpPage(pg, hit?.bbox, citationTarget(hit, msg.context_manifest));
+          onJumpPage(pg, hit?.bbox, citationTarget(hit, msg.context_manifest), sourceEl);
         }}
       />
       </PageSources.Provider>
@@ -1656,7 +1665,9 @@ function MessageBubble({
               type="button"
               title={c.requested_quote ?? c.phrase ?? c.snippet}
               data-qa-phrase={c.requested_quote ?? c.phrase}
-              onClick={() => onJumpPage(c.page_num, c.bbox, citationTarget(c, msg.context_manifest))}
+              onClick={(e) =>
+                onJumpPage(c.page_num, c.bbox, citationTarget(c, msg.context_manifest), e.currentTarget)
+              }
               className="font-index text-[10.5px] border px-1.5 py-0.5 rounded-[2px] cursor-pointer"
               style={{
                 borderColor: c.verified ? "var(--accent-vermilion)" : "var(--border-hairline)",

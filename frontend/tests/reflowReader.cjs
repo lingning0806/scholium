@@ -46,7 +46,7 @@ async function run() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
     const context = await browser.newContext({
-      viewport: { width: 1280, height: 800 },
+      viewport: { width: 1440, height: 900 },
       deviceScaleFactor: 1.5,
     });
     const page = await context.newPage();
@@ -59,17 +59,14 @@ async function run() {
     });
 
     await page.goto(url);
-    await page.getByText("打开第一本书").waitFor();
-
-    const pathToggle = page.getByRole("button", { name: "用路径打开（不复制）" });
-    if (await pathToggle.isVisible()) await mouseClick(page, pathToggle);
-    await page.getByLabel("本地 PDF 路径").fill(pdfPath);
-    await mouseClick(page, page.getByRole("button", { name: "导入并开书" }));
+    const firstBookBtn = page.getByText("重排测试书").first();
+    await firstBookBtn.waitFor();
+    await mouseClick(page, firstBookBtn);
     await page.getByRole("button", { name: "从第 1 页开始" }).first().waitFor();
     await mouseClick(page, page.getByRole("button", { name: "从第 1 页开始" }).first());
     await page.locator('[data-page-num="1"] canvas[data-tone]').waitFor();
 
-    // 1. Switch to 重排 mode
+    // 1. Switch to 重排 mode at 1440x900
     await mouseClick(page, page.getByRole("button", { name: "重排", exact: true }));
     await page.locator('[data-reflow-page="1"]').waitFor();
     const reflowCheck = await page.evaluate(() => {
@@ -85,6 +82,112 @@ async function run() {
     assert(reflowCheck.p.includes("first line flows naturally into the second line"), reflowCheck.p);
     assert(reflowCheck.bq.includes("Appearance is always successive"), reflowCheck.bq);
     assert.equal(reflowCheck.hasFooterNum, false);
+
+    // 1b. Verify 本章导读 dock spacing, citation connector, and contrast on blockquote
+    await mouseClick(page, page.getByRole("tab", { name: "本章导读" }));
+    const p1Btn = page.locator('#nav-panel-chapter button[data-inline-page="1"]').first();
+    await p1Btn.waitFor();
+    const gapPx = await page.evaluate(() => {
+      const aside = document.querySelector('aside[aria-label="章节导航"]');
+      const sheet = document.querySelector(".reflow-sheet");
+      return Math.round(sheet.getBoundingClientRect().left - aside.getBoundingClientRect().right);
+    });
+    console.log("REFLOW_DOCK_GAP_PX:", gapPx);
+    assert(gapPx >= 4 && gapPx <= 32, `Expected tight gutter <= 32px, got ${gapPx}`);
+
+    await mouseClick(page, p1Btn);
+    await page.locator('[data-citation-connector="true"] > path').waitFor();
+    await page.waitForTimeout(340);
+
+    const linkMetrics = await page.evaluate(() => {
+      const svg = document.querySelector('[data-citation-connector="true"]');
+      const path = svg?.querySelector(":scope > path");
+      const src = document.querySelector('#nav-panel-chapter button[data-inline-page="1"]');
+      const mark = document.querySelector('[data-reflow-page="1"] blockquote mark[data-reflow-citation="true"]');
+      const bq = document.querySelector('[data-reflow-page="1"] blockquote');
+      const asideRect = document.querySelector('aside[aria-label="章节导航"]')?.getBoundingClientRect();
+      const markRect = mark?.getBoundingClientRect();
+      const pathRect = path?.getBoundingClientRect();
+      return {
+        direction: svg?.getAttribute("data-direction"),
+        linked: src?.getAttribute("data-citation-linked"),
+        d: path?.getAttribute("d") || "",
+        asideRight: asideRect ? Math.round(asideRect.right) : 0,
+        pathLeft: pathRect ? Math.round(pathRect.left) : 0,
+        pathRight: pathRect ? Math.round(pathRect.right) : 0,
+        markLeft: markRect ? Math.round(markRect.left) : 0,
+        markBg: mark ? getComputedStyle(mark).backgroundColor : "",
+        bqBg: bq ? getComputedStyle(bq).backgroundColor : "",
+        markInk: mark ? getComputedStyle(mark).color : "",
+        bqInk: bq ? getComputedStyle(bq).color : "",
+      };
+    });
+    console.log("REFLOW_CONNECTOR:", JSON.stringify(linkMetrics));
+    assert.equal(linkMetrics.direction, "left-to-right");
+    assert.equal(linkMetrics.linked, "true");
+    assert(linkMetrics.d.length > 10, "connector path empty");
+    assert(linkMetrics.pathLeft < linkMetrics.asideRight && linkMetrics.pathRight >= linkMetrics.markLeft);
+    assert.notEqual(linkMetrics.markBg, linkMetrics.bqBg, "citation highlight must contrast against blockquote");
+    assert.notEqual(linkMetrics.markInk, linkMetrics.bqInk, "citation text must sharpen over blockquote ink");
+
+    await assertCleanGeometry(page, "reflow-1440-linked");
+    await page.screenshot({ path: path.join(shotsDir, "reflow-1440-linked.png"), scale: "css" });
+
+    // Dismiss citation strip and verify connector disappears cleanly
+    await mouseClick(page, page.getByRole("button", { name: "关闭引文定位" }));
+    await page.waitForTimeout(80);
+    assert.equal(await page.locator('[data-citation-connector="true"]').count(), 0);
+    assert.equal(await p1Btn.getAttribute("data-citation-linked"), null);
+
+    // 1c. Verify right sidebar (术语速查) -> right-to-left connector + altPhrases highlight
+    await mouseClick(page, page.getByRole("button", { name: "术语速查" }));
+    const rightP1Btn = page.locator('[aria-label="离线词典"] button[data-inline-page="1"]').first();
+    await rightP1Btn.waitFor();
+    await mouseClick(page, rightP1Btn);
+    await page.locator('[data-citation-connector="true"][data-direction="right-to-left"] > path').waitFor();
+    await page.waitForTimeout(340);
+
+    const rightLinkMetrics = await page.evaluate(() => {
+      const svg = document.querySelector('[data-citation-connector="true"]');
+      const path = svg?.querySelector(":scope > path");
+      const src = document.querySelector('[aria-label="离线词典"] button[data-inline-page="1"]');
+      const mark = document.querySelector('[data-reflow-page="1"] mark[data-reflow-citation="true"]');
+      const dictAside = document.querySelector('[aria-label="离线词典"]')?.getBoundingClientRect();
+      const markRect = mark?.getBoundingClientRect();
+      const pathRect = path?.getBoundingClientRect();
+      return {
+        direction: svg?.getAttribute("data-direction"),
+        linked: src?.getAttribute("data-citation-linked"),
+        markText: mark?.textContent || "",
+        dictLeft: dictAside ? Math.round(dictAside.left) : 0,
+        pathRight: pathRect ? Math.round(pathRect.right) : 0,
+        pathLeft: pathRect ? Math.round(pathRect.left) : 0,
+        markRight: markRect ? Math.round(markRect.right) : 0,
+      };
+    });
+    console.log("REFLOW_RIGHT_CONNECTOR:", JSON.stringify(rightLinkMetrics));
+    assert.equal(rightLinkMetrics.direction, "right-to-left");
+    assert.equal(rightLinkMetrics.linked, "true");
+    assert(
+      /Transcendental Idealism/i.test(rightLinkMetrics.markText),
+      `Expected bilingual altPhrase match on page 1, got "${rightLinkMetrics.markText}"`
+    );
+    assert(
+      rightLinkMetrics.pathRight > rightLinkMetrics.dictLeft &&
+        rightLinkMetrics.pathLeft <= rightLinkMetrics.markRight,
+      "Right-to-left path should span from dictionary sidebar to main highlight"
+    );
+    await assertCleanGeometry(page, "reflow-1440-right-linked");
+    await page.screenshot({ path: path.join(shotsDir, "reflow-1440-right-linked.png"), scale: "css" });
+
+    await mouseClick(page, page.getByRole("button", { name: "关闭引文定位" }));
+    await page.waitForTimeout(80);
+    assert.equal(await page.locator('[data-citation-connector="true"]').count(), 0);
+    assert.equal(await rightP1Btn.getAttribute("data-citation-linked"), null);
+
+    // Switch back to 1280x800 and 目录 tab for typography & selection tests
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await mouseClick(page, page.getByRole("tab", { name: "目录" }));
 
     // 2. Open Aa -> verify default tab is 重排正文 -> change font, size & width -> verify real reflow
     await mouseClick(page, page.getByRole("button", { name: "阅读设置" }));

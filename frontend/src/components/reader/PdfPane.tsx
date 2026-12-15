@@ -537,11 +537,17 @@ export function PdfPane({
     ? nextLayer : null;
   const staleOcr = !!citation?.ocrRevision && !!readyLayer &&
     readyLayer.dataset.ocrRevision !== citation.ocrRevision;
-  const hits = useMemo(
-    () => citation && !citation.unverified && !staleOcr && readyLayer
-      ? citationRects(readyLayer, segments?.[0] ?? citation.phrase, citation.search) : [],
-    [readyLayer, citation, segments, staleOcr]
-  );
+  const hits = useMemo(() => {
+    if (!citation || citation.unverified || staleOcr || !readyLayer) return [];
+    const candidates = [segments?.[0] ?? citation.phrase, ...(citation.altPhrases ?? [])].filter(
+      Boolean
+    );
+    for (const candidate of candidates) {
+      const matched = citationRects(readyLayer, candidate, citation.search);
+      if (matched.length > 0) return matched;
+    }
+    return [];
+  }, [readyLayer, citation, segments, staleOcr]);
   const second = useMemo(
     () => segments && continuation ? citationRects(continuation, segments[1])[0] : undefined,
     [continuation, segments]

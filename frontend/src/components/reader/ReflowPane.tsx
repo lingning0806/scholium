@@ -1,6 +1,7 @@
 import { BookOpenCheck, ChevronDown, ChevronUp, FileImage } from "lucide-react";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
+import type { CitationTarget } from "../../store/readerStore";
 import { useReaderStore } from "../../store/readerStore";
 import type {
   DocSlot,
@@ -52,10 +53,27 @@ function findNormalizedSpan(text: string, needle: string): [number, number] | nu
   return [start, end];
 }
 
+function resolvePageCitationPhrase(
+  blocks: ReflowBlock[],
+  citation?: CitationTarget
+): string | null {
+  if (!citation?.phrase) return null;
+  const candidates = [citation.phrase, ...(citation.altPhrases ?? [])];
+  for (const raw of candidates) {
+    const cand = raw.trim();
+    if (cand.length < 2) continue;
+    if (blocks.some((b) => findNormalizedSpan(b.text, cand) !== null)) {
+      return cand;
+    }
+  }
+  return citation.phrase;
+}
+
 function renderMarkedText(
   text: string,
   citationPhrase: string | null,
-  pageHighlights: HighlightItem[]
+  pageHighlights: HighlightItem[],
+  citationNonce = 0
 ): React.ReactNode {
   const spans: TextSpanMark[] = [];
   if (citationPhrase) {
@@ -93,7 +111,7 @@ function renderMarkedText(
     const slice = text.slice(m.start, m.end);
     if (m.kind === "citation") {
       out.push(
-        <mark key={`c-${idx}`} data-reflow-citation="true">
+        <mark key={`c-${idx}-${citationNonce}`} data-reflow-citation="true">
           {slice}
         </mark>
       );
@@ -116,11 +134,13 @@ export function ReflowPane({
   study,
   bookId,
   slot = "primary",
+  dockLeft = false,
   onSwitchToPdf,
 }: {
   study: React.RefObject<StudyHandle | null>;
   bookId: string;
   slot?: DocSlot;
+  dockLeft?: boolean;
   onSwitchToPdf: (pageNum: number) => void;
 }) {
   const {
@@ -488,10 +508,10 @@ export function ReflowPane({
           if (popover) setPopover(null);
         }}
         onMouseUp={handleMouseUp}
-        className="relative min-h-0 flex-1 overflow-auto px-4 py-6"
+        className="relative min-h-0 flex-1 overflow-auto px-3 py-4"
         style={{ backgroundColor: "var(--reader-desk)" }}
       >
-        <div className="reflow-sheet space-y-6">
+        <div className="reflow-sheet space-y-6" data-dock={dockLeft ? "left" : "center"}>
           {windowRange[0] > 1 && (
             <div className="flex justify-center">
               <button
@@ -533,14 +553,19 @@ export function ReflowPane({
               {pages.map((pg) => {
                 const pgCitation =
                   activeJump && activeJump.pageNum === pg.page_num
-                    ? activeJump.citation?.phrase ?? null
+                    ? resolvePageCitationPhrase(pg.blocks, activeJump.citation)
                     : null;
                 const pgHighlights = highlightsByPage[pg.page_num] ?? [];
                 const bodyBlocks = pg.blocks.filter((b) => b.kind !== "footnote");
                 const footnotes = pg.blocks.filter((b) => b.kind === "footnote");
 
                 const renderBlock = (blk: ReflowBlock) => {
-                  const content = renderMarkedText(blk.text, pgCitation, pgHighlights);
+                  const content = renderMarkedText(
+                    blk.text,
+                    pgCitation,
+                    pgHighlights,
+                    pgCitation ? activeJump?.nonce ?? 0 : 0
+                  );
                   const commonProps = {
                     "data-block-id": blk.block_id,
                     "data-block-bbox": JSON.stringify(blk.bbox),
@@ -589,6 +614,7 @@ export function ReflowPane({
                   >
                     {/* 页码分界条（支持一键回跳核对原页） */}
                     <div
+                      data-reflow-page-header="true"
                       className="flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 text-[11px] font-index select-none"
                       style={{
                         borderColor: "var(--border-hairline)",

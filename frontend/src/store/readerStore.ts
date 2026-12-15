@@ -27,6 +27,7 @@ export interface PaneState {
 
 export interface CitationTarget {
   phrase: string;
+  altPhrases?: string[];
   segments?: [string, string] | null;
   unverified?: boolean;
   ocrRevision?: string;
@@ -41,6 +42,7 @@ export interface PendingJump {
   resume?: boolean;
   nonce: number;
   citation?: CitationTarget;
+  sourceEl?: HTMLElement | null;
 }
 
 interface ReaderStore {
@@ -98,7 +100,13 @@ interface ReaderStore {
 
   setCurrentPage: (slot: DocSlot, pageNum: number, pageLabel?: string) => void;
   setZoom: (slot: DocSlot, zoom: number) => void;
-  jumpToPage: (pageNum: number, bbox?: number[] | null, slot?: DocSlot, citation?: CitationTarget) => void;
+  jumpToPage: (
+    pageNum: number,
+    bbox?: number[] | null,
+    slot?: DocSlot,
+    citation?: CitationTarget,
+    sourceEl?: HTMLElement | null
+  ) => void;
 
   setActiveSelection: (sel: SelectionContext | null) => void;
   setActiveThreadId: (id: string | null) => void;
@@ -245,7 +253,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     schedulePersist(get);
   },
 
-  jumpToPage: (pageNum, bbox = null, slot = "primary", citation) => {
+  jumpToPage: (pageNum, bbox = null, slot = "primary", citation, sourceEl = null) => {
     const total = get().manifest?.primary_doc.page_count ?? 1;
     const safePage = Math.max(1, Math.min(total, pageNum));
     set((s) => ({
@@ -262,6 +270,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         pageNum: safePage,
         bbox,
         citation,
+        sourceEl,
         nonce: Date.now() + Math.random(),
       },
     }));

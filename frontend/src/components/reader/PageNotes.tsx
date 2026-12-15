@@ -206,7 +206,7 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
           {result.lines.map((line, i) => (
             <div key={i} className="flex items-start gap-2">
               <button type="button" className="shrink-0 text-xs cursor-pointer underline text-[var(--accent-gold)]"
-                aria-label={"对照原图第 " + (i+1) + " 行"} onClick={() => jumpToPage(page, line.bbox)}>{i+1}</button>
+                aria-label={"对照原图第 " + (i+1) + " 行"} onClick={(e) => jumpToPage(page, line.bbox, "primary", undefined, e.currentTarget)}>{i+1}</button>
               <span className="min-w-0 break-words">{line.text}
                 {!result.corrected && line.confidence < .8 && <small className="text-[var(--accent-vermilion)]"> · 请核对 {Math.round(line.confidence*100)}%</small>}</span>
             </div>

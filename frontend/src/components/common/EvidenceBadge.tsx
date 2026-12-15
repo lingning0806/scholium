@@ -74,14 +74,14 @@ export function PageAnchor({
 }: {
   pageNum: number;
   endPage?: number;
-  onJump: (pageNum: number) => void;
+  onJump: (pageNum: number, sourceEl?: HTMLElement | null) => void;
 }) {
   const meta = useContext(PageSources)?.[pageNum];
   return (
     <button
       type="button"
       data-inline-page={pageNum}
-      onClick={() => onJump(pageNum)}
+      onClick={(e) => onJump(pageNum, e.currentTarget)}
       title={`跳转至 PDF 第 ${pageNum}${endPage ? `–${endPage}` : ""} 页`}
       className="mx-0.5 inline-flex items-center border px-1.5 py-0.5 align-baseline font-index text-[11px] leading-none rounded-[2px] transition-colors cursor-pointer"
       style={{

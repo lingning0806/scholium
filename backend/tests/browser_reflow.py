@@ -69,10 +69,50 @@ def run(root: Path) -> None:
     import uvicorn
     from fastapi.staticfiles import StaticFiles
     from app.config import get_settings
+    from app.ingest.book_import import import_pdf, local_digest
+    from app.ingest.pdf_extractor import flatten_toc
     from app.main import create_app
+    from app.schemas.prelude import ChapterBrief, GlossaryEntry
+    from app.storage.pack_store import PackStore
 
     get_settings.cache_clear()
     pdf_path = _make_reflow_pdf(work / "重排测试书.pdf")
+    store = PackStore(get_settings())
+    book, _ = import_pdf(store, pdf_path, local_digest(pdf_path), "monograph", "重排测试书")
+    nodes = flatten_toc(store.get_toc(book.book_id).nodes)
+    first_node = nodes[0]
+    store.save_chapter_briefs(
+        book.book_id,
+        [
+            ChapterBrief(
+                node_id=first_node.node_id,
+                title=first_node.title,
+                start_page=1,
+                end_page=15,
+                core_thesis=(
+                    "康德在此处点出认知相继的根本问题：「Appearance is always successive」[[p:1]]。\n\n"
+                    "这一区分决定了随后类比论证的全部走向。"
+                ),
+                argument_steps=["区分领会中的相继与对象中的并存。"],
+                key_terms=["Transcendental Idealism"],
+                key_pages=[1],
+            )
+        ],
+    )
+    store.save_glossary(
+        book.book_id,
+        [
+            GlossaryEntry(
+                id="term-ti",
+                original_term="Transcendental Idealism",
+                language="en",
+                standard_zh="先验观念论",
+                book_specific_sense="康德用以指感性条件与认识形式下的现象立场。",
+                first_page=1,
+                key_pages=[1],
+            )
+        ],
+    )
 
     frontend = ROOT / "frontend"
     dist = root / "dist"
@@ -99,6 +139,7 @@ def run(root: Path) -> None:
             assert server.started
             subprocess.run(
                 ["node", str(frontend / "tests" / "reflowReader.cjs"), url, str(pdf_path), str(shots)],
+                cwd=frontend,
                 check=True,
                 timeout=120,
             )

@@ -23,6 +23,7 @@ import { useReaderStore } from "../../store/readerStore";
 import type { SearchHit } from "../../types/bookpack";
 import { useOcrProgress } from "./OcrProgress";
 import type { StudyHandle } from "./StudyTools";
+import { CitationConnector } from "./CitationConnector";
 import { PdfPane } from "./PdfPane";
 import { QaSidebar } from "./QaSidebar";
 import { ReflowPane } from "./ReflowPane";
@@ -120,6 +121,8 @@ export function ReaderWorkbench() {
   }, [leftWidth, rightWidth]);
 
   const [showToc, setShowToc] = useState(false);
+  const [leftTab, setLeftTab] = useState<"toc" | "chapter">("toc");
+  const workbenchRef = useRef<HTMLDivElement | null>(null);
   const [original, setOriginal] = useState(() => readPreference("scholium.pdf.tone") === "original");
   const fitKey = "scholium.pdf.fit." + manifest?.book_id;
   const modeKey = "scholium.reader.mode." + manifest?.book_id;
@@ -149,6 +152,7 @@ export function ReaderWorkbench() {
   const compact = width < 1120;
   const hideLeft = focus || leftCollapsed || (compact && !showToc);
   const hideRight = focus || rightCollapsed || (compact && !hideLeft);
+  const dockReflowLeft = !hideLeft && !stacked && (hideRight || leftTab === "chapter");
   const minimumDocument = Math.min(540, Math.floor(width / 2));
   const remaining = width - minimumDocument;
   const tocLimit = Math.min(420, Math.max(210, remaining - (hideRight ? 4 : 360 + 8)));
@@ -417,11 +421,14 @@ export function ReaderWorkbench() {
 
       <TextRepair key={manifest.book_id} bookId={manifest.book_id} />
       {/* 三栏主工作区 */}
-      <div className={"relative flex-1 flex overflow-hidden" + (stacked ? " flex-col" : "")}>
+      <div
+        ref={workbenchRef}
+        className={"relative flex-1 flex overflow-hidden" + (stacked ? " flex-col" : "")}
+      >
         {!hideLeft ? (
           <>
             <div style={stacked ? {width:"100%", height:"30%"} : {width:tocWidth}} className="shrink-0 h-full min-w-0 overflow-hidden">
-              <TocSidebar onShowTerms={()=>setShowToc(false)}/>
+              <TocSidebar onShowTerms={()=>setShowToc(false)} onTabChange={setLeftTab}/>
             </div>
             {!stacked && <Divider side="left" value={tocWidth} limit={tocLimit} change={setLeftWidth}/>}
           </>
@@ -507,6 +514,7 @@ export function ReaderWorkbench() {
               study={study}
               bookId={manifest.book_id}
               slot="primary"
+              dockLeft={dockReflowLeft}
               onSwitchToPdf={(pg) => {
                 switchRenderMode("pdf");
                 jumpToPage(pg);
@@ -524,6 +532,11 @@ export function ReaderWorkbench() {
           className="shrink-0 h-full min-w-0 overflow-hidden">
           <QaSidebar />
         </div>
+        <CitationConnector
+          containerRef={workbenchRef}
+          renderMode={renderMode}
+          stacked={stacked}
+        />
       </div>
     </div>
   );

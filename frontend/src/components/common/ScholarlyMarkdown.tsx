@@ -1,16 +1,21 @@
-import React from "react";
-import ReactMarkdown from "react-markdown";
+import React, { createContext, useContext } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { EvidenceTier } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "./EvidenceBadge";
 import { formatDisplayMarkdown } from "./markdownFormat";
+
+type JumpHandler = (pageNum: number, quote?: string, sourceEl?: HTMLElement | null) => void;
+
+const JumpHandlerContext = createContext<JumpHandler>(() => {});
+const REMARK_PLUGINS = [remarkGfm];
 
 const TOKEN_RE =
   /(\[\[p:\d+\]\]|\[原书页码实证\]|\[原书实证(?:\s*p\.\d+)?\]|\[本地库原典实查\]|\[术语库命中\]|\[外部背景\/模型解释\])/g;
 
 function parseInlineTokens(
   text: string,
-  onJumpPage: (pageNum: number, quote?: string) => void
+  onJumpPage: (pageNum: number, quote?: string, sourceEl?: HTMLElement | null) => void
 ): React.ReactNode[] {
   // Normalize legacy anchors only in rendered text, keeping stored Markdown intact.
   const parts = text.replace(
@@ -27,7 +32,7 @@ function parseInlineTokens(
         <PageAnchor
           key={`pg-${idx}`}
           pageNum={Number(pageMatch[1])}
-          onJump={pg => onJumpPage(pg, quote)}
+          onJump={(pg, el) => onJumpPage(pg, quote, el)}
         />
       );
     }
@@ -37,7 +42,7 @@ function parseInlineTokens(
         <span key={`ev-${idx}`} className="inline-flex items-center gap-0.5 mx-0.5">
           <EvidenceBadge tier={"book_text" satisfies EvidenceTier} />
           {pMatch ? (
-            <PageAnchor pageNum={Number(pMatch[1])} onJump={onJumpPage} />
+            <PageAnchor pageNum={Number(pMatch[1])} onJump={(pg, el) => onJumpPage(pg, undefined, el)} />
           ) : null}
         </span>
       );
@@ -69,7 +74,7 @@ function parseInlineTokens(
 
 function renderWithScholarlyNodes(
   children: React.ReactNode,
-  onJumpPage: (pageNum: number, quote?: string) => void
+  onJumpPage: (pageNum: number, quote?: string, sourceEl?: HTMLElement | null) => void
 ): React.ReactNode {
   return React.Children.map(children, (child) => {
     if (typeof child === "string") {
@@ -87,13 +92,54 @@ function renderWithScholarlyNodes(
   });
 }
 
+function ScholarlyBlock({
+  Tag,
+  className,
+  children,
+}: {
+  Tag: "p" | "li" | "blockquote" | "strong" | "em" | "h1" | "h2" | "h3";
+  className?: string;
+  children?: React.ReactNode;
+}) {
+  const onJumpPage = useContext(JumpHandlerContext);
+  return <Tag className={className}>{renderWithScholarlyNodes(children, onJumpPage)}</Tag>;
+}
+
+const SCHOLARLY_COMPONENTS: Components = {
+  // A guide or reply must not contact an image host just by being opened.
+  img: ({ alt }) => (
+    <span className="text-xs text-[var(--text-secondary)]">
+      〔未加载图片{alt ? " · " + alt : ""}〕
+    </span>
+  ),
+  a: ({ href, children }) => (
+    <a className="underline" href={href} rel="noreferrer noopener" target="_blank">
+      {children}
+    </a>
+  ),
+  p: ({ children }) => <ScholarlyBlock Tag="p">{children}</ScholarlyBlock>,
+  li: ({ children }) => <ScholarlyBlock Tag="li">{children}</ScholarlyBlock>,
+  blockquote: ({ children }) => (
+    <ScholarlyBlock Tag="blockquote">{children}</ScholarlyBlock>
+  ),
+  strong: ({ children }) => <ScholarlyBlock Tag="strong">{children}</ScholarlyBlock>,
+  em: ({ children }) => (
+    <ScholarlyBlock Tag="em" className="font-term">
+      {children}
+    </ScholarlyBlock>
+  ),
+  h1: ({ children }) => <ScholarlyBlock Tag="h1">{children}</ScholarlyBlock>,
+  h2: ({ children }) => <ScholarlyBlock Tag="h2">{children}</ScholarlyBlock>,
+  h3: ({ children }) => <ScholarlyBlock Tag="h3">{children}</ScholarlyBlock>,
+};
+
 export function ScholarlyMarkdown({
   content,
   onJumpPage,
   variant = "editorial",
 }: {
   content: string;
-  onJumpPage: (pageNum: number, quote?: string) => void;
+  onJumpPage: JumpHandler;
   variant?: "editorial" | "qa" | "sidebar";
 }) {
   const cls =
@@ -105,30 +151,11 @@ export function ScholarlyMarkdown({
   const displayContent = formatDisplayMarkdown(content);
   return (
     <div className={cls}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          // A guide or reply must not contact an image host just by being opened.
-          img: ({ alt }) => <span className="text-xs text-[var(--text-secondary)]">〔未加载图片{alt ? " · "+alt : ""}〕</span>,
-          a: ({ href, children }) => <a className="underline" href={href} rel="noreferrer noopener" target="_blank">{children}</a>,
-          p: ({ children }) => <p>{renderWithScholarlyNodes(children, onJumpPage)}</p>,
-          li: ({ children }) => <li>{renderWithScholarlyNodes(children, onJumpPage)}</li>,
-          blockquote: ({ children }) => (
-            <blockquote>{renderWithScholarlyNodes(children, onJumpPage)}</blockquote>
-          ),
-          strong: ({ children }) => (
-            <strong>{renderWithScholarlyNodes(children, onJumpPage)}</strong>
-          ),
-          em: ({ children }) => (
-            <em className="font-term">{renderWithScholarlyNodes(children, onJumpPage)}</em>
-          ),
-          h1: ({ children }) => <h1>{renderWithScholarlyNodes(children, onJumpPage)}</h1>,
-          h2: ({ children }) => <h2>{renderWithScholarlyNodes(children, onJumpPage)}</h2>,
-          h3: ({ children }) => <h3>{renderWithScholarlyNodes(children, onJumpPage)}</h3>,
-        }}
-      >
-        {displayContent}
-      </ReactMarkdown>
+      <JumpHandlerContext.Provider value={onJumpPage}>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={SCHOLARLY_COMPONENTS}>
+          {displayContent}
+        </ReactMarkdown>
+      </JumpHandlerContext.Provider>
     </div>
   );
 }

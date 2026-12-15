@@ -152,10 +152,10 @@ function Sources({ query, book }: { query: string; book: string }) {
     </div>
     <p role="status">{status}</p>
     {hits && (!hits.length ? <p>本书可检索文字未命中。</p> : <div className="space-y-2 max-h-44 overflow-auto">
-      {hits.map((h,i)=><button type="button" key={i} className="block w-full text-left cursor-pointer break-words" onClick={() =>
+      {hits.map((h,i)=><button type="button" key={i} className="block w-full text-left cursor-pointer break-words" onClick={(e) =>
         jump(h.page_num, h.bbox ?? null, "primary", h.ocr && h.phrase ? {
           phrase: h.phrase, ocrRevision: h.ocr.revision, quality: h.ocr.quality, search: true,
-        } : undefined)}>
+        } : (h.phrase || query.trim()) ? { phrase: h.phrase || query.trim(), search: true } : undefined, e.currentTarget)}>
         <span className={link}>p.{h.page_num} · {!h.ocr ? "原生文字" : h.ocr.quality==="reviewed" ? "人工校订" : h.ocr.quality==="low" ? "低置信 OCR" : "OCR 待核对"}</span>
         <span className="line-clamp-2">{h.snippet}</span>
       </button>)}
@@ -202,7 +202,7 @@ export function Dictionary({ book }: { book: string }) {
           {t.book && <div className="flex flex-wrap gap-2 items-center">
             <EvidenceBadge tier={t.book.evidence_tier} compact/>
             {Array.from(new Set([t.book.first_page,...(t.book.key_pages ?? [])])).filter(p=>p>0).map(p=>
-              <PageAnchor key={p} pageNum={p} onJump={n=>jumpToPage(n)}/>)}
+              <PageAnchor key={p} pageNum={p} onJump={(n, el) => jumpToPage(n, null, "primary", { phrase: t.zh, altPhrases: t.forms, search: true }, el)}/>)}
           </div>}
         </article>)}
         {results.length > limit && <button className={link+" py-3"} type="button" onClick={()=>setLimit(limit+40)}>显示更多词条</button>}
