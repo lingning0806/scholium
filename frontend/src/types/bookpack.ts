@@ -95,6 +95,74 @@ export interface SegmentsDocument {
   segments: SegmentRecord[];
 }
 
+export interface AlignmentStats {
+  chapter_count: number;
+  link_count: number;
+  high_confidence_count: number;
+  medium_confidence_count: number;
+  low_confidence_count: number;
+  locked_count: number;
+  stale_count: number;
+  manual_anchor_count: number;
+}
+
+export interface ManualAnchorItem {
+  anchor_id: string;
+  pivot_segment_ids: string[];
+  edition_segment_ids: string[];
+  created_at: string;
+  pivot_revision: string;
+  edition_revision: string;
+}
+
+export interface AlignEditionResponse {
+  book_id: string;
+  edition_id: string;
+  pivot_edition_id: string;
+  status: "none" | "ready" | "stale";
+  strategy: string;
+  stats: AlignmentStats;
+  page_label_map: Record<string, number>;
+  chapter_map: { primary_node_id: string; companion_node_id: string; confidence: number }[];
+  updated_at?: string | null;
+  manual_anchors?: ManualAnchorItem[];
+}
+
+export interface ParallelTargetFragment {
+  segment_id: string;
+  kind: "heading" | "paragraph" | "quote" | "footnote";
+  text: string;
+  start_page: number;
+  end_page: number;
+  page_labels: string[];
+  margin_markers: string[];
+}
+
+export interface ParallelSegmentMatch {
+  source_segment_id: string;
+  status: "matched" | "low_confidence" | "unmatched" | "stale";
+  confidence: number;
+  method: string;
+  locked: boolean;
+  stale: boolean;
+  link_id?: string | null;
+  combined_text: string;
+  target_segments: ParallelTargetFragment[];
+}
+
+export interface ParallelPageResponse {
+  book_id: string;
+  source_edition_id: string;
+  target_edition_id: string;
+  target_label: string;
+  target_short_label: string;
+  target_language: string;
+  alignment_status: "none" | "ready" | "stale";
+  start_page: number;
+  end_page: number;
+  matches: ParallelSegmentMatch[];
+}
+
 export interface BookManifest {
   schema_version: string;
   book_id: string;

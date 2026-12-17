@@ -325,7 +325,13 @@ def _group_column(kept: list[_Line], titles: set[str]) -> list[tuple[str, list[_
                     and prev_ln.x1 <= body_x1 - 0.14
                     and bool(_SENTENCE_END_RE.search(prev_ln.text))
                 )
-                split = has_big_gap or has_indent or short_prev_ended
+                multi_block_break = (
+                    prev_ln.block_id != cur_ln.block_id
+                    and prev_ln.sublines >= 2
+                    and cur_ln.sublines >= 2
+                    and bool(_SENTENCE_END_RE.search(prev_ln.text))
+                )
+                split = has_big_gap or has_indent or short_prev_ended or multi_block_break
 
         if split:
             groups.append((cur_role, cur_lines))

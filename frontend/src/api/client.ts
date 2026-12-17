@@ -2,6 +2,8 @@ import type {
   AiConfigResponse,
   AiRuntimeConfig,
   AiTestResult,
+  AlignEditionResponse,
+  AlignmentStats,
   AssetMountStatus,
   BookManifest,
   CitationRef,
@@ -9,6 +11,8 @@ import type {
   EditionSummary,
   HighlightItem,
   HealthRun,
+  ManualAnchorItem,
+  ParallelPageResponse,
   SourcePreview,
   SourceLink,
   ArchivedRun,
@@ -175,6 +179,52 @@ export const api = {
     apiJson<SegmentsDocument>(
       `/books/${bookId}/editions/${encodeURIComponent(editionId)}/segments/rebuild`,
       { method: "POST" }
+    ),
+  alignEdition: (bookId: string, editionId: string) =>
+    apiJson<AlignEditionResponse>(
+      `/books/${bookId}/editions/${encodeURIComponent(editionId)}/align`,
+      { method: "POST" }
+    ),
+  getEditionAlignment: (bookId: string, editionId: string) =>
+    apiJson<AlignEditionResponse>(
+      `/books/${bookId}/editions/${encodeURIComponent(editionId)}/alignment`
+    ),
+  getParallelSegments: (
+    bookId: string,
+    target: string,
+    startPage: number,
+    endPage: number,
+    edition = "primary",
+    minConfidence = 0
+  ) =>
+    apiJson<ParallelPageResponse>(
+      `/books/${bookId}/parallel?edition=${encodeURIComponent(edition)}&target=${encodeURIComponent(target)}&start_page=${startPage}&end_page=${endPage}&min_confidence=${minConfidence}`
+    ),
+  addManualAnchor: (
+    bookId: string,
+    editionId: string,
+    payload: { pivot_segment_ids: string[]; edition_segment_ids: string[] }
+  ) =>
+    apiJson<{
+      book_id: string;
+      edition_id: string;
+      anchor: ManualAnchorItem | null;
+      status: "none" | "ready" | "stale";
+      stats: AlignmentStats;
+    }>(`/books/${bookId}/editions/${encodeURIComponent(editionId)}/anchors`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteManualAnchor: (bookId: string, editionId: string, anchorId: string) =>
+    apiJson<{
+      book_id: string;
+      edition_id: string;
+      deleted_anchor_id: string | null;
+      status: "none" | "ready" | "stale";
+      stats: AlignmentStats;
+    }>(
+      `/books/${bookId}/editions/${encodeURIComponent(editionId)}/anchors/${encodeURIComponent(anchorId)}`,
+      { method: "DELETE" }
     ),
   ocrEngines: () => apiJson<OcrEngines>("/system/ocr"),
   ocrRefiners: () => apiJson<{ refiners: OcrRefinerInfo[] }>("/system/ocr/refiners"),

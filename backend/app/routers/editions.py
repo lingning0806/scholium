@@ -23,11 +23,22 @@ from app.ingest.book_import import _publish_pdf, local_digest
 from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.pdf_extractor import extract_pdf_book
 from app.ingest.segments import build_segments_document
+from app.pipelines.alignment_engine import (
+    align_editions,
+    apply_manual_anchor,
+    remove_manual_anchor,
+    summarize_alignment,
+)
 from app.pipelines.page_repair import RepairConflict
 from app.routers.books import _import_error, _require_local, get_store
-from app.schemas.alignment import AlignmentFile
-from app.schemas.bookpack import BookManifest, EditionEntry, EditionSummary
-from app.schemas.segments import SegmentsDocument
+from app.schemas.alignment import (
+    AlignmentFile,
+    ChapterAlignment,
+    ManualAnchor,
+    SegmentGroupLink,
+)
+from app.schemas.bookpack import BookManifest, DocSlotInfo, EditionEntry, EditionSummary
+from app.schemas.segments import SegmentRecord, SegmentsDocument
 from app.storage.pack_store import (
     IMPORT_LOCK,
     PackStore,
@@ -560,3 +571,474 @@ def rebuild_edition_segments(
     store.save_segments(book_id, seg_doc, resolved.edition_id)
     _mark_stale_alignments(store, book_id, manifest, resolved.edition_id, seg_doc)
     return seg_doc
+
+
+class AlignmentStats(BaseModel):
+    chapter_count: int = 0
+    link_count: int = 0
+    high_confidence_count: int = 0
+    medium_confidence_count: int = 0
+    low_confidence_count: int = 0
+    locked_count: int = 0
+    stale_count: int = 0
+    manual_anchor_count: int = 0
+
+
+class AlignEditionResponse(BaseModel):
+    book_id: str
+    edition_id: str
+    pivot_edition_id: str
+    status: Literal["none", "ready", "stale"]
+    strategy: str
+    stats: AlignmentStats
+    page_label_map: dict[str, int] = Field(default_factory=dict)
+    chapter_map: list[ChapterAlignment] = Field(default_factory=list)
+
+
+class AlignmentDetailResponse(AlignEditionResponse):
+    updated_at: str | None = None
+    manual_anchors: list[ManualAnchor] = Field(default_factory=list)
+    segment_links: list[SegmentGroupLink] | None = None
+
+
+class ManualAnchorRequest(BaseModel):
+    pivot_segment_ids: list[str] = Field(min_length=1, max_length=10)
+    edition_segment_ids: list[str] = Field(min_length=1, max_length=10)
+
+
+class ManualAnchorMutationResponse(BaseModel):
+    book_id: str
+    edition_id: str
+    anchor: ManualAnchor | None = None
+    deleted_anchor_id: str | None = None
+    status: Literal["none", "ready", "stale"]
+    stats: AlignmentStats
+
+
+class ParallelTargetFragment(BaseModel):
+    segment_id: str
+    kind: Literal["heading", "paragraph", "quote", "footnote"] = "paragraph"
+    text: str
+    start_page: int
+    end_page: int
+    page_labels: list[str] = Field(default_factory=list)
+    margin_markers: list[str] = Field(default_factory=list)
+
+
+class ParallelSegmentMatch(BaseModel):
+    source_segment_id: str
+    status: Literal["matched", "low_confidence", "unmatched", "stale"]
+    confidence: float = 0.0
+    method: str = ""
+    locked: bool = False
+    stale: bool = False
+    link_id: str | None = None
+    combined_text: str = ""
+    target_segments: list[ParallelTargetFragment] = Field(default_factory=list)
+
+
+class ParallelPageResponse(BaseModel):
+    book_id: str
+    source_edition_id: str
+    target_edition_id: str
+    target_label: str
+    target_short_label: str
+    target_language: str
+    alignment_status: Literal["none", "ready", "stale"]
+    start_page: int
+    end_page: int
+    matches: list[ParallelSegmentMatch] = Field(default_factory=list)
+
+
+def _get_or_build_segments(
+    store: PackStore,
+    book_id: str,
+    edition_id: str,
+    doc_info: DocSlotInfo,
+    *,
+    persist: bool,
+) -> SegmentsDocument:
+    seg_doc = store.get_segments(book_id, edition_id)
+    if seg_doc is not None:
+        return seg_doc
+    pages_doc = store.get_pages(book_id, slot=edition_id)
+    toc = store.get_toc(book_id, slot=edition_id)
+    seg_doc = build_segments_document(
+        edition_id,
+        doc_info,
+        pages_doc,
+        toc,
+        pack_dir=store.pack_dir(book_id),
+    )
+    if persist:
+        store.save_segments(book_id, seg_doc, edition_id)
+    return seg_doc
+
+
+def _find_same_lang_bridge(
+    store: PackStore,
+    book_id: str,
+    manifest: BookManifest,
+    target_entry: EditionEntry,
+) -> tuple[DocSlotInfo, SegmentsDocument, object, AlignmentFile] | None:
+    target_lang = (target_entry.language or "").split("-")[0].lower()
+    if not target_lang:
+        return None
+    for sibling in manifest.editions:
+        if sibling.edition_id == target_entry.edition_id:
+            continue
+        sib_lang = (sibling.language or "").split("-")[0].lower()
+        if sib_lang != target_lang or sibling.alignment.status != "ready":
+            continue
+        sib_align = store.get_edition_alignment(book_id, sibling.edition_id)
+        if not sib_align.segment_links:
+            continue
+        sib_segs = _get_or_build_segments(store, book_id, sibling.edition_id, sibling.doc, persist=False)
+        sib_toc = store.get_toc(book_id, slot=sibling.edition_id)
+        return sibling.doc, sib_segs, sib_toc, sib_align
+    return None
+
+
+@router.post("/{book_id}/editions/{edition_id}/align", response_model=AlignEditionResponse)
+def align_edition(
+    book_id: str,
+    edition_id: str,
+    request: Request,
+    store: PackStore = Depends(get_store),
+) -> AlignEditionResponse:
+    _require_local(request)
+    try:
+        validate_edition_id(edition_id)
+        manifest, target_res = store.resolve_edition(book_id, edition_id)
+        _, pivot_res = store.resolve_edition(book_id, manifest.alignment_pivot_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    if target_res.entry is None:
+        raise HTTPException(422, "不能将主版本自身作为对齐目标。")
+
+    pivot_pages = store.get_pages(book_id, slot=pivot_res.edition_id)
+    target_pages = store.get_pages(book_id, slot=target_res.edition_id)
+    pivot_toc = store.get_toc(book_id, slot=pivot_res.edition_id)
+    target_toc = store.get_toc(book_id, slot=target_res.edition_id)
+    pivot_segs = _get_or_build_segments(store, book_id, pivot_res.edition_id, pivot_res.doc, persist=True)
+    target_segs = _get_or_build_segments(store, book_id, target_res.edition_id, target_res.doc, persist=True)
+    existing = store.get_edition_alignment(book_id, target_res.edition_id)
+    bridge = _find_same_lang_bridge(store, book_id, manifest, target_res.entry)
+
+    alignment, strategy = align_editions(
+        pivot_edition_id=pivot_res.edition_id,
+        target_edition_id=target_res.edition_id,
+        pivot_doc=pivot_res.doc,
+        target_doc=target_res.doc,
+        pivot_pages=pivot_pages,
+        target_pages=target_pages,
+        pivot_toc=pivot_toc,
+        target_toc=target_toc,
+        pivot_segments=pivot_segs,
+        target_segments=target_segs,
+        existing_alignment=existing,
+        bridge=bridge,  # type: ignore[arg-type]
+    )
+
+    new_status: Literal["none", "ready", "stale"] = (
+        "none" if strategy == "scan_only_pending_ocr" else "ready"
+    )
+    target_res.entry.alignment.status = new_status
+    target_res.entry.alignment.strategy = strategy
+    target_res.entry.alignment.updated_at = utc_now_iso()
+    target_res.entry.updated_at = target_res.entry.alignment.updated_at
+    store.save_edition_alignment(book_id, target_res.edition_id, alignment)
+    store.save_manifest(manifest)
+
+    return AlignEditionResponse(
+        book_id=book_id,
+        edition_id=target_res.edition_id,
+        pivot_edition_id=pivot_res.edition_id,
+        status=new_status,
+        strategy=strategy,
+        stats=AlignmentStats(**summarize_alignment(alignment)),
+        page_label_map=alignment.page_label_map,
+        chapter_map=alignment.chapter_map,
+    )
+
+
+@router.get("/{book_id}/editions/{edition_id}/alignment", response_model=AlignmentDetailResponse)
+def get_edition_alignment_detail(
+    book_id: str,
+    edition_id: str,
+    include_links: bool = Query(default=False),
+    store: PackStore = Depends(get_store),
+) -> AlignmentDetailResponse:
+    try:
+        validate_edition_id(edition_id)
+        manifest, target_res = store.resolve_edition(book_id, edition_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    if target_res.entry is None:
+        raise HTTPException(422, "主版本无独立对齐表。")
+    alignment = store.get_edition_alignment(book_id, target_res.edition_id)
+    return AlignmentDetailResponse(
+        book_id=book_id,
+        edition_id=target_res.edition_id,
+        pivot_edition_id=alignment.pivot_edition_id or manifest.alignment_pivot_id,
+        status=target_res.entry.alignment.status,
+        strategy=target_res.entry.alignment.strategy or "",
+        updated_at=target_res.entry.alignment.updated_at,
+        stats=AlignmentStats(**summarize_alignment(alignment)),
+        page_label_map=alignment.page_label_map,
+        chapter_map=alignment.chapter_map,
+        manual_anchors=alignment.manual_anchors,
+        segment_links=alignment.segment_links if include_links else None,
+    )
+
+
+@router.get("/{book_id}/parallel", response_model=ParallelPageResponse)
+def get_parallel_segments(
+    book_id: str,
+    target: str = Query(..., min_length=1),
+    edition: str = Query(default="primary"),
+    start_page: int = Query(default=1, ge=1),
+    end_page: int = Query(default=1, ge=1),
+    min_confidence: float = Query(default=0.0, ge=0.0, le=1.0),
+    store: PackStore = Depends(get_store),
+) -> ParallelPageResponse:
+    try:
+        manifest, src_res = store.resolve_edition(book_id, edition)
+        _, dst_res = store.resolve_edition(book_id, target)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    if src_res.edition_id == dst_res.edition_id:
+        raise HTTPException(422, "当前主读版本与对照版本不能相同。")
+
+    pivot_id = manifest.alignment_pivot_id
+    if pivot_id not in (src_res.edition_id, dst_res.edition_id):
+        raise HTTPException(422, "V1 阶段仅支持中心版本与各挂接版本之间的双向对照。")
+
+    reverse = src_res.edition_id != pivot_id
+    aligned_entry = src_res.entry if reverse else dst_res.entry
+    if aligned_entry is None:
+        raise HTTPException(422, "所选对照槽位暂不支持多版本对齐。")
+
+    alignment = store.get_edition_alignment(book_id, aligned_entry.edition_id)
+    src_segs = _get_or_build_segments(store, book_id, src_res.edition_id, src_res.doc, persist=False)
+    dst_segs = _get_or_build_segments(store, book_id, dst_res.edition_id, dst_res.doc, persist=False)
+    dst_by_id: dict[str, SegmentRecord] = {s.segment_id: s for s in dst_segs.segments}
+
+    # Map physical pages in target edition to printed labels when available.
+    phys_to_printed: dict[int, str] = {}
+    if not reverse:
+        phys_to_printed = {phys: prt for prt, phys in alignment.page_label_map.items()}
+    else:
+        try:
+            dst_pages = store.get_pages(book_id, slot=dst_res.edition_id)
+            for pg in dst_pages.pages:
+                if pg.page_label and pg.page_label != str(pg.page_num):
+                    phys_to_printed[pg.page_num] = pg.page_label
+        except FileNotFoundError:
+            pass
+
+    lo = start_page
+    hi = max(lo, end_page)
+    visible_src = [
+        seg for seg in src_segs.segments if any(lo <= frag.page_num <= hi for frag in seg.fragments)
+    ]
+
+    link_by_src: dict[str, SegmentGroupLink] = {}
+    for lnk in alignment.segment_links:
+        keys = lnk.edition_segment_ids if reverse else lnk.pivot_segment_ids
+        for sid in keys:
+            prev = link_by_src.get(sid)
+            if prev is None or (lnk.locked and not prev.locked) or lnk.confidence > prev.confidence:
+                link_by_src[sid] = lnk
+
+    matches: list[ParallelSegmentMatch] = []
+    for seg in visible_src:
+        lnk = link_by_src.get(seg.segment_id)
+        if lnk is None:
+            matches.append(ParallelSegmentMatch(source_segment_id=seg.segment_id, status="unmatched"))
+            continue
+
+        dst_ids = lnk.pivot_segment_ids if reverse else lnk.edition_segment_ids
+        t_records = [dst_by_id[tid] for tid in dst_ids if tid in dst_by_id]
+        if not t_records:
+            matches.append(ParallelSegmentMatch(source_segment_id=seg.segment_id, status="unmatched"))
+            continue
+
+        if lnk.stale:
+            st: Literal["matched", "low_confidence", "unmatched", "stale"] = "stale"
+        elif lnk.confidence < max(0.52, min_confidence):
+            st = "low_confidence"
+        else:
+            st = "matched"
+
+        frags: list[ParallelTargetFragment] = []
+        for tr in t_records:
+            pages = [f.page_num for f in tr.fragments] or [1]
+            labels: list[str] = []
+            for pnum in sorted(set(pages)):
+                lbl = phys_to_printed.get(pnum) or next(
+                    (f.page_label for f in tr.fragments if f.page_num == pnum and f.page_label), str(pnum)
+                )
+                labels.append(lbl)
+            frags.append(
+                ParallelTargetFragment(
+                    segment_id=tr.segment_id,
+                    kind=tr.kind,
+                    text=tr.text,
+                    start_page=min(pages),
+                    end_page=max(pages),
+                    page_labels=labels,
+                    margin_markers=list(tr.margin_markers),
+                )
+            )
+
+        matches.append(
+            ParallelSegmentMatch(
+                source_segment_id=seg.segment_id,
+                status=st,
+                confidence=lnk.confidence,
+                method=lnk.method,
+                locked=lnk.locked,
+                stale=lnk.stale,
+                link_id=lnk.link_id,
+                combined_text="\n\n".join(f.text for f in frags),
+                target_segments=frags,
+            )
+        )
+
+    return ParallelPageResponse(
+        book_id=book_id,
+        source_edition_id=src_res.edition_id,
+        target_edition_id=dst_res.edition_id,
+        target_label=dst_res.label,
+        target_short_label=dst_res.short_label,
+        target_language=dst_res.doc.language,
+        alignment_status=aligned_entry.alignment.status,
+        start_page=lo,
+        end_page=hi,
+        matches=matches,
+    )
+
+
+@router.post("/{book_id}/editions/{edition_id}/anchors", response_model=ManualAnchorMutationResponse)
+def pin_manual_anchor(
+    book_id: str,
+    edition_id: str,
+    req: ManualAnchorRequest,
+    request: Request,
+    store: PackStore = Depends(get_store),
+) -> ManualAnchorMutationResponse:
+    _require_local(request)
+    try:
+        validate_edition_id(edition_id)
+        manifest, target_res = store.resolve_edition(book_id, edition_id)
+        _, pivot_res = store.resolve_edition(book_id, manifest.alignment_pivot_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    if target_res.entry is None:
+        raise HTTPException(422, "不能对主版本自身添加重锚。")
+
+    pivot_toc = store.get_toc(book_id, slot=pivot_res.edition_id)
+    target_toc = store.get_toc(book_id, slot=target_res.edition_id)
+    pivot_segs = _get_or_build_segments(store, book_id, pivot_res.edition_id, pivot_res.doc, persist=True)
+    target_segs = _get_or_build_segments(store, book_id, target_res.edition_id, target_res.doc, persist=True)
+    alignment = store.get_edition_alignment(book_id, target_res.edition_id)
+    if not alignment.target_edition_id:
+        alignment.pivot_edition_id = pivot_res.edition_id
+        alignment.target_edition_id = target_res.edition_id
+
+    try:
+        updated, anchor = apply_manual_anchor(
+            alignment=alignment,
+            pivot_doc=pivot_res.doc,
+            target_doc=target_res.doc,
+            pivot_toc=pivot_toc,
+            target_toc=target_toc,
+            pivot_segments=pivot_segs,
+            target_segments=target_segs,
+            pivot_segment_ids=req.pivot_segment_ids,
+            edition_segment_ids=req.edition_segment_ids,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    target_res.entry.alignment.status = "ready"
+    target_res.entry.alignment.updated_at = utc_now_iso()
+    target_res.entry.updated_at = target_res.entry.alignment.updated_at
+    store.save_edition_alignment(book_id, target_res.edition_id, updated)
+    store.save_manifest(manifest)
+
+    return ManualAnchorMutationResponse(
+        book_id=book_id,
+        edition_id=target_res.edition_id,
+        anchor=anchor,
+        status=target_res.entry.alignment.status,
+        stats=AlignmentStats(**summarize_alignment(updated)),
+    )
+
+
+@router.delete("/{book_id}/editions/{edition_id}/anchors/{anchor_id}", response_model=ManualAnchorMutationResponse)
+def unpin_manual_anchor(
+    book_id: str,
+    edition_id: str,
+    anchor_id: str,
+    request: Request,
+    store: PackStore = Depends(get_store),
+) -> ManualAnchorMutationResponse:
+    _require_local(request)
+    try:
+        validate_edition_id(edition_id)
+        manifest, target_res = store.resolve_edition(book_id, edition_id)
+        _, pivot_res = store.resolve_edition(book_id, manifest.alignment_pivot_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    if target_res.entry is None:
+        raise HTTPException(422, "主版本无人工锚点。")
+
+    pivot_toc = store.get_toc(book_id, slot=pivot_res.edition_id)
+    target_toc = store.get_toc(book_id, slot=target_res.edition_id)
+    pivot_segs = _get_or_build_segments(store, book_id, pivot_res.edition_id, pivot_res.doc, persist=False)
+    target_segs = _get_or_build_segments(store, book_id, target_res.edition_id, target_res.doc, persist=False)
+    alignment = store.get_edition_alignment(book_id, target_res.edition_id)
+
+    try:
+        updated = remove_manual_anchor(
+            alignment=alignment,
+            anchor_id=anchor_id,
+            pivot_doc=pivot_res.doc,
+            target_doc=target_res.doc,
+            pivot_toc=pivot_toc,
+            target_toc=target_toc,
+            pivot_segments=pivot_segs,
+            target_segments=target_segs,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    target_res.entry.alignment.updated_at = utc_now_iso()
+    target_res.entry.updated_at = target_res.entry.alignment.updated_at
+    store.save_edition_alignment(book_id, target_res.edition_id, updated)
+    store.save_manifest(manifest)
+
+    return ManualAnchorMutationResponse(
+        book_id=book_id,
+        edition_id=target_res.edition_id,
+        deleted_anchor_id=anchor_id,
+        status=target_res.entry.alignment.status,
+        stats=AlignmentStats(**summarize_alignment(updated)),
+    )
