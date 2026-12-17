@@ -9,7 +9,7 @@ export type EvidenceTier =
 export type DocSlot = "primary" | "companion";
 
 export interface DocSlotInfo {
-  slot: DocSlot;
+  slot: string;
   source_type: "pdf" | "epub" | "markdown";
   abs_path: string;
   sha256: string;
@@ -21,6 +21,78 @@ export interface DocSlotInfo {
   avg_chars_per_page: number;
   toc_source: "pdf_outline" | "heuristic" | "markdown_headings" | "epub_toc";
   extracted_at: string;
+}
+
+export interface EditionEntry {
+  edition_id: string;
+  label: string;
+  short_label: string;
+  language: string;
+  translator?: string | null;
+  year?: number | null;
+  doc: DocSlotInfo;
+  alignment: {
+    status: "none" | "ready" | "stale";
+    strategy?: string | null;
+    updated_at?: string | null;
+  };
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EditionSummary {
+  edition_id: string;
+  is_primary: boolean;
+  is_pivot: boolean;
+  label: string;
+  short_label: string;
+  language: string;
+  source_type: "pdf" | "epub" | "markdown";
+  page_count: number;
+  translator?: string | null;
+  year?: number | null;
+  source_exists: boolean;
+  segment_count: number;
+  alignment_status: "none" | "ready" | "stale";
+}
+
+export interface SourceSpan {
+  page_num: number;
+  page_label: string;
+  block_ids: string[];
+  bbox: number[];
+  text: string;
+  char_start: number;
+  char_end: number;
+  reflow_block_id?: string | null;
+  margin_markers: string[];
+  spine_href?: string | null;
+}
+
+export interface SegmentRecord {
+  segment_id: string;
+  edition_id: string;
+  source_revision: string;
+  kind: "heading" | "paragraph" | "quote" | "footnote";
+  level: number;
+  chapter_id?: string | null;
+  chapter_title?: string | null;
+  text: string;
+  normalized_hash: string;
+  prefix: string;
+  suffix: string;
+  margin_markers: string[];
+  fragments: SourceSpan[];
+  stale: boolean;
+}
+
+export interface SegmentsDocument {
+  schema_version: string;
+  edition_id: string;
+  source_sha256: string;
+  source_revision: string;
+  segment_count: number;
+  segments: SegmentRecord[];
 }
 
 export interface BookManifest {
@@ -38,6 +110,8 @@ export interface BookManifest {
     strategy?: string | null;
     updated_at?: string | null;
   };
+  alignment_pivot_id?: string;
+  editions?: EditionEntry[];
   prelude_state: PreludeCoverage & {
     status: "idle" | "running" | "paused" | "ready" | "error";
     profile_used?: "article" | "monograph" | null;
@@ -67,6 +141,7 @@ export interface LibraryBookItem {
   local_copy?: boolean;
   source_exists: boolean;
   has_companion: boolean;
+  edition_count?: number;
   has_text_layer: boolean;
   textless_count: number;
   updated_at: string;
@@ -82,7 +157,7 @@ export interface TocNode {
 }
 
 export interface TocDocument {
-  doc_slot: DocSlot;
+  doc_slot: string;
   nodes: TocNode[];
 }
 
@@ -113,6 +188,10 @@ export interface ReflowBlock {
   level: number;
   continued_from_prev: boolean;
   margin_markers?: string[];
+  source_block_ids?: string[];
+  segment_id?: string | null;
+  fragment_index?: number;
+  fragment_count?: number;
 }
 
 export interface InlineNoteItem {
@@ -228,7 +307,7 @@ export interface HighlightItem {
   study?: StudyNote | null;
   ocr_revision?: string | null;
   highlight_id: string;
-  doc_slot: DocSlot;
+  doc_slot: string;
   page_num: number;
   text: string;
   rects: number[][];

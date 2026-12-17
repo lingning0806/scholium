@@ -18,9 +18,9 @@ class EvidenceTier(str, Enum):
 
 
 class DocSlotInfo(BaseModel):
-    """单文档槽位元数据（primary 与 companion 共用同构契约）。"""
+    """单文档槽位元数据（primary、companion 与 editions 共用同构契约）。"""
 
-    slot: Literal["primary", "companion"]
+    slot: str = "primary"
     source_type: Literal["pdf", "epub", "markdown"] = "pdf"
     abs_path: str
     sha256: str
@@ -72,8 +72,41 @@ class PreludeState(BaseModel):
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
+class EditionEntry(BaseModel):
+    """挂接在主书包下的对照语言/译本/原典版本元数据。"""
+
+    edition_id: str
+    label: str
+    short_label: str
+    language: str = "en"
+    translator: str | None = None
+    year: int | None = None
+    doc: DocSlotInfo
+    alignment: AlignmentMeta = Field(default_factory=AlignmentMeta)
+    created_at: str
+    updated_at: str
+
+
+class EditionSummary(BaseModel):
+    """面向前端版本选择器的轻量版本摘要。"""
+
+    edition_id: str
+    is_primary: bool = False
+    is_pivot: bool = False
+    label: str
+    short_label: str
+    language: str
+    source_type: Literal["pdf", "epub", "markdown"] = "pdf"
+    page_count: int = 0
+    translator: str | None = None
+    year: int | None = None
+    source_exists: bool = True
+    segment_count: int = 0
+    alignment_status: Literal["none", "ready", "stale"] = "none"
+
+
 class BookManifest(BaseModel):
-    """伴生包根清单 manifest.json（从第一天按双文档槽位设计）。"""
+    """伴生包根清单 manifest.json（以 primary_doc 为权威主轴，支持多版本 editions）。"""
 
     schema_version: str = "1.0.0"
     book_id: str
@@ -85,6 +118,8 @@ class BookManifest(BaseModel):
     primary_doc: DocSlotInfo
     companion_doc: DocSlotInfo | None = None
     alignment: AlignmentMeta = Field(default_factory=AlignmentMeta)
+    alignment_pivot_id: str = "primary"
+    editions: list[EditionEntry] = Field(default_factory=list)
     prelude_state: PreludeState = Field(default_factory=PreludeState)
     created_at: str
     updated_at: str
@@ -108,6 +143,7 @@ class LibraryBookItem(BaseModel):
     local_copy: bool = False
     source_exists: bool = True
     has_companion: bool = False
+    edition_count: int = 0
     has_text_layer: bool = True
     textless_count: int = 0
     updated_at: str
@@ -123,7 +159,7 @@ class TocNode(BaseModel):
 
 
 class TocDocument(BaseModel):
-    doc_slot: Literal["primary", "companion"] = "primary"
+    doc_slot: str = "primary"
     nodes: list[TocNode] = Field(default_factory=list)
 
 
@@ -146,6 +182,10 @@ class ReflowBlock(BaseModel):
     level: int = 0
     continued_from_prev: bool = False
     margin_markers: list[str] = Field(default_factory=list)
+    source_block_ids: list[str] = Field(default_factory=list)
+    segment_id: str | None = None
+    fragment_index: int = 0
+    fragment_count: int = 1
 
 
 class InlineNoteItem(BaseModel):
@@ -185,7 +225,7 @@ class PagesDocument(BaseModel):
     extractor_version: int | None = None
     source_sha256: str | None = None
     payload_sha256: str | None = None
-    doc_slot: Literal["primary", "companion"] = "primary"
+    doc_slot: str = "primary"
     page_count: int
     pages: list[PageData] = Field(default_factory=list)
 
@@ -231,7 +271,7 @@ class HighlightItem(BaseModel):
     study: StudyNote | None = None
     ocr_revision: str | None = None
     highlight_id: str
-    doc_slot: Literal["primary", "companion"] = "primary"
+    doc_slot: str = "primary"
     page_num: int
     text: str
     rects: list[list[float]] = Field(default_factory=list)

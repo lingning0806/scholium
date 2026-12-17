@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app.storage.local_files import is_placeholder
 from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.pdf_extractor import assign_chapter_ids, compute_sha256, extract_pdf_book
+from app.ingest.segments import build_segments_document
 from app.pipelines.citation_index import CitationIndex
 from app.schemas.bookpack import BookManifest, PagesDocument
 from app.storage.pack_store import PackStore
@@ -54,8 +55,18 @@ def _pdf_hash(path: Path, revision: tuple[int, ...]) -> str:
     return compute_sha256(path)
 
 
-def check_source(manifest: BookManifest, *, fresh: bool = False) -> Path:
-    source = manifest.primary_doc
+def check_source(manifest: BookManifest, *, fresh: bool = False, edition_id: str = "primary") -> Path:
+    if edition_id == "primary":
+        source = manifest.primary_doc
+    elif edition_id == "companion":
+        if manifest.companion_doc is None:
+            raise MissingPDF("未挂载对照原件")
+        source = manifest.companion_doc
+    else:
+        entry = next((ed for ed in manifest.editions if ed.edition_id == edition_id), None)
+        if entry is None:
+            raise MissingPDF(f"未找到版本原件记录: {edition_id}")
+        source = entry.doc
     expected_ext = ".epub" if source.source_type == "epub" else ".pdf"
     label = "EPUB" if source.source_type == "epub" else "PDF"
     src_path = Path(source.abs_path)
@@ -141,6 +152,18 @@ def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:
             staged.save_pages(book_id, extracted.pages)
             if notes_by_page is not None:
                 staged.save_notes(book_id, notes_by_page)
+            prev_segments = store.get_segments(book_id, "primary")
+            rebuilt_segments = None
+            if prev_segments is not None:
+                rebuilt_segments = build_segments_document(
+                    "primary",
+                    source,
+                    extracted.pages,
+                    store.get_toc(book_id),
+                    pack_dir=root,
+                    prev_doc=prev_segments,
+                )
+                staged.save_segments(book_id, rebuilt_segments, "primary")
             index = CitationIndex(staged, book_id, force=True)
             _ = index.pages  # Validate even when the book has no citations yet.
             report = index.reverify(store.get_prelude_bundle(book_id), store.get_threads(book_id))
@@ -152,6 +175,8 @@ def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:
             replace_names = ["workspace/prelude_locations.json", "workspace/qa_locations.json", "primary/pages.json"]
             if notes_by_page is not None:
                 replace_names.append("primary/notes.json")
+            if rebuilt_segments is not None:
+                replace_names.append("primary/segments.json")
             for name in replace_names:
                 os.replace(staged.pack_dir(book_id) / name, root / name)
             return {"pages": source.page_count, **report}

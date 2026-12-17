@@ -378,6 +378,7 @@ def build_reflow_page(
                 bbox=_union_bbox(grp),
                 level=2 if kind == "heading" else 0,
                 continued_from_prev=continued,
+                source_block_ids=list(dict.fromkeys(ln.block_id for ln in grp if ln.block_id)),
             )
         )
         if role != "footnote":
@@ -417,6 +418,41 @@ def build_reflow_page(
             blocks=out_blocks,
         ),
         ends_mid_sentence,
+    )
+
+
+def build_epub_reflow_page(
+    page: PageData,
+    *,
+    chapter_title: str | None = None,
+) -> ReflowPage:
+    """Build deterministic ReflowPage for an already-structured EPUB virtual page."""
+    rblocks = [
+        ReflowBlock(
+            block_id=f"p{page.page_num}-r{idx}",
+            kind=(
+                "heading"
+                if b.kind == "heading"
+                else (
+                    "footnote"
+                    if b.kind == "footnote"
+                    else ("quote" if len(b.bbox) == 4 and b.bbox[0] >= 0.14 else "paragraph")
+                )
+            ),
+            text=b.text,
+            bbox=b.bbox,
+            level=1 if b.kind == "heading" else 0,
+            source_block_ids=[b.block_id] if b.block_id else [],
+        )
+        for idx, b in enumerate(page.blocks, 1)
+        if b.kind != "header_footer" and b.text.strip()
+    ]
+    return ReflowPage(
+        page_num=page.page_num,
+        page_label=page.page_label,
+        chapter_title=chapter_title,
+        source="native" if rblocks else "scan_only",
+        blocks=rblocks,
     )
 
 

@@ -11,7 +11,7 @@ from app.storage.pack_store import PackStore
 from app.pipelines import ocr_refine
 from app.pipelines.ocr_jobs import OcrJobs
 from app.storage.health_journal import maintenance_owner
-from app.routers import books, extensions, library_health, ocr, prelude, qa, translation
+from app.routers import books, editions, extensions, library_health, ocr, prelude, qa, translation
 
 
 def create_app() -> FastAPI:
@@ -69,6 +69,7 @@ def create_app() -> FastAPI:
     app.state.library_health = library_health.LibraryHealth()
     app.include_router(library_health.router)
     app.include_router(books.router)
+    app.include_router(editions.router)
     app.include_router(ocr.router)
     app.include_router(prelude.router)
     app.include_router(qa.router)

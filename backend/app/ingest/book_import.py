@@ -13,6 +13,7 @@ from app.storage.local_files import is_placeholder
 from app.pipelines.source_relink import update_source_path
 from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.pdf_extractor import compute_sha256, extract_pdf_book
+from app.ingest.segments import build_segments_document
 from app.pipelines.page_repair import ChangedPDF, MissingPDF, RepairConflict, check_source
 from app.schemas.bookpack import BookManifest, InlineNoteItem, ReadingState
 from app.storage.pack_store import PackStore, IMPORT_LOCK
@@ -110,6 +111,11 @@ def _import_source(
             stage.save_pages(bid, extracted.pages)
             if notes_by_page:
                 stage.save_notes(bid, notes_by_page)
+            stage.save_segments(
+                bid,
+                build_segments_document("primary", book.primary_doc, extracted.pages, extracted.toc),
+                "primary",
+            )
             stage.save_structure_map(bid, extracted.structure_map)
             stage.save_alignment_stub(bid)
             scan = not book.primary_doc.has_text_layer

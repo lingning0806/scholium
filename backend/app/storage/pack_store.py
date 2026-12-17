@@ -11,6 +11,7 @@ import zipfile
 import zlib
 from threading import Lock
 from pathlib import PureWindowsPath
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar
@@ -23,6 +24,8 @@ from app.schemas.alignment import AlignmentFile
 from app.storage.page_integrity import payload_digest, validate_pages
 from app.schemas.bookpack import (
     BookManifest,
+    DocSlotInfo,
+    EditionEntry,
     HighlightItem,
     InlineNoteItem,
     LibraryBookItem,
@@ -31,6 +34,7 @@ from app.schemas.bookpack import (
     StructureMap,
     TocDocument,
 )
+from app.schemas.segments import SegmentsDocument
 from app.schemas.prelude import (
     ChapterBrief,
     CitationEntry,
@@ -98,9 +102,60 @@ ZIP_LIMIT = 200 * 1024 * 1024
 IMPORT_LOCK = Lock()
 
 
+_EDITION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_RESERVED_EDITION_IDS = {"primary", "companion", "con", "prn", "aux", "nul"}
+_LANG_SHORT_LABELS = {
+    "zh": "中",
+    "en": "EN",
+    "de": "DE",
+    "fr": "FR",
+    "ja": "JA",
+    "la": "LA",
+    "el": "EL",
+}
+
+
 def validate_book_id(book_id: str) -> None:
     if not re.fullmatch(r"[\w-][\w.-]*", book_id) or ".." in book_id:
         raise ValueError("非法书包 ID")
+
+
+class EditionNotFound(FileNotFoundError):
+    """Raised when a requested edition or companion slot is absent."""
+
+
+class InvalidEditionId(ValueError):
+    """Raised when an edition identifier violates validation rules."""
+
+
+def validate_edition_id(edition_id: str) -> None:
+    if (
+        not _EDITION_ID_RE.fullmatch(edition_id)
+        or edition_id in _RESERVED_EDITION_IDS
+        or ".." in edition_id
+        or PureWindowsPath(edition_id).is_reserved()
+    ):
+        raise InvalidEditionId("非法版本 ID")
+
+
+def default_short_label(language: str) -> str:
+    code = (language or "").strip().lower().split("-")[0].split("_")[0]
+    if code in _LANG_SHORT_LABELS:
+        return _LANG_SHORT_LABELS[code]
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "", language or "").upper()
+    return cleaned[:4] or "ED"
+
+
+@dataclass(frozen=True)
+class ResolvedEdition:
+    edition_id: str
+    is_primary: bool
+    is_companion: bool
+    doc: DocSlotInfo
+    label: str
+    short_label: str
+    storage_dir: Path
+    entry: EditionEntry | None = None
 
 
 def _member_parts(info: zipfile.ZipInfo) -> list[str]:
@@ -275,6 +330,7 @@ class PackStore:
                     ),
                     source_exists=source_exists,
                     has_companion=manifest.companion_doc is not None,
+                    edition_count=len(manifest.editions),
                     has_text_layer=manifest.primary_doc.has_text_layer,
                     textless_count=len(manifest.primary_doc.textless_pages),
                     updated_at=manifest.updated_at,
@@ -287,36 +343,109 @@ class PackStore:
         items = self.list_books()
         atomic_write_json(self.index_path, items)
 
-    # === primary / companion 文档缓存 ===
+    # === primary / companion / editions 文档缓存 ===
+
+    def edition_dir(self, book_id: str, edition_id: str = "primary") -> Path:
+        pdir = self.pack_dir(book_id)
+        if edition_id == "primary":
+            return pdir / "primary"
+        if edition_id == "companion":
+            return pdir / "companion"
+        validate_edition_id(edition_id)
+        return pdir / "editions" / edition_id
+
+    def resolve_edition(
+        self,
+        book_id: str,
+        edition_id: str | None = None,
+        *,
+        slot: str = "primary",
+    ) -> tuple[BookManifest, ResolvedEdition]:
+        manifest = self.get_manifest(book_id)
+        target = edition_id if edition_id is not None else slot
+        if target == "primary":
+            return manifest, ResolvedEdition(
+                edition_id="primary",
+                is_primary=True,
+                is_companion=False,
+                doc=manifest.primary_doc,
+                label=manifest.title,
+                short_label=default_short_label(manifest.primary_doc.language),
+                storage_dir=self.edition_dir(book_id, "primary"),
+                entry=None,
+            )
+        if target == "companion":
+            if manifest.companion_doc is None:
+                raise EditionNotFound(f"未挂载 companion 文档: {book_id}")
+            return manifest, ResolvedEdition(
+                edition_id="companion",
+                is_primary=False,
+                is_companion=True,
+                doc=manifest.companion_doc,
+                label=f"{manifest.title}（对照）",
+                short_label=default_short_label(manifest.companion_doc.language),
+                storage_dir=self.edition_dir(book_id, "companion"),
+                entry=None,
+            )
+        validate_edition_id(target)
+        for entry in manifest.editions:
+            if entry.edition_id == target:
+                return manifest, ResolvedEdition(
+                    edition_id=entry.edition_id,
+                    is_primary=False,
+                    is_companion=False,
+                    doc=entry.doc,
+                    label=entry.label,
+                    short_label=entry.short_label,
+                    storage_dir=self.edition_dir(book_id, entry.edition_id),
+                    entry=entry,
+                )
+        raise EditionNotFound(f"未找到版本: {target}")
 
     def save_toc(self, book_id: str, toc: TocDocument, slot: str = "primary") -> None:
-        pdir = self.ensure_pack_layout(book_id)
-        atomic_write_json(pdir / slot / "toc.json", toc)
+        self.ensure_pack_layout(book_id)
+        atomic_write_json(self.edition_dir(book_id, slot) / "toc.json", toc)
 
     def get_toc(self, book_id: str, slot: str = "primary") -> TocDocument:
-        path = self.pack_dir(book_id) / slot / "toc.json"
+        path = self.edition_dir(book_id, slot) / "toc.json"
         if not path.is_file():
-            return TocDocument(doc_slot=slot)  # type: ignore[arg-type]
+            return TocDocument(doc_slot=slot)
         return TocDocument.model_validate_json(path.read_text(encoding="utf-8"))
 
     def save_pages(
         self, book_id: str, pages_doc: PagesDocument, slot: str = "primary"
     ) -> None:
-        pdir = self.ensure_pack_layout(book_id)
+        self.ensure_pack_layout(book_id)
         if pages_doc.extractor_version is not None:
             pages_doc.payload_sha256 = payload_digest(pages_doc)
-        atomic_write_json(pdir / slot / "pages.json", pages_doc)
+        atomic_write_json(self.edition_dir(book_id, slot) / "pages.json", pages_doc)
 
     def get_pages(self, book_id: str, slot: str = "primary") -> PagesDocument:
-        path = self.pack_dir(book_id) / slot / "pages.json"
+        path = self.edition_dir(book_id, slot) / "pages.json"
         if not path.is_file():
             raise FileNotFoundError(f"未找到 {slot}/pages.json: {book_id}")
         if is_placeholder(path.stat()):
             raise FileNotFoundError("逐页文本尚未下载到本机")
         document = PagesDocument.model_validate_json(path.read_bytes())
+        manifest = self.get_manifest(book_id)
+        source_doc: DocSlotInfo | None = None
         if slot == "primary":
-            source = self.get_manifest(book_id).primary_doc
-            validate_pages(document, source.sha256, source.page_count, has_text=source.has_text_layer)
+            source_doc = manifest.primary_doc
+        elif slot == "companion":
+            source_doc = manifest.companion_doc
+        else:
+            for ed in manifest.editions:
+                if ed.edition_id == slot:
+                    source_doc = ed.doc
+                    break
+        if source_doc is not None:
+            validate_pages(
+                document,
+                source_doc.sha256,
+                source_doc.page_count,
+                has_text=source_doc.has_text_layer,
+                expected_slot=slot,
+            )
         return document
 
     def save_structure_map(self, book_id: str, smap: StructureMap) -> None:
@@ -326,18 +455,18 @@ class PackStore:
     def save_notes(
         self, book_id: str, notes_by_page: dict[int, list[InlineNoteItem]], slot: str = "primary"
     ) -> None:
-        pdir = self.ensure_pack_layout(book_id)
+        self.ensure_pack_layout(book_id)
         payload = {
             str(pg): [item.model_dump(mode="json") for item in items]
             for pg, items in sorted(notes_by_page.items())
             if items
         }
-        atomic_write_json(pdir / slot / "notes.json", payload)
+        atomic_write_json(self.edition_dir(book_id, slot) / "notes.json", payload)
 
     def get_notes(
         self, book_id: str, slot: str = "primary"
     ) -> dict[int, list[InlineNoteItem]]:
-        path = self.pack_dir(book_id) / slot / "notes.json"
+        path = self.edition_dir(book_id, slot) / "notes.json"
         if not path.is_file():
             return {}
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -347,6 +476,44 @@ class PackStore:
                 continue
             out[int(k)] = [InlineNoteItem.model_validate(item) for item in items]
         return out
+
+    def save_segments(
+        self, book_id: str, seg_doc: SegmentsDocument, edition_id: str = "primary"
+    ) -> None:
+        self.ensure_pack_layout(book_id)
+        atomic_write_json(self.edition_dir(book_id, edition_id) / "segments.json", seg_doc)
+
+    def get_segments(
+        self, book_id: str, edition_id: str = "primary"
+    ) -> SegmentsDocument | None:
+        path = self.edition_dir(book_id, edition_id) / "segments.json"
+        if not path.is_file():
+            return None
+        if is_placeholder(path.stat()):
+            raise FileNotFoundError("段落索引尚未下载到本机")
+        return SegmentsDocument.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def save_edition_alignment(
+        self, book_id: str, edition_id: str, alignment: AlignmentFile
+    ) -> None:
+        validate_edition_id(edition_id)
+        self.ensure_pack_layout(book_id)
+        atomic_write_json(self.edition_dir(book_id, edition_id) / "alignment.json", alignment)
+
+    def get_edition_alignment(self, book_id: str, edition_id: str) -> AlignmentFile:
+        validate_edition_id(edition_id)
+        path = self.edition_dir(book_id, edition_id) / "alignment.json"
+        if not path.is_file():
+            return AlignmentFile(target_edition_id=edition_id)
+        return AlignmentFile.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def delete_edition_dir(self, book_id: str, edition_id: str) -> None:
+        validate_edition_id(edition_id)
+        edir = self.edition_dir(book_id, edition_id)
+        if not edir.exists():
+            return
+        _snapshot(edir, removing=True)
+        shutil.rmtree(edir)
 
     def get_structure_map(self, book_id: str) -> StructureMap:
         path = self.pack_dir(book_id) / "primary" / "structure_map.json"
@@ -527,16 +694,37 @@ class PackStore:
                     manifest = stage.get_manifest(bid)
                     if manifest.book_id != bid:
                         raise ValueError("清单与目录不符")
-                    for doc in (manifest.primary_doc, manifest.companion_doc):
+                    for doc in (manifest.primary_doc, manifest.companion_doc, *(ed.doc for ed in manifest.editions)):
                         expected_ext = ".epub" if doc and doc.source_type == "epub" else ".pdf"
                         if doc and (not doc.abs_path.lower().endswith(expected_ext)
                                     or doc.abs_path.startswith(("//", "\\")) or "\x00" in doc.abs_path):
                             raise ValueError("原件路径非法")
+                    seen_ed_ids: set[str] = set()
+                    seen_short_labels: set[str] = set()
+                    for ed in manifest.editions:
+                        validate_edition_id(ed.edition_id)
+                        if ed.edition_id in seen_ed_ids or ed.doc.slot != ed.edition_id:
+                            raise ValueError("版本 ID 重复或槽位不匹配")
+                        seen_ed_ids.add(ed.edition_id)
+                        short_key = ed.short_label.strip().casefold()
+                        if not short_key or short_key in seen_short_labels:
+                            raise ValueError("版本短名缺失或重复")
+                        seen_short_labels.add(short_key)
                     reading = stage.get_reading_state(bid)
                     if not 1 <= reading.last_page <= max(1, manifest.primary_doc.page_count) or not 0 < reading.zoom < float("inf"):
                         raise ValueError("阅读进度不合法")
                     if (folder / "primary/pages.json").exists():
                         stage.get_pages(bid)
+                    if (folder / "primary/segments.json").exists():
+                        stage.get_segments(bid, "primary")
+                    for ed in manifest.editions:
+                        edir = stage.edition_dir(bid, ed.edition_id)
+                        if (edir / "pages.json").exists():
+                            stage.get_pages(bid, slot=ed.edition_id)
+                        if (edir / "segments.json").exists():
+                            stage.get_segments(bid, ed.edition_id)
+                        if (edir / "alignment.json").exists():
+                            stage.get_edition_alignment(bid, ed.edition_id)
                     incoming[bid] = manifest.primary_doc.sha256.casefold()
             except (OSError, ValueError, ProgressBlocked) as exc:
                 raise ValueError("书包清单、原件路径、阅读进度或逐页文本无效") from exc

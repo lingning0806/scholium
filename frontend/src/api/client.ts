@@ -6,6 +6,7 @@ import type {
   BookManifest,
   CitationRef,
   ContextManifest,
+  EditionSummary,
   HighlightItem,
   HealthRun,
   SourcePreview,
@@ -31,6 +32,7 @@ import type {
   ReadingState,
   ReadingChoice,
   SearchHit,
+  SegmentsDocument,
   SelectionContext,
   TocDocument,
   ToolTraceItem,
@@ -119,8 +121,10 @@ export const api = {
   getBook: (bookId: string) => apiJson<BookManifest>(`/books/${bookId}`),
   deleteBook: (bookId: string) =>
     apiJson<{ deleted: boolean }>(`/books/${bookId}`, { method: "DELETE" }),
-  pdfUrl: (bookId: string, slot: "primary" | "companion" = "primary") =>
-    `${API_BASE}/books/${bookId}/pdf?slot=${slot}`,
+  pdfUrl: (bookId: string, slot: "primary" | "companion" = "primary", edition?: string) =>
+    edition
+      ? `${API_BASE}/books/${bookId}/pdf?edition=${encodeURIComponent(edition)}`
+      : `${API_BASE}/books/${bookId}/pdf?slot=${slot}`,
   importPack: (file: File) =>
     apiJson<Pick<LibraryBookItem, "book_id" | "title" | "source_exists">[]>("/books/import-pack", {
       method: "POST", headers: { "Content-Type": "application/zip" }, body: file,
@@ -129,9 +133,49 @@ export const api = {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ book_ids }),
   }),
   exportPackUrl: (bookId: string) => `${API_BASE}/books/${bookId}/export-pack`,
-  getToc: (bookId: string) => apiJson<TocDocument>(`/books/${bookId}/toc`),
+  getToc: (bookId: string, edition?: string) =>
+    apiJson<TocDocument>(
+      edition ? `/books/${bookId}/toc?edition=${encodeURIComponent(edition)}` : `/books/${bookId}/toc`
+    ),
   reparseToc: (bookId: string) =>
     apiJson<TocDocument>(`/books/${bookId}/reparse-toc`, { method: "POST" }),
+  listEditions: (bookId: string) =>
+    apiJson<EditionSummary[]>(`/books/${bookId}/editions`),
+  attachEdition: (
+    bookId: string,
+    payload: {
+      path: string;
+      label: string;
+      short_label: string;
+      edition_id?: string;
+      language?: string;
+      translator?: string;
+      year?: number;
+    }
+  ) =>
+    apiJson<{ edition: EditionSummary; manifest: BookManifest }>(`/books/${bookId}/editions`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteEdition: (bookId: string, editionId: string) =>
+    apiJson<{ deleted: boolean; book_id: string; edition_id: string }>(
+      `/books/${bookId}/editions/${encodeURIComponent(editionId)}`,
+      { method: "DELETE" }
+    ),
+  getEditionSegments: (bookId: string, editionId: string, startPage?: number, endPage?: number) => {
+    const params = new URLSearchParams();
+    if (startPage !== undefined) params.set("start_page", String(startPage));
+    if (endPage !== undefined) params.set("end_page", String(endPage));
+    const qs = params.toString();
+    return apiJson<SegmentsDocument>(
+      `/books/${bookId}/editions/${encodeURIComponent(editionId)}/segments${qs ? `?${qs}` : ""}`
+    );
+  },
+  rebuildEditionSegments: (bookId: string, editionId: string) =>
+    apiJson<SegmentsDocument>(
+      `/books/${bookId}/editions/${encodeURIComponent(editionId)}/segments/rebuild`,
+      { method: "POST" }
+    ),
   ocrEngines: () => apiJson<OcrEngines>("/system/ocr"),
   ocrRefiners: () => apiJson<{ refiners: OcrRefinerInfo[] }>("/system/ocr/refiners"),
   refineOcr: (
@@ -172,10 +216,14 @@ export const api = {
     start: number,
     end: number,
     slot: "primary" | "companion" = "primary",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    edition?: string
   ) =>
     apiJson<ReflowPage[]>(
-      `/books/${bookId}/reflow?start=${start}&end=${end}&slot=${slot}`, { signal }
+      edition
+        ? `/books/${bookId}/reflow?start=${start}&end=${end}&edition=${encodeURIComponent(edition)}`
+        : `/books/${bookId}/reflow?start=${start}&end=${end}&slot=${slot}`,
+      { signal }
     ),
   searchBook: (bookId: string, q: string) =>
     apiJson<SearchHit[]>(`/books/${bookId}/search?q=${encodeURIComponent(q)}`),

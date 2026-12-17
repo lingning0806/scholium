@@ -14,8 +14,15 @@ def payload_digest(doc: PagesDocument) -> str:
     return sha256(data.encode()).hexdigest()
 
 
-def validate_pages(doc: PagesDocument, source_sha256: str, page_count: int, *, has_text: bool = True) -> None:
-    if doc.doc_slot != "primary" or not doc.pages or len(doc.pages) != doc.page_count:
+def validate_pages(
+    doc: PagesDocument,
+    source_sha256: str,
+    page_count: int,
+    *,
+    has_text: bool = True,
+    expected_slot: str = "primary",
+) -> None:
+    if doc.doc_slot != expected_slot or not doc.pages or len(doc.pages) != doc.page_count:
         raise ValueError("逐页文本缺页或文档槽位错误")
     if doc.page_count != page_count or (
         doc.source_sha256 is not None and doc.source_sha256 != source_sha256

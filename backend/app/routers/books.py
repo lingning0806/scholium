@@ -28,7 +28,12 @@ from app.ingest.book_import import import_epub, import_pdf, local_digest
 from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.notes_resolver import resolve_page_notes
 from app.ingest.pdf_extractor import extract_pdf_book
-from app.ingest.reflow import build_reflow_page
+from app.ingest.reflow import build_epub_reflow_page, build_reflow_page
+from app.ingest.segments import (
+    build_segments_document,
+    compute_source_revision,
+    index_segments_by_page_block,
+)
 from app.pipelines.ocr_book import transcript
 from app.pipelines.page_ocr import read_cached
 from app.schemas.bookpack import (
@@ -42,7 +47,7 @@ from app.schemas.bookpack import (
 )
 from app.routers.prelude import is_running, visible_status
 from app.storage.health_journal import HealthJournal
-from app.storage.pack_store import ZIP_LIMIT, validate_book_id, BackupConflict, PackStore, ProgressBlocked, utc_now_iso
+from app.storage.pack_store import ZIP_LIMIT, InvalidEditionId, validate_book_id, BackupConflict, PackStore, ProgressBlocked, utc_now_iso
 
 router = APIRouter(prefix="/api/v1/books", tags=["books"])
 
@@ -301,17 +306,18 @@ def stream_pdf(
     book_id: str,
     request: Request,
     slot: Literal["primary", "companion"] = "primary",
+    edition: str | None = Query(default=None),
     store: PackStore = Depends(get_store),
 ) -> Response:
     """支持 HTTP Range 的只读 PDF 流式输出（数百页大书秒开首屏）。"""
     try:
-        manifest = store.get_manifest(book_id)
+        manifest, resolved = store.resolve_edition(book_id, edition, slot=slot)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
-    if doc_info is None:
-        raise HTTPException(status_code=404, detail=f"未挂载 {slot} 文档")
+    doc_info = resolved.doc
     if doc_info.source_type != "pdf":
         raise HTTPException(status_code=400, detail="本书为流式电子书，无原版 PDF 页面")
     pdf_path = Path(doc_info.abs_path)
@@ -321,11 +327,10 @@ def stream_pdf(
             detail=f"原始 PDF 已不存在或尚未本地下载: {pdf_path}",
         )
 
-    if slot == "primary":
-        try:
-            check_source(manifest)
-        except (RepairConflict, OSError) as exc:
-            raise HTTPException(409, "原 PDF 不可用或版本不符，请在书库中重新关联") from exc
+    try:
+        check_source(manifest, edition_id=resolved.edition_id)
+    except (RepairConflict, OSError) as exc:
+        raise HTTPException(409, "原 PDF 不可用或版本不符，请在书库中重新关联") from exc
     stat = pdf_path.stat()
     if is_placeholder(stat):
         raise HTTPException(409, "原始 PDF 尚未下载到本机")
@@ -404,13 +409,21 @@ def stream_pdf(
 def get_toc(
     book_id: str,
     slot: Literal["primary", "companion"] = "primary",
+    edition: str | None = Query(default=None),
     store: PackStore = Depends(get_store),
 ) -> TocDocument:
     try:
-        store.get_manifest(book_id)
+        if edition is not None:
+            _, resolved = store.resolve_edition(book_id, edition, slot=slot)
+            target_slot = resolved.edition_id
+        else:
+            store.get_manifest(book_id)
+            target_slot = slot
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return store.get_toc(book_id, slot=slot)
+    return store.get_toc(book_id, slot=target_slot)
 
 
 @router.post("/{book_id}/reparse-toc", response_model=TocDocument)
@@ -469,6 +482,18 @@ def reparse_toc(
     manifest.primary_doc.extracted_at = extracted.manifest.primary_doc.extracted_at
     store.save_manifest(manifest)
 
+    prev_segments = store.get_segments(book_id, "primary")
+    if prev_segments is not None:
+        rebuilt = build_segments_document(
+            "primary",
+            manifest.primary_doc,
+            extracted.pages,
+            extracted.toc,
+            pack_dir=store.pack_dir(book_id),
+            prev_doc=prev_segments,
+        )
+        store.save_segments(book_id, rebuilt, "primary")
+
     return extracted.toc
 
 
@@ -477,14 +502,21 @@ def get_page(
     book_id: str,
     page_num: int,
     slot: Literal["primary", "companion"] = "primary",
+    edition: str | None = Query(default=None),
     store: PackStore = Depends(get_store),
 ) -> PageData:
     try:
-        pages_doc = store.get_pages(book_id, slot=slot)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        target_slot = slot
+        if edition is not None:
+            _, resolved = store.resolve_edition(book_id, edition, slot=slot)
+            target_slot = resolved.edition_id
+        pages_doc = store.get_pages(book_id, slot=target_slot)
+    except InvalidEditionId as exc:
+        raise HTTPException(422, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, "逐页文本不可用，请先修复") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     if page_num < 1 or page_num > pages_doc.page_count:
         raise HTTPException(
             status_code=404, detail=f"页码越界: {page_num}（全书共 {pages_doc.page_count} 页）"
@@ -498,14 +530,24 @@ def get_reflow_pages(
     start: int = Query(default=1, ge=1),
     end: int = Query(default=20, ge=1),
     slot: Literal["primary", "companion"] = "primary",
+    edition: str | None = Query(default=None),
     store: PackStore = Depends(get_store),
     response: Response = None,  # type: ignore[assignment]
 ) -> list[ReflowPage]:
     """基于已提取页面块与目录做只读几何语义重排，绝不改写原始书包。"""
     try:
-        manifest = store.get_manifest(book_id)
-        pages_doc = store.get_pages(book_id, slot=slot)
-        toc = store.get_toc(book_id, slot=slot)
+        if edition is not None:
+            manifest, resolved = store.resolve_edition(book_id, edition, slot=slot)
+            target_slot = resolved.edition_id
+            doc_info = resolved.doc
+        else:
+            manifest = store.get_manifest(book_id)
+            target_slot = slot
+            doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
+        pages_doc = store.get_pages(book_id, slot=target_slot)
+        toc = store.get_toc(book_id, slot=target_slot)
+    except InvalidEditionId as exc:
+        raise HTTPException(422, str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -514,7 +556,7 @@ def get_reflow_pages(
     if response is not None:
         response.headers["Cache-Control"] = "private, no-store"
     total = pages_doc.page_count
-    if pages_doc.doc_slot != slot or total != len(pages_doc.pages):
+    if pages_doc.doc_slot != target_slot or total != len(pages_doc.pages):
         raise HTTPException(409, "逐页文本缺页或文档槽位错误")
     if total <= 0:
         return []
@@ -533,19 +575,19 @@ def get_reflow_pages(
     for node in flat_toc:
         titles_by_page.setdefault(node.start_page, set()).add(node.title)
 
-    doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
     pack_dir = store.pack_dir(book_id)
     is_epub = bool(doc_info and doc_info.source_type == "epub")
-    epub_notes = store.get_notes(book_id, slot=slot) if is_epub else {}
+    epub_notes = store.get_notes(book_id, slot=target_slot) if is_epub else {}
     scanned = set(doc_info.textless_pages) if doc_info else set()
     has_text_layer = doc_info.has_text_layer if doc_info else True
     source_sha256 = doc_info.sha256 if doc_info else ""
+    is_primary_slot = target_slot == "primary"
 
     def resolve_page(page_num: int) -> tuple[PageData, str, str | None]:
         raw = pages_doc.pages[page_num - 1]
         if raw.page_num != page_num:
             raise HTTPException(409, "逐页文本页序异常")
-        if not is_epub and slot == "primary" and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
+        if not is_epub and is_primary_slot and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
             rec = read_cached(pack_dir, doc_info.sha256, page_num)
             if rec is not None:
                 meta = source(rec)
@@ -569,6 +611,11 @@ def get_reflow_pages(
             ocr_revision=prev_rev,
         )
 
+    seg_doc = store.get_segments(book_id, target_slot)
+    by_reflow, by_source = (
+        index_segments_by_page_block(seg_doc) if seg_doc is not None else ({}, {})
+    )
+
     out: list[ReflowPage] = []
     for pnum in range(safe_start, safe_end + 1):
         pg, src, rev = resolve_page(pnum)
@@ -578,32 +625,7 @@ def get_reflow_pages(
             if matching:
                 ch_title = max(matching, key=lambda n: n.level).title
         if is_epub:
-            rblocks = [
-                ReflowBlock(
-                    block_id=f"p{pnum}-r{idx}",
-                    kind=(
-                        "heading"
-                        if b.kind == "heading"
-                        else (
-                            "footnote"
-                            if b.kind == "footnote"
-                            else ("quote" if len(b.bbox) == 4 and b.bbox[0] >= 0.14 else "paragraph")
-                        )
-                    ),
-                    text=b.text,
-                    bbox=b.bbox,
-                    level=1 if b.kind == "heading" else 0,
-                )
-                for idx, b in enumerate(pg.blocks, 1)
-                if b.kind != "header_footer" and b.text.strip()
-            ]
-            reflowed = ReflowPage(
-                page_num=pnum,
-                page_label=pg.page_label,
-                chapter_title=ch_title,
-                source="native" if rblocks else "scan_only",
-                blocks=rblocks,
-            )
+            reflowed = build_epub_reflow_page(pg, chapter_title=ch_title)
         else:
             reflowed, prev_mid = build_reflow_page(
                 pg,
@@ -613,6 +635,21 @@ def get_reflow_pages(
                 source=src,
                 ocr_revision=rev,
             )
+        if seg_doc is not None:
+            revision_ok = True
+            if doc_info is not None:
+                expected_base = compute_source_revision(doc_info)
+                if seg_doc.source_sha256 and seg_doc.source_sha256 != doc_info.sha256:
+                    revision_ok = False
+                elif rev is not None and seg_doc.source_revision == expected_base:
+                    revision_ok = False
+            if revision_ok:
+                for blk in reflowed.blocks:
+                    hit = by_reflow.get((pnum, blk.block_id))
+                    if hit is None and blk.source_block_ids:
+                        hit = by_source.get((pnum, tuple(blk.source_block_ids)))
+                    if hit is not None:
+                        blk.segment_id, blk.fragment_index, blk.fragment_count = hit
         reflowed.notes = resolve_page_notes(
             book_id=book_id,
             source_sha256=source_sha256,
@@ -633,10 +670,21 @@ def search_book(
     q: str = Query(..., min_length=1),
     limit: int = Query(default=40, ge=1, le=200),
     slot: Literal["primary", "companion"] = "primary",
+    edition: str | None = Query(default=None),
     store: PackStore = Depends(get_store),
 ) -> list[SearchHit]:
     try:
-        pages_doc = store.get_pages(book_id, slot=slot)
+        if edition is not None:
+            manifest, resolved = store.resolve_edition(book_id, edition, slot=slot)
+            target_slot = resolved.edition_id
+            doc = resolved.doc
+        else:
+            manifest = store.get_manifest(book_id)
+            target_slot = slot
+            doc = manifest.primary_doc if slot == "primary" else (manifest.companion_doc or manifest.primary_doc)
+        pages_doc = store.get_pages(book_id, slot=target_slot)
+    except InvalidEditionId as exc:
+        raise HTTPException(422, str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -648,12 +696,11 @@ def search_book(
     terms = [t for t in q_lower.split() if t]
     hits: list[SearchHit] = []
 
-    doc = store.get_manifest(book_id).primary_doc
     root = store.pack_dir(book_id)
     scanned = set(doc.textless_pages)
     needle = fold_text(query).lower()
     for page in pages_doc.pages:
-        if slot == "primary" and needle and (not doc.has_text_layer or page.page_num in scanned):
+        if target_slot == "primary" and needle and (not doc.has_text_layer or page.page_num in scanned):
             hit = match_page(root, doc.sha256, page.page_num, needle)
             if hit:
                 record, snippet, box = hit
