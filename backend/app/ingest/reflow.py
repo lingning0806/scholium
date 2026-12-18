@@ -4,22 +4,64 @@ from __future__ import annotations
 import re
 import statistics
 from dataclasses import dataclass, replace
+from typing import Callable, Literal
 
 from app.citation_text import fold_text
 from app.ingest.reading_order import DOT_LEADER, line_bands, reading_columns
 from app.schemas.bookpack import PageBlock, PageData, ReflowBlock, ReflowPage
 
+PageRole = Literal["body", "copyright", "toc", "abbreviations", "frontmatter_sparse"]
+
 _CJK_OR_PUNCT_RE = re.compile(
     r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？；：、（）「」『』〔〕【】《》“”‘’—…·]"
 )
 _SENTENCE_END_RE = re.compile(r"[。！？.!?…]+(?:[」』”’）)\]]+)?\s*$")
-_ASCII_HYPHEN_END_RE = re.compile(r"[A-Za-z]-$")
+_END_WITH_NOTE_RE = re.compile(
+    r"""([。！？.!?…]+)["'”’」』）)\]】]*(?:\s*(?:〔\d{1,3}〕|\[\d{1,3}\]|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|(\d{1,2})))?\s*$"""
+)
+_ABBREV_END_RE = re.compile(
+    r"\b(?:e\.g|i\.e|cf|etc|pp|p|vol|vols|no|nos|ed|eds|trans|rev|enl|ch|sec|fig|art|st|dr|mr|mrs|ms|prof|vs|ca|fl|op|cit|ibid|inc|co|ltd)\.$",
+    re.IGNORECASE,
+)
+_DECIMAL_END_RE = re.compile(r"\d\.\d{1,2}\s*$")
+_ASCII_HYPHEN_WORD_END_RE = re.compile(r"([A-Za-z]+)-$")
 _ASCII_WORD_START_RE = re.compile(r"^[A-Za-z]")
+_ASCII_LOWER_START_RE = re.compile(r"^[a-z]")
+_COMPOUND_HYPHEN_PREFIXES = frozenset(
+    {
+        "two",
+        "three",
+        "four",
+        "self",
+        "non",
+        "anti",
+        "meta",
+        "pseudo",
+        "quasi",
+        "proto",
+        "neo",
+        "counter",
+        "multi",
+        "semi",
+        "half",
+        "well",
+        "ill",
+        "first",
+        "second",
+        "third",
+        "pre",
+        "post",
+        "trans",
+    }
+)
 _FOOTNOTE_PREFIX_RE = re.compile(
     r"^(?:[*\u2020\u2021\u2460-\u2473]|〔\d+〕|\[\d+\]|\(\d+\)|\d{1,3}[.、\s])"
 )
 _PAGE_NUMBER_ONLY_RE = re.compile(r"^(?:-?\s*\d{1,4}\s*-?|[ivxlcdm]+)$", re.IGNORECASE)
-
+_ROMAN_OCR_HEADER_RE = re.compile(
+    r"^(?:[ivxlcdm]{1,7}|[×x][ivl]{1,4}|[ivx]{1,4}[il1]{1,3}|vili)$",
+    re.IGNORECASE,
+)
 
 _MARGIN_RE = re.compile(
     r"(?:原\s*\d+(?:\s*[/\-–—]\s*\d+)?|[AB](?:\d{1,4}[ivxlcdm]*|[ivxlcdm]+)(?:\s*/\s*[AB](?:\d{1,4}[ivxlcdm]*|[ivxlcdm]+))?|[ivxlcdm]+)",
@@ -27,7 +69,31 @@ _MARGIN_RE = re.compile(
 )
 _CHAPTER_RE = re.compile(
     r"^(?:第\s*[一二三四五六七八九十百零〇\d]+\s*[章篇节编部卷]|(?:Chapter|Part|Book|Kapitel|Teil)\s+"
-    r"|§|[一二三四五六七八九十]+[、.]|[IVXLCDM]+[.、\s]|\d+(?:\.\d+)*[、.\s])", re.IGNORECASE,
+    r"|§|[一二三四五六七八九十]+[、.]|[IVXLCDM]+[.、\s]|\d+(?:\.\d+)*[、.\s])",
+    re.IGNORECASE,
+)
+_EXPLICIT_HEADER_PREFIX_RE = re.compile(
+    r"^(?:第\s*[一二三四五六七八九十百零〇\d]+\s*[章篇节编部卷]"
+    r"|(?:Chapter|Part|Book|Kapitel|Teil)\s+(?:One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|[IVXLCDM]+|\d+)\b"
+    r"|(?:Preface|Introduction|Conclusion|Acknowledgments|Acknowledgements|Note on Sources)\b"
+    r"|导论|引言|序论|前言|导言|致谢|结论|结语)",
+    re.IGNORECASE,
+)
+_TOC_LINE_END_RE = re.compile(
+    r"(?:,\s*(?:\d{1,4}|[ivxlcdm]{1,6}|SIS)|(?:\.\s*){4,}\s*(?:\d+|[ivxlcdm]+)|…{3,}\s*(?:\d+|[ivxlcdm]+)|\s\d{1,4})\s*$",
+    re.IGNORECASE,
+)
+_ABBR_ENTRY_START_RE = re.compile(r"^(?:A/B|[A-Z][A-Za-z./]{0,6})\s+[A-ZÀ-Ö]")
+_COPYRIGHT_SIGNALS = (
+    "copyright",
+    "all rights reserved",
+    "isbn",
+    "library of congress",
+    "cataloging-in-publication",
+    "printed in",
+    "british library",
+    "reproduced, in whole or in part",
+    "university press",
 )
 
 
@@ -43,6 +109,13 @@ class _Line:
     sublines: int = 1
     trimmed: bool = False
     numbered_header: bool = False
+    source_block_ids: tuple[str, ...] = ()
+
+    @property
+    def all_block_ids(self) -> tuple[str, ...]:
+        if self.source_block_ids:
+            return self.source_block_ids
+        return (self.block_id,) if self.block_id else ()
 
     @property
     def box(self) -> tuple[float, float, float, float]:
@@ -65,18 +138,30 @@ def _norm_title(text: str) -> str:
     return re.sub(r"[\s·•\-—–:：()（）\[\]]+", "", text).lower()
 
 
-def _join_lines(left: str, right: str) -> str:
+def join_hyphenated_text(left: str, right: str) -> tuple[str, int, bool]:
+    """Join two physical lines/fragments safely, preserving real compound hyphens."""
     a = left.rstrip()
     b = right.lstrip()
     if not a:
-        return b
+        return b, 0, False
     if not b:
-        return a
-    if _ASCII_HYPHEN_END_RE.search(a) and _ASCII_WORD_START_RE.match(b):
-        return a[:-1] + b
+        return a, len(a), False
+    m = _ASCII_HYPHEN_WORD_END_RE.search(a)
+    if m and _ASCII_WORD_START_RE.match(b):
+        prefix = m.group(1).lower()
+        # Preserve hyphen for true English compounds (e.g., two-aspect, anti-realism, self-conscious)
+        if prefix in _COMPOUND_HYPHEN_PREFIXES or not _ASCII_LOWER_START_RE.match(b):
+            return a + b, len(a), False
+        base = a[:-1]
+        return base + b, len(base), True
     if _CJK_OR_PUNCT_RE.match(a[-1]) or _CJK_OR_PUNCT_RE.match(b[0]):
-        return a + b
-    return f"{a} {b}"
+        return a + b, len(a), False
+    return f"{a} {b}", len(a) + 1, False
+
+
+def _join_lines(left: str, right: str) -> str:
+    merged, _, _ = join_hyphenated_text(left, right)
+    return merged
 
 
 def _join_block_lines(parts: list[str]) -> str:
@@ -84,6 +169,26 @@ def _join_block_lines(parts: list[str]) -> str:
     for nxt in parts[1:]:
         merged = _join_lines(merged, nxt)
     return merged
+
+
+def _ends_sentence(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return False
+    if _ABBREV_END_RE.search(s) or _DECIMAL_END_RE.search(s):
+        return False
+    if _SENTENCE_END_RE.search(s):
+        return True
+    m = _END_WITH_NOTE_RE.search(s)
+    if not m:
+        return False
+    bare_num = m.group(2)
+    if bare_num is not None:
+        # Avoid falsely treating "p. 2" or "No. 3" as end-of-sentence superscript.
+        before = s[: m.start(2)].rstrip()
+        if _ABBREV_END_RE.search(before):
+            return False
+    return True
 
 
 def _union_bbox(lines: list[_Line]) -> list[float]:
@@ -101,23 +206,80 @@ def _percentile(values: list[float], ratio: float) -> float:
     return ordered[idx]
 
 
-def _page_stats(lines: list[_Line]) -> tuple[float, float, float, float]:
+def _page_stats(lines: list[_Line]) -> tuple[float, float, float, float, float]:
     main = [ln for ln in lines if ln.y0 > 0.075 and ln.y1 < 0.905] or lines
-    # On journal pages the notes can outnumber the body lines.
     upper = [ln for ln in main if ln.y0 < 0.45 and ln.kind != "footnote"]
-    body_h = statistics.median(ln.height for ln in main)
+    heights = [ln.height for ln in main]
+    body_h = statistics.median(heights)
     if upper and any(ln.y0 >= 0.45 and _FOOTNOTE_PREFIX_RE.match(ln.text) for ln in main):
-        body_h = max(body_h, _percentile([ln.height for ln in upper], .35))
-    wide = [ln for ln in main if ln.width >= 0.28 and len(ln.text) >= 8] or [
-        ln for ln in main if ln.width >= 0.28
-    ] or main
+        body_h = max(body_h, _percentile([ln.height for ln in upper], 0.35))
+    mad_h = statistics.median(abs(h - body_h) for h in heights) if len(heights) > 1 else 0.0
+    wide = (
+        [ln for ln in main if ln.width >= 0.28 and len(ln.text) >= 8]
+        or [ln for ln in main if ln.width >= 0.28]
+        or main
+    )
     body_x0 = _percentile([ln.x0 for ln in wide], 0.15)
     body_x1 = _percentile([ln.x1 for ln in wide], 0.85)
     gaps = [
-        b.y0 - a.y1 for a, b in zip(main, main[1:])
+        b.y0 - a.y1
+        for a, b in zip(main, main[1:])
         if 0 <= b.y0 - a.y1 < body_h * 1.5
     ]
-    return body_h, body_x0, body_x1, statistics.median(gaps) if gaps else body_h * 0.5
+    if not gaps:
+        center_gaps = [
+            (b.mid - a.mid) - body_h
+            for a, b in zip(main, main[1:])
+            if 0 < (b.mid - a.mid) < body_h * 2.2
+        ]
+        line_gap = max(0.002, statistics.median(center_gaps)) if center_gaps else body_h * 0.5
+    else:
+        line_gap = statistics.median(gaps)
+    return body_h, mad_h, body_x0, body_x1, line_gap
+
+
+def _fit_column_baselines(
+    lines: list[_Line],
+    body_x0: float,
+    body_x1: float,
+) -> tuple[Callable[[float], float], Callable[[float], float]]:
+    """Fit linear left(y) and right(y) margins via robust Theil-Sen median slope for skewed scans."""
+    width = max(0.05, body_x1 - body_x0)
+    wide_left = [
+        ln
+        for ln in lines
+        if ln.width >= width * 0.45 and abs(ln.x0 - body_x0) <= 0.022
+    ]
+    wide_right = [
+        ln
+        for ln in lines
+        if ln.width >= width * 0.45 and abs(ln.x1 - body_x1) <= 0.025
+    ]
+
+    def _fit_edge(samples: list[_Line], attr: str, fallback: float) -> Callable[[float], float]:
+        if len(samples) < 6:
+            return lambda _y: fallback
+        ys = [ln.mid for ln in samples]
+        if max(ys) - min(ys) < 0.25:
+            return lambda _y: fallback
+        slopes: list[float] = []
+        for i in range(len(samples)):
+            yi = samples[i].mid
+            xi = getattr(samples[i], attr)
+            for j in range(i + 1, len(samples)):
+                dy = samples[j].mid - yi
+                if abs(dy) < 0.08:
+                    continue
+                slope = (getattr(samples[j], attr) - xi) / dy
+                if abs(slope) <= 0.08:
+                    slopes.append(slope)
+        if len(slopes) < 4:
+            return lambda _y: fallback
+        b = statistics.median(slopes)
+        a = statistics.median(getattr(ln, attr) - b * ln.mid for ln in samples)
+        return lambda y: a + b * y
+
+    return _fit_edge(wide_left, "x0", body_x0), _fit_edge(wide_right, "x1", body_x1)
 
 
 def _toc_hit(text: str, titles: set[str]) -> bool:
@@ -132,8 +294,6 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
         if not parts or len(blk.bbox) < 4 or blk.kind == "header_footer":
             continue
         x0, y0, x1, y1 = blk.bbox[:4]
-        # Keep the original per-line height when peeling edge sublines from a
-        # combined MuPDF box. Interior citations must remain verbatim.
         step = (y1 - y0) / len(parts)
         start, stop = 0, len(parts)
         has_leader = bool(DOT_LEADER.search(blk.text))
@@ -151,15 +311,44 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
         rows = parts[start:stop]
         if len(rows) > 1 and sum(bool(DOT_LEADER.search(p)) for p in rows) >= 2:
             for i, part in enumerate(rows, start):
-                raw.append(_Line(blk.block_id, blk.kind, part, x0, y0 + i * step, x1, y0 + (i + 1) * step))
+                raw.append(
+                    _Line(
+                        blk.block_id,
+                        blk.kind,
+                        part,
+                        x0,
+                        y0 + i * step,
+                        x1,
+                        y0 + (i + 1) * step,
+                        source_block_ids=(blk.block_id,),
+                    )
+                )
             continue
         txt, count = _join_block_lines(rows), len(rows)
         numbered = any(p.isdecimal() for p in rows) or bool(
             count == 1 and blk.kind != "heading" and re.search(r"^\d{2,4}\s+|\s+\d{1,4}$", txt)
         )
-        raw.append(_Line(blk.block_id, blk.kind, txt, x0, y0 + start * step, x1, y0 + stop * step,
-                         count, trimmed, numbered))
+        raw.append(
+            _Line(
+                blk.block_id,
+                blk.kind,
+                txt,
+                x0,
+                y0 + start * step,
+                x1,
+                y0 + stop * step,
+                count,
+                trimmed,
+                numbered,
+                source_block_ids=(blk.block_id,),
+            )
+        )
     return raw
+
+
+def _is_roman_ocr_page_num(text: str) -> bool:
+    s = text.strip()
+    return bool(s) and bool(_PAGE_NUMBER_ONLY_RE.fullmatch(s) or _ROMAN_OCR_HEADER_RE.fullmatch(s))
 
 
 def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, float, str]]) -> list[_Line]:
@@ -167,34 +356,61 @@ def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, 
     first = raw[0]
     without_number = re.sub(r"^\d+\s*|\s*\d+$", "", first.text)
     title = first.text if not first.text[:1].isdigit() else without_number
-    if (first.y1 <= .16 and first.sublines <= 2 and len(first.text) <= 60 and first.numbered_header
-            and not _SENTENCE_END_RE.search(first.text) and not DOT_LEADER.search(first.text)
-            and not _toc_hit(first.text, titles)
-            and not _toc_hit(without_number, titles) and not _CHAPTER_RE.match(title)):
+    if (
+        first.y1 <= 0.16
+        and first.sublines <= 2
+        and len(first.text) <= 60
+        and first.numbered_header
+        and not _ends_sentence(first.text)
+        and not DOT_LEADER.search(first.text)
+        and not _toc_hit(first.text, titles)
+        and not _toc_hit(without_number, titles)
+        and not _CHAPTER_RE.match(title)
+    ):
         raw = raw[1:]
     if not raw:
         return []
 
-    basis = [ln for ln in raw if not ln.trimmed and ln.width >= .14] or raw
-    body_h, left, right, _ = _page_stats(basis)
-    kept = []
+    basis = [ln for ln in raw if not ln.trimmed and ln.width >= 0.14] or raw
+    body_h, _, left, right, _ = _page_stats(basis)
+    kept: list[_Line] = []
     has_leaders = any(DOT_LEADER.search(row.text) for row in raw)
     for ln in raw:
-        if ln.y0 >= .905 and (_PAGE_NUMBER_ONLY_RE.match(ln.text) or (len(ln.text) <= 28 and ln.height <= body_h * 1.05)):
-            continue
-        if ln.y1 <= .085 and _norm_title(ln.text) not in titles and (
-            (ln is raw[0] and len(ln.text) <= 45 and ln.height <= body_h * 1.1)
-            or (ln.y1 <= .065 and len(ln.text) <= 32 and ln.height <= body_h * 1.08)
+        if ln.y0 >= 0.905 and (
+            _is_roman_ocr_page_num(ln.text) or (len(ln.text) <= 28 and ln.height <= body_h * 1.05)
         ):
             continue
-        outside = ln.x0 >= right - .008 or ln.x1 <= left + .008
-        small = (ln.x0 >= right or ln.x1 <= left) and ln.height <= body_h * .88
-        if (outside and ln.width < .14 and not DOT_LEADER.search(ln.text)
-                and not (has_leaders and _PAGE_NUMBER_ONLY_RE.fullmatch(ln.text))
-                and (_MARGIN_RE.fullmatch(ln.text) or (
-                    small and not _FOOTNOTE_PREFIX_RE.match(ln.text)
+        if (
+            ln.y1 <= 0.085
+            and _norm_title(ln.text) not in titles
+            and (
+                _is_roman_ocr_page_num(ln.text)
+                or (ln is raw[0] and len(ln.text) <= 45 and ln.height <= body_h * 1.1)
+                or (
+                    ln.y1 <= 0.065
+                    and len(ln.text) <= 45
+                    and not _ends_sentence(ln.text)
+                    and ln.height <= body_h * 1.08
+                )
+            )
+        ):
+            continue
+        outside = ln.x0 >= right - 0.008 or ln.x1 <= left + 0.008
+        small = (ln.x0 >= right or ln.x1 <= left) and ln.height <= body_h * 0.88
+        if (
+            outside
+            and ln.width < 0.14
+            and not DOT_LEADER.search(ln.text)
+            and not (has_leaders and _PAGE_NUMBER_ONLY_RE.fullmatch(ln.text))
+            and (
+                _MARGIN_RE.fullmatch(ln.text)
+                or (
+                    small
+                    and not _FOOTNOTE_PREFIX_RE.match(ln.text)
                     and not re.search(r"[()（）〔〕\[\]:：]", ln.text)
-                ))):
+                )
+            )
+        ):
             markers.append((ln.y0, ln.y1, ln.text))
             continue
         if ln.trimmed and ln.x0 < right and ln.x1 > left:
@@ -210,12 +426,21 @@ def _physical_lines(column: list[_Line]) -> list[_Line]:
         current = band[0]
         for nxt in band[1:]:
             gap = nxt.x0 - current.x1
-            if current.sublines == nxt.sublines == 1 and gap >= -.03 and (gap <= .045 or leader):
-                # A raised reference can give just one fragment a spurious role.
+            if current.sublines == nxt.sublines == 1 and gap >= -0.03 and (gap <= 0.045 or leader):
                 kind = current.kind if current.kind == nxt.kind else "paragraph"
-                text = (current.text + nxt.text if current.text.endswith("-")
-                        else _join_lines(current.text, nxt.text))
-                current = _Line(current.block_id, kind, text, *_union_bbox([current, nxt]))
+                text = (
+                    current.text + nxt.text
+                    if current.text.endswith("-")
+                    else _join_lines(current.text, nxt.text)
+                )
+                merged_ids = tuple(dict.fromkeys([*current.all_block_ids, *nxt.all_block_ids]))
+                current = _Line(
+                    current.block_id,
+                    kind,
+                    text,
+                    *_union_bbox([current, nxt]),
+                    source_block_ids=merged_ids,
+                )
             else:
                 result.append(current)
                 current = nxt
@@ -223,10 +448,84 @@ def _physical_lines(column: list[_Line]) -> list[_Line]:
     return result
 
 
-def _classify(kept: list[_Line], titles: set[str], body_h: float, width: float) -> list[str]:
-    roles = []
+def _detect_page_role(
+    page: PageData,
+    raw_lines: list[_Line],
+    kept_lines: list[_Line],
+) -> PageRole:
+    if not kept_lines:
+        return "body"
+    raw_text = " ".join(ln.text for ln in raw_lines).lower()
+    kept_text = " ".join(ln.text for ln in kept_lines).lower()
+
+    # 1. Copyright / cataloging page
+    copyright_hits = sum(1 for sig in _COPYRIGHT_SIGNALS if sig in kept_text)
+    if copyright_hits >= 2 and len(kept_lines) <= 45:
+        return "copyright"
+
+    # 2. TOC page (with or without dot leaders)
+    has_toc_header = any(
+        ln.text.strip().lower() in ("contents", "table of contents", "目录", "目 录")
+        for ln in raw_lines[:4]
+    )
+    toc_end_hits = sum(1 for ln in kept_lines if _TOC_LINE_END_RE.search(ln.text))
+    dot_hits = sum(1 for ln in kept_lines if DOT_LEADER.search(ln.text))
+    avg_len = sum(len(ln.text) for ln in kept_lines) / max(1, len(kept_lines))
+    if (dot_hits >= 2 or has_toc_header) and (toc_end_hits + dot_hits) >= max(2, int(len(kept_lines) * 0.35)):
+        return "toc"
+    if len(kept_lines) >= 4 and toc_end_hits / len(kept_lines) >= 0.50 and avg_len <= 75:
+        return "toc"
+
+    # 3. Abbreviations / Note on Sources page
+    has_abbr_header = any(
+        ("note on sources" in ln.text.lower() or "key to abbreviations" in ln.text.lower())
+        for ln in raw_lines[:4]
+    )
+    abbr_entry_hits = sum(
+        1
+        for ln in kept_lines
+        if "(kgs" in ln.text.lower() or "(ak" in ln.text.lower() or _ABBR_ENTRY_START_RE.match(ln.text)
+    )
+    if (has_abbr_header and abbr_entry_hits >= 1) or (
+        abbr_entry_hits >= 3 and ("cambridge" in raw_text or "kgs" in raw_text)
+    ):
+        return "abbreviations"
+
+    # 4. Sparse frontmatter (cover, title page, dedication, part divider)
+    has_prose_clause = any(
+        len(ln.text) >= 40
+        and not _EXPLICIT_HEADER_PREFIX_RE.match(ln.text)
+        and (
+            len(re.findall(r"\b[a-z]{2,}\b", ln.text)) >= 5
+            or len(re.findall(r"[\u4e00-\u9fff]", ln.text)) >= 12
+        )
+        for ln in kept_lines
+    )
+    if (
+        page.page_num <= 25
+        and 1 <= len(kept_lines) <= 7
+        and not has_prose_clause
+        and not any(_ends_sentence(ln.text) for ln in kept_lines)
+        and (all(ln.width < 0.70 for ln in kept_lines) or any(ln.height >= 0.05 for ln in kept_lines))
+    ):
+        return "frontmatter_sparse"
+
+    return "body"
+
+
+def _classify(
+    kept: list[_Line],
+    titles: set[str],
+    body_h: float,
+    mad_h: float,
+    width: float,
+    *,
+    is_ocr: bool = False,
+    allow_large_heading: bool = True,
+) -> list[str]:
+    roles: list[str] = []
     in_notes = False
-    for ln in kept:
+    for idx, ln in enumerate(kept):
         if DOT_LEADER.search(ln.text):
             roles.append("entry")
             in_notes = False
@@ -234,102 +533,326 @@ def _classify(kept: list[_Line], titles: set[str], body_h: float, width: float) 
         note_eligible = not ln.trimmed or bool(_FOOTNOTE_PREFIX_RE.match(ln.text))
         is_circled_or_sym_note = bool(re.match(r"^(?:[\u2460-\u2473]|[*\u2020\u2021])\s*\S", ln.text))
         in_notes = (note_eligible and ln.kind == "footnote") or (
-            ln.y0 >= .45 and (
-                (note_eligible and ln.height <= body_h * .88 and bool(_FOOTNOTE_PREFIX_RE.match(ln.text)))
-                or (ln.y0 >= .68 and is_circled_or_sym_note and ln.height <= body_h * 1.15)
-                or (in_notes and note_eligible and (ln.height <= body_h * .92 or ln.kind == "footnote"))
+            ln.y0 >= 0.45
+            and (
+                (note_eligible and ln.height <= body_h * 0.88 and bool(_FOOTNOTE_PREFIX_RE.match(ln.text)))
+                or (ln.y0 >= 0.68 and is_circled_or_sym_note and ln.height <= body_h * 1.15)
+                or (in_notes and note_eligible and (ln.height <= body_h * 0.92 or ln.kind == "footnote"))
             )
         )
         if in_notes:
             roles.append("footnote")
             continue
-        large = (ln.height >= body_h * 1.18 and ln.sublines <= 2 and len(ln.text) <= 80
-                 and not re.search(r"[。！？；，,;]$", ln.text)
-                 and not re.search(r"[。！？；]", ln.text)
-                 and not (len(ln.text) >= 24 and ln.width >= width * 0.85))
+
         prose = (
             bool(re.search(r"[。！？；]", ln.text))
-            or bool(_SENTENCE_END_RE.search(ln.text))
+            or _ends_sentence(ln.text)
             or bool(re.match(r"[，。；：、）」』”’]", ln.text))
-            or (ln.height < body_h * 1.12 and (
-                len(ln.text) >= 36 or (len(ln.text) >= 22 and ln.width >= width * .80)
-                or (not _CHAPTER_RE.match(ln.text) and ln.width >= width * .8 and len(ln.text) >= 12)
-            ))
+            or (
+                ln.height < body_h * 1.12
+                and not _EXPLICIT_HEADER_PREFIX_RE.match(ln.text)
+                and (
+                    len(ln.text) >= 36
+                    or (len(ln.text) >= 22 and ln.width >= width * 0.80)
+                    or (not _CHAPTER_RE.match(ln.text) and ln.width >= width * 0.8 and len(ln.text) >= 12)
+                )
+            )
         )
-        heading = _toc_hit(ln.text, titles) or large or (ln.kind == "heading" and not prose)
+
+        prev_gap = (ln.y0 - kept[idx - 1].y1) if idx > 0 else 0.15
+        next_gap = (kept[idx + 1].y0 - ln.y1) if idx + 1 < len(kept) else 0.15
+        has_whitespace = prev_gap >= body_h * 0.65 or next_gap >= body_h * 0.65
+
+        if not allow_large_heading or prose:
+            large = False
+        elif is_ocr:
+            large_thr = max(body_h * 1.28, body_h + 2.5 * mad_h)
+            large = (
+                ln.height >= large_thr
+                and ln.sublines <= 2
+                and len(ln.text) <= 80
+                and not re.search(r"[。！？；，,;]$", ln.text)
+                and not re.search(r"[。！？；]", ln.text)
+                and (has_whitespace or ln.width <= width * 0.65)
+            )
+        else:
+            large = (
+                ln.height >= body_h * 1.18
+                and ln.sublines <= 2
+                and len(ln.text) <= 80
+                and not re.search(r"[。！？；，,;]$", ln.text)
+                and not re.search(r"[。！？；]", ln.text)
+                and not (len(ln.text) >= 24 and ln.width >= width * 0.85)
+            )
+
+        chapter_line = (
+            not prose
+            and len(ln.text) <= 72
+            and ln.height >= body_h * 0.90
+            and not _ends_sentence(ln.text)
+            and not re.search(r"[。！？；,，()（）\[\]]", ln.text)
+            and bool(_EXPLICIT_HEADER_PREFIX_RE.match(ln.text))
+        )
+
+        standalone_header = (
+            allow_large_heading
+            and not prose
+            and idx == 0
+            and len(ln.text) <= 56
+            and ln.width <= width * 0.65
+            and not _ends_sentence(ln.text)
+            and next_gap >= max(body_h * 2.5, 0.06)
+        )
+
+        heading = (
+            _toc_hit(ln.text, titles)
+            or large
+            or chapter_line
+            or standalone_header
+            or (ln.kind == "heading" and not prose)
+        )
         roles.append("heading" if heading else "body")
     return roles
 
 
-def _group_column(kept: list[_Line], titles: set[str]) -> list[tuple[str, list[_Line]]]:
-    body_h, body_x0, body_x1, line_gap = _page_stats(kept)
-    roles = _classify(kept, titles, body_h, body_x1 - body_x0)
-    quote_gap = max(line_gap * 1.65, body_h * .9)
-    quote_starts: set[int] = set()
-    quote_indent = body_x0 + .032
+def _expand_multiline_headings(
+    kept: list[_Line],
+    roles: list[str],
+    body_h: float,
+    line_gap: float,
+    left_fn: Callable[[float], float],
+) -> dict[int, int]:
+    """Promote 1-2 continuation lines below a heading seed into the same heading group."""
+    heading_group: dict[int, int] = {}
+    group_counter = 0
+    n = len(kept)
     i = 0
-    while i < len(kept):
-        if roles[i] != "body" or kept[i].x0 < quote_indent:
+    while i < n:
+        if roles[i] != "heading":
+            i += 1
+            continue
+        group_counter += 1
+        heading_group[i] = group_counter
+        # Only expand explicit/sparse/TOC headings, never regular prose lines.
+        seed = kept[i]
+        if len(seed.text) > 72 or _ends_sentence(seed.text):
             i += 1
             continue
         j = i + 1
-        lo = hi = kept[i].x0
-        while j < len(kept) and roles[j] == "body" and kept[j].x0 >= quote_indent:
-            lo, hi = min(lo, kept[j].x0), max(hi, kept[j].x0)
+        while j < n and (j - i) <= 2:
+            if roles[j] == "heading":
+                if abs(kept[j].y0 - kept[j - 1].y1) <= max(line_gap * 2.5, body_h * 2.2):
+                    heading_group[j] = group_counter
+                    j += 1
+                    continue
+                break
+            if roles[j] != "body":
+                break
+            prev = kept[j - 1]
+            cur = kept[j]
+            vgap = cur.y0 - prev.y1
+            if vgap < -body_h * 0.25 or vgap > max(line_gap * 2.5, body_h * 2.2):
+                break
+            if len(cur.text) > 64 or _ends_sentence(cur.text) or _CHAPTER_RE.match(cur.text):
+                break
+            if not (0.78 * prev.height <= cur.height <= 1.38 * prev.height):
+                break
+            prev_center = (prev.x0 + prev.x1) / 2
+            cur_center = (cur.x0 + cur.x1) / 2
+            aligned = (
+                abs(cur.x0 - prev.x0) <= 0.035
+                or abs(cur_center - prev_center) <= 0.035
+                or abs(cur.x0 - left_fn(cur.mid)) <= 0.025
+            )
+            if not aligned:
+                break
+            next_gap = (kept[j + 1].y0 - cur.y1) if j + 1 < n else 0.15
+            prev_is_strong_seed = bool(_EXPLICIT_HEADER_PREFIX_RE.match(seed.text)) or (
+                prev is not seed
+            )
+            distinct_below = (
+                (j + 1 >= n and len(cur.text) <= 40 and cur.width <= 0.45)
+                or (j + 1 < n and next_gap > max(vgap * 1.4, body_h * 1.1))
+                or (j + 1 < n and cur.width <= max(prev.width * 0.88, 0.35) and cur.x1 < 0.72)
+            )
+            if not (prev_is_strong_seed and distinct_below):
+                break
+            roles[j] = "heading"
+            heading_group[j] = group_counter
+            j += 1
+        i = j
+    return heading_group
+
+
+def _group_toc_column(kept: list[_Line], left_fn: Callable[[float], float]) -> list[tuple[str, list[_Line]]]:
+    groups: list[tuple[str, list[_Line]]] = []
+    cur_lines: list[_Line] = []
+    for idx, ln in enumerate(kept):
+        txt = ln.text.strip()
+        if idx == 0 and txt.lower() in ("contents", "table of contents", "目录", "目 录"):
+            groups.append(("heading", [ln]))
+            continue
+        if not cur_lines:
+            cur_lines = [ln]
+            continue
+        prev = cur_lines[-1]
+        prev_ended = bool(_TOC_LINE_END_RE.search(prev.text))
+        is_part = bool(re.match(r"^(?:Part|Chapter|Book|第\s*[一二三四五六七八九十\d]+[章编部])\b", txt, re.I))
+        if prev_ended or is_part or (ln.y0 - prev.y1) > max(prev.height * 1.6, 0.032):
+            groups.append(("entry", cur_lines))
+            cur_lines = [ln]
+        else:
+            cur_lines.append(ln)
+    if cur_lines:
+        groups.append(("entry", cur_lines))
+    return groups
+
+
+def _group_abbreviations_column(kept: list[_Line]) -> list[tuple[str, list[_Line]]]:
+    groups: list[tuple[str, list[_Line]]] = []
+    cur_role = "body"
+    cur_lines: list[_Line] = []
+    for idx, ln in enumerate(kept):
+        txt = ln.text.strip()
+        if idx <= 1 and ("note on sources" in txt.lower() or "abbreviations" in txt.lower()) and not _ends_sentence(txt):
+            if cur_lines and cur_role != "heading":
+                groups.append((cur_role, cur_lines))
+                cur_lines = []
+            cur_role = "heading"
+            cur_lines.append(ln)
+            continue
+        if cur_role == "heading":
+            groups.append(("heading", cur_lines))
+            cur_lines = [ln]
+            cur_role = "body"
+            continue
+        if not cur_lines:
+            cur_lines = [ln]
+            cur_role = "body"
+            continue
+        prev = cur_lines[-1]
+        gap = ln.y0 - prev.y1
+        new_entry = bool(_ABBR_ENTRY_START_RE.match(txt)) or gap > max(prev.height * 1.25, 0.025)
+        if new_entry:
+            groups.append((cur_role, cur_lines))
+            cur_lines = [ln]
+        else:
+            cur_lines.append(ln)
+    if cur_lines:
+        groups.append((cur_role, cur_lines))
+    return groups
+
+
+def _group_column(
+    kept: list[_Line],
+    titles: set[str],
+    *,
+    is_ocr: bool = False,
+    page_role: PageRole = "body",
+) -> list[tuple[str, list[_Line]]]:
+    body_h, mad_h, body_x0, body_x1, line_gap = _page_stats(kept)
+    left_fn, right_fn = _fit_column_baselines(kept, body_x0, body_x1)
+
+    if page_role == "toc":
+        return _group_toc_column(kept, left_fn)
+    if page_role == "abbreviations":
+        return _group_abbreviations_column(kept)
+
+    allow_large_heading = page_role == "body"
+    roles = _classify(
+        kept,
+        titles,
+        body_h,
+        mad_h,
+        body_x1 - body_x0,
+        is_ocr=is_ocr,
+        allow_large_heading=allow_large_heading,
+    )
+    heading_groups = _expand_multiline_headings(kept, roles, body_h, line_gap, left_fn)
+
+    quote_gap = max(line_gap * 1.65, body_h * 0.9)
+    quote_starts: set[int] = set()
+    i = 0
+    while i < len(kept):
+        if roles[i] != "body" or (kept[i].x0 - left_fn(kept[i].mid)) < 0.032:
+            i += 1
+            continue
+        j = i + 1
+        rel_vals = [kept[i].x0 - left_fn(kept[i].mid)]
+        while j < len(kept) and roles[j] == "body" and (kept[j].x0 - left_fn(kept[j].mid)) >= 0.032:
+            rel_vals.append(kept[j].x0 - left_fn(kept[j].mid))
             gap = kept[j].y0 - kept[j - 1].y1
-            if hi - lo > .035 or not -body_h * .45 <= gap <= quote_gap:
+            if max(rel_vals) - min(rel_vals) > 0.035 or not -body_h * 0.45 <= gap <= quote_gap:
                 break
             j += 1
 
-        # A normal first line can abut a real inset quote. Peel only the
-        # trailing first line, preserving the aligned quote above it.
         end = j
         last = kept[j - 1]
-        if (j < len(kept) and roles[j] == "body" and kept[j].x0 <= body_x0 + .016
-                and last.x0 <= body_x0 + .075 and last.sublines == 1
-                and not _SENTENCE_END_RE.search(last.text)
-                and -.45 * body_h <= kept[j].y0 - last.y1 <= quote_gap):
+        if (
+            j < len(kept)
+            and roles[j] == "body"
+            and (kept[j].x0 - left_fn(kept[j].mid)) <= 0.016
+            and (last.x0 - left_fn(last.mid)) <= 0.075
+            and last.sublines == 1
+            and not _ends_sentence(last.text)
+            and -0.45 * body_h <= kept[j].y0 - last.y1 <= quote_gap
+        ):
             end -= 1
         count = sum(ln.sublines for ln in kept[i:end])
-        short_pair = (end - i == count == 2 and _SENTENCE_END_RE.search(kept[i].text)
-                      and kept[i].x1 <= body_x1 - .14)
-        introduced = (count == 1 and i > 0 and roles[i - 1] == "body"
-                      and re.search(r"[:：]\s*$", kept[i - 1].text)
-                      and kept[i].x1 <= body_x1 - .04)
+        short_pair = (
+            end - i == count == 2
+            and _ends_sentence(kept[i].text)
+            and (right_fn(kept[i].mid) - kept[i].x1) >= 0.14
+        )
+        introduced = (
+            count == 1
+            and i > 0
+            and roles[i - 1] == "body"
+            and bool(re.search(r"[:：]\s*$", kept[i - 1].text))
+            and (right_fn(kept[i].mid) - kept[i].x1) >= 0.04
+        )
         if (count >= 2 and not short_pair) or introduced:
             quote_starts.add(i)
             roles[i:end] = ["quote"] * (end - i)
         i = j
 
-    # Group consecutive lines into semantic ReflowBlocks.
     groups: list[tuple[str, list[_Line]]] = []
     cur_role = roles[0]
     cur_lines: list[_Line] = [kept[0]]
 
-    for i, (prev_ln, cur_ln, role) in enumerate(zip(kept, kept[1:], roles[1:]), 1):
+    for idx, (prev_ln, cur_ln, role) in enumerate(zip(kept, kept[1:], roles[1:]), 1):
         gap = cur_ln.y0 - prev_ln.y1
         same_role = role == cur_role
-        split = not same_role or role == "entry" or gap < -body_h * .45
+        split = not same_role or role == "entry" or gap < -body_h * 0.45
         if not split:
             if cur_role == "heading":
-                split = gap > max(line_gap * 1.5, body_h * 0.85) or abs(cur_ln.height - prev_ln.height) > body_h * 0.15
+                same_hgrp = (
+                    heading_groups.get(idx - 1) is not None
+                    and heading_groups.get(idx - 1) == heading_groups.get(idx)
+                )
+                if same_hgrp:
+                    split = False
+                else:
+                    split = gap > max(line_gap * 1.5, body_h * 0.85) or (
+                        not is_ocr and abs(cur_ln.height - prev_ln.height) > body_h * 0.15
+                    )
             elif cur_role == "footnote":
                 split = gap > max(line_gap * 1.4, body_h * 0.75) or bool(_FOOTNOTE_PREFIX_RE.match(cur_ln.text))
             elif cur_role == "quote":
-                split = i in quote_starts
+                split = idx in quote_starts
             else:
                 has_big_gap = gap > max(line_gap * 1.45, body_h * 0.85)
-                has_indent = cur_ln.x0 >= body_x0 + 0.024
+                has_indent = (cur_ln.x0 - left_fn(cur_ln.mid)) >= 0.024
                 short_prev_ended = (
                     prev_ln.sublines == 1
-                    and prev_ln.x1 <= body_x1 - 0.14
-                    and bool(_SENTENCE_END_RE.search(prev_ln.text))
+                    and (right_fn(prev_ln.mid) - prev_ln.x1) >= 0.14
+                    and _ends_sentence(prev_ln.text)
                 )
                 multi_block_break = (
                     prev_ln.block_id != cur_ln.block_id
                     and prev_ln.sublines >= 2
                     and cur_ln.sublines >= 2
-                    and bool(_SENTENCE_END_RE.search(prev_ln.text))
+                    and _ends_sentence(prev_ln.text)
                 )
                 split = has_big_gap or has_indent or short_prev_ended or multi_block_break
 
@@ -341,7 +864,6 @@ def _group_column(kept: list[_Line], titles: set[str]) -> list[tuple[str, list[_
             cur_lines.append(cur_ln)
 
     groups.append((cur_role, cur_lines))
-
     return groups
 
 
@@ -351,6 +873,7 @@ def build_reflow_page(
     chapter_title: str | None = None,
     toc_titles_on_page: set[str] | None = None,
     prev_ended_mid_sentence: bool = False,
+    prev_ended_role: str = "body",
     source: str = "native",
     ocr_revision: str | None = None,
 ) -> tuple[ReflowPage, bool]:
@@ -360,22 +883,56 @@ def build_reflow_page(
     markers: list[tuple[float, float, str]] = []
     raw = _to_lines(page.blocks, markers) if source != "scan_only" else []
     kept = _clean_lines(raw, titles, markers) if raw else []
+    is_ocr = source in ("ocr_machine", "ocr_reviewed")
+    page_role: PageRole = _detect_page_role(page, raw, kept) if kept else "body"
+
     groups: list[tuple[str, list[_Line]]] = []
     columns = reading_columns(kept, 1, lambda ln: ln.box, lambda ln: ln.text)
     for column in columns:
         if column:
-            groups.extend(_group_column(_physical_lines(column), titles))
+            groups.extend(
+                _group_column(
+                    _physical_lines(column),
+                    titles,
+                    is_ocr=is_ocr,
+                    page_role=page_role,
+                )
+            )
+
+    left_fn: Callable[[float], float] = lambda _y: 0.0
+    if kept:
+        _, _, bx0, bx1, _ = _page_stats(kept)
+        left_fn, _ = _fit_column_baselines(kept, bx0, bx1)
 
     out_blocks: list[ReflowBlock] = []
     ends_mid_sentence = False
     for idx, (role, grp) in enumerate(groups):
         text = _join_block_lines([ln.text for ln in grp])
-        if (role == "heading" and (len(text) > 90 or sum(ln.sublines for ln in grp) > 3)
-                and not _toc_hit(text, titles)):
+        if (
+            role == "heading"
+            and (len(text) > 90 or sum(ln.sublines for ln in grp) > 3)
+            and not _toc_hit(text, titles)
+        ):
             role = "body"
         kind = "paragraph" if role in ("body", "entry") else role
-        continued = (idx == 0 and role == "body" and prev_ended_mid_sentence
-                     and grp[0].x0 <= _page_stats(kept)[1] + .016)
+        first_ln = grp[0]
+        prev_role_norm = "body" if prev_ended_role in ("body", "paragraph", "entry") else prev_ended_role
+        can_continue = (
+            idx == 0
+            and page_role == "body"
+            and role in ("body", "quote")
+            and prev_ended_mid_sentence
+            and (role == prev_role_norm or prev_role_norm == "body")
+        )
+        if role == "quote":
+            # Quote continuations preserve the inset left edge.
+            continued = bool(can_continue and (first_ln.x0 - left_fn(first_ln.mid)) >= 0.024)
+        else:
+            continued = bool(can_continue and (first_ln.x0 - left_fn(first_ln.mid)) <= 0.016)
+
+        src_ids = list(
+            dict.fromkeys(bid for ln in grp for bid in ln.all_block_ids if bid)
+        )
         out_blocks.append(
             ReflowBlock(
                 block_id=f"p{page.page_num}-r{idx + 1}",
@@ -384,16 +941,15 @@ def build_reflow_page(
                 bbox=_union_bbox(grp),
                 level=2 if kind == "heading" else 0,
                 continued_from_prev=continued,
-                source_block_ids=list(dict.fromkeys(ln.block_id for ln in grp if ln.block_id)),
+                source_block_ids=src_ids,
             )
         )
         if role != "footnote":
-            ends_mid_sentence = role in ("body", "quote") and not _SENTENCE_END_RE.search(text)
+            if page_role != "body":
+                ends_mid_sentence = False
+            else:
+                ends_mid_sentence = role in ("body", "quote") and not _ends_sentence(text)
 
-    # Use the closest physical line, so a marker near the start of a long
-    # paragraph cannot drift to the shorter paragraph above it.
-    # Use vertical-edge distance to the closest physical line; when a marker sits in
-    # the whitespace between two lines, slightly favor the new paragraph below.
     seen: set[str] = set()
     if markers and groups:
         spans = sorted((ln.y0, ln.y1, i) for i, (_, group) in enumerate(groups) for ln in group)
@@ -421,6 +977,7 @@ def build_reflow_page(
             chapter_title=chapter_title,
             source=source,  # type: ignore[arg-type]
             ocr_revision=ocr_revision,
+            page_role=page_role,
             blocks=out_blocks,
         ),
         ends_mid_sentence,
@@ -458,6 +1015,7 @@ def build_epub_reflow_page(
         page_label=page.page_label,
         chapter_title=chapter_title,
         source="native" if rblocks else "scan_only",
+        page_role="body",
         blocks=rblocks,
     )
 

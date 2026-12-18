@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import { api, offlineTrial } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
-import type { HighlightItem, OcrEngine, OcrEngines } from "../../types/bookpack";
+import { highlightEditionId, type HighlightItem, type OcrEngine, type OcrEngines } from "../../types/bookpack";
 import { OcrVersions, onRevision } from "./OcrVersions";
 import { OcrProgress } from "./OcrProgress";
 import { usePageOcr } from "./usePageOcr";
@@ -13,7 +13,9 @@ const useDrafts = create<{ byBook: Record<string, Record<number, string>> }>(() 
 export function discardNoteDrafts(book: string) {
   useDrafts.setState(({byBook}) => {
     const next = { ...byBook };
-    delete next[book];
+    for (const k of Object.keys(next)) {
+      if (k === book || k.startsWith(`${book}::`)) delete next[k];
+    }
     return { byBook: next };
   });
 }
@@ -23,13 +25,13 @@ const preferences = new Map<string, {engine: OcrEngine; language: string}>();
 const button = "border rounded-sm px-2.5 py-1.5 cursor-pointer disabled:opacity-50";
 const field = "border rounded-sm px-2 py-1.5 min-w-0 bg-[var(--bg-canvas)] border-[var(--border-hairline)]";
 
-export function PageNotes({ book, page, noText }: { book: string; page: number; noText: boolean }) {
+export function PageNotes({ book, page, noText, editionId = "primary" }: { book: string; page: number; noText: boolean; editionId?: string }) {
   const { manifest, highlights, refreshHighlights, jumpToPage } = useReaderStore();
   const [engines, setEngines] = useState<OcrEngines>();
   const [engine, setEngine] = useState<OcrEngine>();
   const [language, setLanguage] = useState("");
   const [pending, setPending] = useState<number>();
-  const { record: result, failed } = usePageOcr(book, page);
+  const { record: result, failed } = usePageOcr(book, page, editionId);
   const [versionRefresh, setVersionRefresh] = useState(0);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
@@ -43,15 +45,16 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
   const current = useRef(page);
   const viewport = useRef<HTMLElement>(null);
   current.current = page;
-  const notes = highlights.filter(h => h.page_num === page && h.doc_slot === "primary" && (h.note || h.study));
-  const draft = useDrafts(s => s.byBook[book]?.[page] ?? "");
+  const draftKey = editionId === "primary" ? book : `${book}::${editionId}`;
+  const notes = highlights.filter(h => h.page_num === page && highlightEditionId(h) === editionId && (h.note || h.study));
+  const draft = useDrafts(s => s.byBook[draftKey]?.[page] ?? "");
   function updateDraft(value: string, expected?: string) {
     useDrafts.setState(({byBook}) => {
-      if (expected !== undefined && byBook[book]?.[page] !== expected) return { byBook };
-      const pages = { ...byBook[book] };
+      if (expected !== undefined && byBook[draftKey]?.[page] !== expected) return { byBook };
+      const pages = { ...byBook[draftKey] };
       if (value) pages[page] = value;
       else delete pages[page];
-      return { byBook: { ...byBook, [book]: pages } };
+      return { byBook: { ...byBook, [draftKey]: pages } };
     });
   }
   const text = result?.lines.map(line => line.text).join("\n") ?? "";
@@ -79,12 +82,17 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
       }
     }).catch(() => { setEngines({}); setEngine(undefined); });
   }
+  const activeDoc =
+    editionId === "primary"
+      ? manifest?.primary_doc
+      : manifest?.editions?.find(e => e.edition_id === editionId)?.doc;
   const [expanded, setExpanded] = useState(false);
-  const nativeOnly = !noText && !manifest?.primary_doc.textless_pages?.length;
-  const showOcr = !nativeOnly || expanded;
+  const isEpub = activeDoc?.source_type === "epub";
+  const nativeOnly = !isEpub && !noText && !activeDoc?.textless_pages?.length;
+  const showOcr = !isEpub && (!nativeOnly || expanded);
   useEffect(() => {
     if (showOcr) detect();
-  }, [showOcr]);
+  }, [showOcr, editionId]);
   useEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0;
     setMessage("");
@@ -92,15 +100,15 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
     setEditingId(null);
     setConfirmDeleteId(null);
     setItemError("");
-  }, [book, page]);
+  }, [book, page, editionId]);
 
   async function recognize() {
     if (pending || !engine || !language) return;
     setPending(page);
     setMessage("");
     try {
-      const data = await api.recognizePage(book, page, engine, language, !!result);
-      onRevision(book, result, data);
+      const data = await api.recognizePage(book, page, engine, language, !!result, editionId);
+      onRevision(book, result, data, editionId);
       setVersionRefresh(v => v+1);
       if (data.corrected && current.current === page) setMessage("新识别结果已另存至「识别版本」，当前仍使用人工校订。");
     } catch (e) {
@@ -115,7 +123,14 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
     setSaving(true);
     setNoteError("");
     try {
-      await api.addHighlight(book, { page_num: page, rects: [], text: "", note: draft.trim() });
+      await api.addHighlight(book, {
+        doc_slot: editionId === "companion" ? "companion" : "primary",
+        edition_id: editionId !== "primary" ? editionId : undefined,
+        page_num: page,
+        rects: [],
+        text: "",
+        note: draft.trim(),
+      });
       updateDraft("", draft);
       await refreshHighlights(book).catch(() => {
         if (current.current === page) setNoteError("批注已保存，请重新打开本书查看。");
@@ -185,8 +200,8 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
         </p>
       </div>
       {engines && <div className="flex flex-wrap gap-1 items-center justify-between">
-        <OcrAdvice key={page} engines={engines} engine={engine} language={language}
-          bookLanguage={manifest?.primary_doc.language} native={!noText} record={result}
+        <OcrAdvice key={`${editionId}:${page}`} engines={engines} engine={engine} language={language}
+          bookLanguage={activeDoc?.language} native={!noText} record={result}
           pending={!!pending} choose={choose}/>
         {noText && <span className="text-[var(--text-secondary)]">{result?.quality==="low"
           ? "先核对语种和原图" : result?.corrected ? "已保留校订" : "先试一页，再识别全书"}</span>}
@@ -224,12 +239,12 @@ export function PageNotes({ book, page, noText }: { book: string; page: number; 
           <button className={button} onClick={detect}>重新检测</button>
         </div>
       )}
-      {!!manifest?.primary_doc.textless_pages?.length &&
-        <OcrProgress book={book} engine={engine} language={language}/>}
+      {!!(activeDoc && (!activeDoc.has_text_layer || activeDoc.textless_pages?.length)) &&
+        <OcrProgress book={book} editionId={editionId} engine={engine} language={language}/>}
       {failed && <p role="status">无法读取缓存，请重新打开本书。</p>}
       {message && <p role="status" className="text-[var(--accent-vermilion)]">{message}</p>}
-      {result !== undefined && <OcrVersions key={page + ":" + result?.revision + ":" + versionRefresh}
-        book={book} page={page} record={result}/>}
+      {result !== undefined && <OcrVersions key={editionId + ":" + page + ":" + result?.revision + ":" + versionRefresh}
+        book={book} editionId={editionId} page={page} record={result}/>}
       {result && <div className="space-y-2">
         <div className="flex justify-between items-center">
           <span>{engineName[result.engine]} · {languageLabel(result.language)} · {result.lines.length} 行</span>

@@ -24,9 +24,10 @@ type TextStyle = {
   width?: WidthMode;
   marginMarkers?: MarginMode;
   termHints?: boolean;
+  fullPageBreaks?: boolean;
 };
 const defaults: Record<"reflow" | "guide" | "qa", TextStyle> = {
-  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard", marginMarkers: "show", termHints: false },
+  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard", marginMarkers: "show", termHints: false, fullPageBreaks: false },
   guide: { size: 16, font: "sans", leading: 1.85, gap: 12 },
   qa: { size: 14, font: "sans", leading: 1.72, gap: 7 },
 };
@@ -67,6 +68,9 @@ function readStyles() {
         if (typeof value.termHints === "boolean") {
           result.reflow.termHints = value.termHints;
         }
+        if (typeof value.fullPageBreaks === "boolean") {
+          result.reflow.fullPageBreaks = value.fullPageBreaks;
+        }
       }
       for (const field of ["size", "leading", "gap"] as const) {
         const n = value[field];
@@ -81,6 +85,7 @@ function readStyles() {
 // Keep adjustments across view changes even when browser storage is disabled.
 let styles = readStyles();
 const termHintListeners = new Set<(enabled: boolean) => void>();
+const fullPageBreakListeners = new Set<(enabled: boolean) => void>();
 
 export function useReflowTermHints(): boolean {
   const [enabled, setEnabled] = useState<boolean>(() => Boolean(styles.reflow.termHints));
@@ -89,6 +94,18 @@ export function useReflowTermHints(): boolean {
     termHintListeners.add(setEnabled);
     return () => {
       termHintListeners.delete(setEnabled);
+    };
+  }, []);
+  return enabled;
+}
+
+export function useReflowFullPageBreaks(): boolean {
+  const [enabled, setEnabled] = useState<boolean>(() => Boolean(styles.reflow.fullPageBreaks));
+  useEffect(() => {
+    setEnabled(Boolean(styles.reflow.fullPageBreaks));
+    fullPageBreakListeners.add(setEnabled);
+    return () => {
+      fullPageBreakListeners.delete(setEnabled);
     };
   }, []);
   return enabled;
@@ -160,6 +177,8 @@ export function ReadingSettings({
     if (section === "reflow") {
       const nextHint = Boolean(styles.reflow.termHints);
       for (const listener of termHintListeners) listener(nextHint);
+      const nextFullBreaks = Boolean(styles.reflow.fullPageBreaks);
+      for (const listener of fullPageBreakListeners) listener(nextFullBreaks);
     }
     setTemporary(!savePreference(key, JSON.stringify(styles)));
   }
@@ -236,6 +255,21 @@ export function ReadingSettings({
             <button type="button" aria-pressed={Boolean(active.termHints)}
               onClick={() => update({ termHints: true })}>
               轻提示
+            </button>
+          </div>
+        </div>
+      )}
+      {section === "reflow" && (
+        <div className="flex items-center gap-3">
+          <span>分页</span>
+          <div className="type-options flex-1" role="group" aria-label="跨页分界样式">
+            <button type="button" aria-pressed={!active.fullPageBreaks}
+              onClick={() => update({ fullPageBreaks: false })}>
+              连续阅读
+            </button>
+            <button type="button" aria-pressed={Boolean(active.fullPageBreaks)}
+              onClick={() => update({ fullPageBreaks: true })}>
+              完整页眉
             </button>
           </div>
         </div>

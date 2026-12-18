@@ -52,8 +52,12 @@ export interface EditionSummary {
   translator?: string | null;
   year?: number | null;
   source_exists: boolean;
+  has_text_layer?: boolean;
+  textless_count?: number;
+  ocr_page_count?: number;
   segment_count: number;
   alignment_status: "none" | "ready" | "stale";
+  alignment_strategy?: string | null;
 }
 
 export interface SourceSpan {
@@ -83,6 +87,8 @@ export interface SegmentRecord {
   suffix: string;
   margin_markers: string[];
   fragments: SourceSpan[];
+  text_source?: "native" | "ocr_machine" | "ocr_reviewed";
+  ocr_low_confidence?: boolean;
   stale: boolean;
 }
 
@@ -136,6 +142,8 @@ export interface ParallelTargetFragment {
   end_page: number;
   page_labels: string[];
   margin_markers: string[];
+  text_source?: "native" | "ocr_machine" | "ocr_reviewed";
+  ocr_low_confidence?: boolean;
 }
 
 export interface ParallelSegmentMatch {
@@ -146,7 +154,11 @@ export interface ParallelSegmentMatch {
   locked: boolean;
   stale: boolean;
   link_id?: string | null;
+  unmatched_reason?: "not_covered" | "untranslated" | "insufficient_evidence" | null;
   combined_text: string;
+  has_ocr?: boolean;
+  ocr_reviewed_only?: boolean;
+  ocr_low_confidence?: boolean;
   target_segments: ParallelTargetFragment[];
 }
 
@@ -160,6 +172,8 @@ export interface ParallelPageResponse {
   alignment_status: "none" | "ready" | "stale";
   start_page: number;
   end_page: number;
+  target_ocr_covered_pages?: number | null;
+  target_total_pages?: number | null;
   matches: ParallelSegmentMatch[];
 }
 
@@ -277,6 +291,7 @@ export interface ReflowPage {
   page_label: string;
   chapter_title?: string | null;
   source: "native" | "ocr_reviewed" | "ocr_machine" | "scan_only";
+  page_role?: "body" | "copyright" | "toc" | "abbreviations" | "frontmatter_sparse";
   ocr_revision?: string | null;
   blocks: ReflowBlock[];
   notes?: InlineNoteItem[];
@@ -376,6 +391,7 @@ export interface HighlightItem {
   ocr_revision?: string | null;
   highlight_id: string;
   doc_slot: string;
+  edition_id?: string | null;
   page_num: number;
   text: string;
   rects: number[][];
@@ -384,9 +400,15 @@ export interface HighlightItem {
   created_at: string;
 }
 
+export function highlightEditionId(h: Pick<HighlightItem, "edition_id" | "doc_slot">): string {
+  return h.edition_id || (h.doc_slot === "companion" ? "companion" : "primary");
+}
+
 export interface SelectionContext {
   ocr_revision?: string | null;
   doc_slot: DocSlot;
+  edition_id?: string | null;
+  segment_id?: string | null;
   page_num: number;
   selected_text: string;
   rects: number[][];
@@ -399,6 +421,10 @@ export interface ContextManifest {
   book_ocr?: boolean;
   ocr_sources?: Record<number, OcrSource>;
   ocr_revision?: string | null;
+  active_edition_id?: string | null;
+  parallel_edition_id?: string | null;
+  parallel_edition_label?: string | null;
+  parallel_low_confidence?: boolean;
   reading_mode?: ReadingMode | null;
   previous_reading_mode?: ReadingMode | null;
   mode_source?: "question" | "manual" | "auto" | "followup" | null;
@@ -416,6 +442,9 @@ export interface ContextManifest {
 
 export interface CitationRef {
   page_num: number;
+  edition_id?: string | null;
+  edition_short_label?: string | null;
+  printed_page_label?: string | null;
   verified: boolean;
   phrase?: string | null;
   requested_quote?: string | null;
@@ -734,6 +763,7 @@ export type OcrAction = "start" | "pause" | "resume" | "retry";
 export interface OcrJob {
   id: string;
   book: string;
+  edition_id?: string;
   state: "running" | "paused" | "finished";
   cursor: number;
   total: number;
@@ -746,4 +776,10 @@ export interface OcrJob {
   engine: OcrEngine;
   language: string;
   error: string;
+  start_page?: number | null;
+  end_page?: number | null;
+  auto_align?: boolean;
+  align_status?: "idle" | "running" | "done" | "error";
+  align_error?: string;
+  align_summary?: Record<string, unknown> | null;
 }

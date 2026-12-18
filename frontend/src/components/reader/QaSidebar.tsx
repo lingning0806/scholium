@@ -247,6 +247,9 @@ export function QaSidebar() {
     activeThreadId,
     activeRightTab,
     activeSelection,
+    editions,
+    activeEditionId,
+    compareEditionId,
     panes,
     aiConfig,
     cloudPresets,
@@ -264,17 +267,28 @@ export function QaSidebar() {
     saveAiConfig,
     refreshThreads,
     jumpToPage,
+    jumpToEditionPage,
   } = useReaderStore();
 
-  const source = useReaderStore(s => s.manifest?.primary_doc);
-  const noText = source?.has_text_layer === false || !!source?.textless_pages?.includes(panes.primary.currentPage);
-  const { record: pageOcr } = usePageOcr(noText ? activeBookId : null, panes.primary.currentPage);
+  const activeDoc = useReaderStore(s =>
+    s.activeEditionId === "primary"
+      ? s.manifest?.primary_doc
+      : s.manifest?.editions?.find((e) => e.edition_id === s.activeEditionId)?.doc
+  );
+  const noText =
+    activeDoc?.source_type !== "epub" &&
+    (activeDoc?.has_text_layer === false || !!activeDoc?.textless_pages?.includes(panes.primary.currentPage));
+  const { record: pageOcr } = usePageOcr(noText ? activeBookId : null, panes.primary.currentPage, activeEditionId);
   const ocrRevision = activeSelection ? activeSelection.ocr_revision ?? undefined : pageOcr?.revision;
-  const { record: selectionOcr } = usePageOcr(activeSelection?.ocr_revision ? activeBookId : null,
-    activeSelection?.page_num ?? panes.primary.currentPage);
+  const selectionEdition = activeSelection?.edition_id ?? activeEditionId;
+  const { record: selectionOcr } = usePageOcr(
+    activeSelection?.ocr_revision ? activeBookId : null,
+    activeSelection?.page_num ?? panes.primary.currentPage,
+    selectionEdition
+  );
   const focusOcr = activeSelection ? selectionOcr : pageOcr;
-  const low = focusOcr?.quality === "low";
-  const needOcr = low || (noText && !activeSelection && !ocrRevision);
+  const low = activeDoc?.source_type !== "epub" && focusOcr?.quality === "low";
+  const needOcr = activeDoc?.source_type !== "epub" && (low || (noText && !activeSelection && !ocrRevision));
   const [reviewedOnly, setReviewedOnly] = useState(false);
   const [includeOcr, setIncludeOcr] = useState(false);
   useEffect(() => setIncludeOcr(false), [activeBookId, activeThreadId]);
@@ -539,6 +553,9 @@ export function QaSidebar() {
           thread_id: activeThread?.thread_id ?? null,
           question: q,
           page_num: currentPage,
+          active_edition_id: activeEditionId !== "primary" ? activeEditionId : undefined,
+          parallel_edition_id:
+            compareEditionId && compareEditionId !== activeEditionId ? compareEditionId : undefined,
           selection: activeSelection,
           provider: once?.provider,
           model: once?.model,
@@ -1156,7 +1173,7 @@ export function QaSidebar() {
             ) : null}
             </div>
 
-            {!!source?.textless_pages?.length && !needOcr &&
+            {!!activeDoc?.textless_pages?.length && !needOcr &&
               <label className="flex gap-2 items-center text-[11px] cursor-pointer">
                 <input type="checkbox" checked={includeOcr} disabled={streaming}
                   onChange={e => setIncludeOcr(e.target.checked)}/>允许检索全书已识别文字
@@ -1251,9 +1268,13 @@ export function QaSidebar() {
                 <MessageBubble
                   key={msg.message_id}
                   msg={msg}
-                  onJumpPage={(pg, bbox, citation, sourceEl) =>
-                    jumpToPage(pg, bbox, "primary", citation, sourceEl)
-                  }
+                  onJumpPage={(pg, bbox, citation, sourceEl, targetEditionId) => {
+                    if (targetEditionId && targetEditionId !== activeEditionId) {
+                      void jumpToEditionPage(targetEditionId, pg, citation, sourceEl);
+                    } else {
+                      jumpToPage(pg, bbox, "primary", citation, sourceEl);
+                    }
+                  }}
                 />
               ))
             )}
@@ -1287,10 +1308,18 @@ export function QaSidebar() {
                 {streamingText ? (
                   <ScholarlyMarkdown
                     variant="qa"
+                    streaming
                     content={streamingText}
-                    onJumpPage={(pg, quote, sourceEl) =>
-                      jumpToPage(pg, null, "primary", quote ? { phrase: quote } : undefined, sourceEl)
-                    }
+                    onJumpPage={(pg, quote, sourceEl, editionLabel) => {
+                      if (editionLabel) return;
+                      const cit = quote ? { phrase: quote } : undefined;
+                      const targetEd = streamingManifest?.active_edition_id ?? undefined;
+                      if (targetEd && targetEd !== activeEditionId) {
+                        void jumpToEditionPage(targetEd, pg, cit, sourceEl);
+                      } else {
+                        jumpToPage(pg, null, "primary", cit, sourceEl);
+                      }
+                    }}
                   />
                 ) : (
                   <span className="text-xs flex items-center gap-1.5" style={{ color: "var(--text-muted)" }}>
@@ -1383,6 +1412,9 @@ export function QaSidebar() {
               >
                 <div className="min-w-0 flex items-baseline gap-2">
                   <div className="shrink-0 text-[10.5px]" style={{ color: "var(--accent-gold)" }}>
+                    {activeSelection.edition_id && activeSelection.edition_id !== "primary"
+                      ? `${editions.find((e) => e.edition_id === activeSelection.edition_id)?.short_label ?? activeSelection.edition_id} · `
+                      : ""}
                     {ocrRevision ? "引用识别文字" : "引用划选句"} · p.{activeSelection.page_num}
                   </div>
                   <div className="line-clamp-2 italic break-words" title={activeSelection.selected_text}>
@@ -1474,7 +1506,13 @@ export function QaSidebar() {
       ) : null}
 
       {activeRightTab === "marginalia" && (
-        <PageNotes key={activeBookId} book={activeBookId} page={panes.primary.currentPage} noText={noText}/>
+        <PageNotes
+          key={`${activeBookId}:${activeEditionId}`}
+          book={activeBookId}
+          editionId={activeEditionId}
+          page={panes.primary.currentPage}
+          noText={noText}
+        />
       )}
 
       {activeRightTab === "glossary" && <Dictionary book={activeBookId}/>}
@@ -1586,7 +1624,8 @@ function MessageBubble({
     pg: number,
     bbox?: number[] | null,
     citation?: CitationTarget,
-    sourceEl?: HTMLElement | null
+    sourceEl?: HTMLElement | null,
+    targetEditionId?: string
   ) => void;
 }) {
   const [showCitations, setShowCitations] = useState(false);
@@ -1643,11 +1682,34 @@ function MessageBubble({
       <ScholarlyMarkdown
         variant="qa"
         content={msg.content}
-        onJumpPage={(pg, quote, sourceEl) => {
-          const refs = msg.citations.filter(c => c.page_num === pg);
-          const hit = refs.find(c => (c.requested_quote ?? c.phrase ?? undefined) === quote)
-            ?? (refs.length === 1 && !refs[0].requested_quote && !refs[0].phrase ? refs[0] : undefined);
-          onJumpPage(pg, hit?.bbox, citationTarget(hit, msg.context_manifest), sourceEl);
+        onJumpPage={(pg, quote, sourceEl, editionLabel) => {
+          const refs = editionLabel
+            ? msg.citations.filter(
+                (c) =>
+                  c.edition_short_label?.toLowerCase() === editionLabel.toLowerCase() &&
+                  (c.printed_page_label === String(pg) || c.page_num === pg)
+              )
+            : msg.citations.filter((c) => c.page_num === pg && !c.edition_short_label);
+          const candidateRefs = editionLabel
+            ? refs
+            : refs.length
+              ? refs
+              : msg.citations.filter((c) => c.page_num === pg && !c.edition_id);
+          const hit =
+            candidateRefs.find((c) => (c.requested_quote ?? c.phrase ?? undefined) === quote) ??
+            candidateRefs[0];
+          if (editionLabel && !hit) {
+            return;
+          }
+          const targetPage = hit?.page_num ?? pg;
+          const targetEdition = hit?.edition_id ?? msg.context_manifest?.active_edition_id ?? undefined;
+          onJumpPage(
+            targetPage,
+            hit?.bbox,
+            citationTarget(hit, msg.context_manifest),
+            sourceEl,
+            targetEdition
+          );
         }}
       />
       </PageSources.Provider>
@@ -1666,7 +1728,13 @@ function MessageBubble({
               title={c.requested_quote ?? c.phrase ?? c.snippet}
               data-qa-phrase={c.requested_quote ?? c.phrase}
               onClick={(e) =>
-                onJumpPage(c.page_num, c.bbox, citationTarget(c, msg.context_manifest), e.currentTarget)
+                onJumpPage(
+                  c.page_num,
+                  c.bbox,
+                  citationTarget(c, msg.context_manifest),
+                  e.currentTarget,
+                  c.edition_id ?? msg.context_manifest?.active_edition_id ?? undefined
+                )
               }
               className="font-index text-[10.5px] border px-1.5 py-0.5 rounded-[2px] cursor-pointer"
               style={{
@@ -1675,8 +1743,10 @@ function MessageBubble({
                 backgroundColor: c.verified ? "var(--accent-vermilion-soft)" : "transparent",
               }}
             >
-              p.{c.page_num}{c.segments && `–${c.page_num + 1}`}{c.tier === "reviewed" ? (c.phrase ? " · 人工校订" : " · 校订仅页码") : c.tier === "ocr" ? (c.phrase ? " · OCR 待核对" : " · OCR 仅页码") : !c.verified && " · 未核实"}
-              {c.phrase && msg.citations.some(other => other !== c && other.page_num === c.page_num)
+              {c.edition_short_label ? `${c.edition_short_label} ` : ""}p.{c.printed_page_label ?? c.page_num}
+              {c.segments && (!c.printed_page_label ? `–${c.page_num + 1}` : " 跨页")}
+              {c.tier === "reviewed" ? (c.phrase ? " · 人工校订" : " · 校订仅页码") : c.tier === "ocr" ? (c.phrase ? " · OCR 待核对" : " · OCR 仅页码") : !c.verified && " · 未核实"}
+              {c.phrase && msg.citations.some(other => other !== c && other.page_num === c.page_num && other.edition_id === c.edition_id)
                 ? <span className="ml-1 inline-block max-w-32 truncate align-bottom">{c.phrase}</span>
                 : null}
             </button>
@@ -1712,6 +1782,12 @@ function ContextManifestBar({ manifest }: { manifest: ContextManifest }) {
         >
           {manifest.reading_mode && <div>阅读方式 · {readingNames[manifest.reading_mode]}
             {manifest.mode_source && `（${readingSources[manifest.mode_source]}）`}</div>}
+          {manifest.parallel_edition_label ? (
+            <div>
+              • 并行对照版本：{manifest.parallel_edition_label}
+              {manifest.parallel_low_confidence ? "（含低置信对齐提醒）" : ""}
+            </div>
+          ) : null}
           {manifest.layers_summary.map((line, i) => (
             <div key={i}>• {line}</div>
           ))}

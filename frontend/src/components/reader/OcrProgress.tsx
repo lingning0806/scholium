@@ -7,22 +7,29 @@ import { refreshMissing } from "./usePageOcr";
 
 const useJob = create<{ job?: OcrJob | null; error?: string; tick: number }>(() => ({ tick: 0 }));
 
-export function useOcrProgress(book: string | null) {
+export function useOcrProgress(book: string | null, editionId = "primary") {
   const tick = useJob(s => s.tick);
   useEffect(() => {
     if (!book) return;
     let cancelled = false;
     let timer: number;
     let last = "";
+    let prevRunning = false;
     async function poll(id: string) {
       try {
-        const job = await api.ocrJob(id);
+        const job = await api.ocrJob(id, editionId);
         if (cancelled) return;
         useJob.setState({ job, error: "" });
         if (!job) return;
-        const key = job.id + "/" + job.cursor;
-        if (key !== last) refreshMissing(id);
+        const key = job.id + "/" + job.cursor + "/" + job.state;
+        if (key !== last) {
+          refreshMissing(id, editionId);
+          if (last || prevRunning) {
+            useReaderStore.getState().bumpContentRevision();
+          }
+        }
         last = key;
+        prevRunning = job.state === "running" || job.align_status === "running";
         // A paused task may resume in a different window.
         if (job.state !== "finished" || job.in_flight)
           timer = window.setTimeout(() => void poll(id), job.state === "paused" && !job.in_flight ? 4000 : 850);
@@ -34,12 +41,12 @@ export function useOcrProgress(book: string | null) {
     }
     void poll(book);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [book, tick]);
+  }, [book, editionId, tick]);
 }
 
-export function OcrProgress({book, engine, language}: {book: string; engine?: OcrEngine; language: string}) {
+export function OcrProgress({book, editionId = "primary", engine, language}: {book: string; editionId?: string; engine?: OcrEngine; language: string}) {
   const { job: active, error } = useJob();
-  const job = active?.book === book ? active : null;
+  const job = active?.book === book && (active.edition_id || "primary") === editionId ? active : null;
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
   const jump = useReaderStore(s => s.jumpToPage);
@@ -48,7 +55,10 @@ export function OcrProgress({book, engine, language}: {book: string; engine?: Oc
     setPending(true);
     setMessage("");
     try {
-      const next = await api.changeOcrJob(book, action, job?.id, engine, language);
+      const next = await api.changeOcrJob(book, action, job?.id, engine, language, {
+        edition_id: editionId,
+        auto_align: editionId !== "primary",
+      });
       if (useReaderStore.getState().activeBookId === book) useJob.setState({ job: next });
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "无法修改任务");

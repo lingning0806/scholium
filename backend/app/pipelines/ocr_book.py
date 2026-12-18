@@ -37,6 +37,43 @@ def reading_copy(root: Path, doc: DocSlotInfo, native: PagesDocument,
     return native.model_copy(update={"pages": pages}), sources
 
 
+def materialize_ocr_pages(
+    ocr_root: Path,
+    doc: DocSlotInfo,
+    native: PagesDocument,
+    *,
+    include_low: bool = True,
+) -> tuple[PagesDocument, Sources]:
+    """Assemble an in-memory PagesDocument merging cached OCR pages without mutating pages.json."""
+    if doc.source_type == "epub":
+        return native, {}
+    pages = list(native.pages)
+    sources: Sources = {}
+    scanned = set(doc.textless_pages)
+    target_pages = (
+        range(1, doc.page_count + 1)
+        if not doc.has_text_layer
+        else [p.page_num for p in pages if p.page_num in scanned or not p.blocks]
+    )
+    for n in target_pages:
+        if not (1 <= n <= len(pages)):
+            continue
+        record = read_cached(ocr_root, doc.sha256, n)
+        if not record:
+            continue
+        if not include_low and record.quality == "low":
+            continue
+        meta = source(record)
+        row = transcript(record, doc.page_count).pages[0]
+        pages[n - 1] = pages[n - 1].model_copy(
+            update={"text": row.text, "blocks": row.blocks}
+        )
+        sources[n] = meta
+    if not sources:
+        return native, {}
+    return native.model_copy(update={"pages": pages}), sources
+
+
 def description(meta: OcrSource) -> str:
     if meta.quality == "reviewed":
         return "【人工校订】"
@@ -59,8 +96,12 @@ def tier(sources: Sources, numbers) -> EvidenceTier:
     return EvidenceTier.REVIEWED if matched else EvidenceTier.BOOK_TEXT
 
 
-def mark_refs(refs: list[CitationRef], sources: Sources):
+def mark_refs(refs: list[CitationRef], sources: Sources, *, active_edition_id: str = "primary"):
     for ref in refs:
+        if ref.tier == EvidenceTier.MODEL_INFERENCE:
+            continue
+        if (ref.edition_id or active_edition_id) != active_edition_id:
+            continue
         n = ref.page_num
         if ref.segments and (n in sources or n+1 in sources):
             # No two-page precision claim when either side is machine-derived.

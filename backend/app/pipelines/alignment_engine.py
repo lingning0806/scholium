@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+from app.ingest.toc_filter import effective_toc
 from app.schemas.alignment import (
     AlignmentFile,
     ChapterAlignment,
@@ -58,7 +59,29 @@ _STOPWORDS = frozenset({
     "ist", "sind", "war", "werden", "wird", "wurde", "von", "vom", "zur", "zum",
     "auf", "aus", "bei", "mit", "nach", "für", "über", "unter", "durch", "als",
     "wie", "dass", "daß", "wenn", "weil", "obwohl", "auch", "noch", "nur", "schon",
-    "sich", "sie", "wir", "ihr", "man", "es", "er",
+    "sich", "sie", "wir", "ihr", "man", "es", "er", "ich", "du",
+})
+
+_GENERIC_ACADEMIC_TOKENS = frozenset({
+    "kant", "kantian", "immanuel", "critique", "pure", "reason",
+    "transcendental", "idealism", "realism", "experience", "knowledge",
+    "cognition", "object", "objects", "world", "reality", "freedom",
+    "nature", "mind", "concept", "concepts", "intuition", "intuitions",
+    "metaphysics", "metaphysical", "epistemological", "epistemology",
+    "philosophy", "philosophical", "argument", "arguments", "theory",
+    "principle", "principles", "system", "edition", "revised", "enlarged",
+    "university", "press", "copyright", "library", "congress", "isbn",
+    "index", "notes", "preface", "contents", "chapter", "part",
+    "introduction", "acknowledgments", "acknowledgements", "conclusion",
+    "trans", "translated", "translation", "editor", "edited", "series",
+    "cambridge", "yale", "oxford", "harvard", "princeton", "chicago",
+    "berlin", "london", "new", "york", "america", "states", "united",
+    "english", "german", "chinese", "rational", "empirical", "analytic",
+    "synthetic", "understanding", "sensibility", "appearance", "appearances",
+    "phenomena", "noumena", "categories", "category", "deduction",
+    "schematism", "analogies", "analogy", "dialectic", "paralogisms",
+    "antinomy", "illusion", "discursivity", "apriori", "priori",
+    "kpv", "krv", "cpr", "kgs",
 })
 
 
@@ -258,6 +281,8 @@ def extract_body_segments(
     for seg in seg_doc.segments:
         if seg.kind == "footnote":
             continue
+        if seg.page_role in ("copyright", "toc", "abbreviations", "frontmatter_sparse"):
+            continue
         title_line = " ".join(seg.text.split())
         if seg.chapter_id and seg.chapter_id in excluded_nodes:
             in_endnotes = True
@@ -304,17 +329,21 @@ def _chapter_sig(title: str) -> tuple[str | None, set[str], set[str]]:
     if low in {"preface", "acknowledgments", "acknowledgements", "序", "前言", "致谢", "目录", "table of contents"}:
         return f"front:{low[:8]}", set(), set()
 
-    m_zh = re.match(r"^第\s*([一二三四五六七八九十百\d]+)\s*[章编部]", t)
+    m_zh = re.match(r"^第\s*([一二三四五六七八九十百\d]+)\s*(章|编|部分|部)", t)
     if m_zh:
         n = _parse_cn_num(m_zh.group(1))
         if n is not None:
-            return f"ch:{n}", _extract_latin_tokens(t), set(_YEAR_RE.findall(t))
-    m_en = re.match(r"^(?:Chapter|Kapitel|Ch\.?)\s+(\d+|[IVXLCDM]+)\b", t, re.IGNORECASE)
+            unit = m_zh.group(2)
+            prefix = "part" if unit in ("编", "部", "部分") else "ch"
+            return f"{prefix}:{n}", _extract_latin_tokens(t), set(_YEAR_RE.findall(t))
+    m_en = re.match(r"^(?:(Chapter|Kapitel|Ch\.?)|(Part|Teil))\s+(\d+|One|Two|Three|Four|Five|[IVXLCDM]+)\b", t, re.IGNORECASE)
     if m_en:
-        raw = m_en.group(1)
-        n = int(raw) if raw.isdigit() else _parse_roman(raw)
+        is_part = bool(m_en.group(2))
+        raw = m_en.group(3)
+        word_nums = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+        n = int(raw) if raw.isdigit() else (word_nums.get(raw.lower()) or _parse_roman(raw))
         if n is not None:
-            return f"ch:{n}", _extract_latin_tokens(t), set(_YEAR_RE.findall(t))
+            return f"{'part' if is_part else 'ch'}:{n}", _extract_latin_tokens(t), set(_YEAR_RE.findall(t))
     m_num = re.match(r"^(\d{1,2})\s*[.、:：\s]", t)
     if m_num:
         return f"ch:{int(m_num.group(1))}", _extract_latin_tokens(t), set(_YEAR_RE.findall(t))
@@ -345,6 +374,8 @@ _EXPLICIT_CHAPTER_HEAD_RE = re.compile(
 def _toc_with_heading_fallback(
     toc: TocDocument,
     seg_doc: SegmentsDocument,
+    *,
+    allow_single_marker: bool = False,
 ) -> tuple[TocDocument, dict[str, tuple[int, int]] | None]:
     """Use TOC nodes if structured; otherwise derive synthetic chapters from explicit heading segments."""
     real_nodes = [
@@ -360,6 +391,8 @@ def _toc_with_heading_fallback(
     for idx, seg in enumerate(seg_doc.segments):
         if seg.kind != "heading":
             continue
+        if seg.page_role in ("copyright", "toc", "abbreviations", "frontmatter_sparse"):
+            continue
         title = " ".join(seg.text.split())
         if len(title) > 90 or _ENDNOTE_SECTION_RE.fullmatch(title):
             continue
@@ -372,7 +405,8 @@ def _toc_with_heading_fallback(
         if _EXPLICIT_CHAPTER_HEAD_RE.fullmatch(title) and _chapter_sig(title)[0] is not None:
             markers.append((pg, idx, title))
 
-    if len(markers) < 2:
+    min_markers = 1 if allow_single_marker else 2
+    if len(markers) < min_markers:
         return toc, None
 
     nodes: list[TocNode] = []
@@ -416,7 +450,7 @@ def align_chapters(pivot_toc: TocDocument, target_toc: TocDocument) -> list[Chap
             sc = 0.0
             if pk and tk and pk == tk:
                 sc += 3.5
-            elif pk and tk and pk.startswith("ch:") and tk.startswith("ch:") and pk != tk:
+            elif pk and tk and (pk.startswith(("ch:", "part:")) or tk.startswith(("ch:", "part:"))) and pk != tk:
                 sc -= 2.5
             if pl and tl:
                 sc += 1.2 * len(pl & tl)
@@ -473,7 +507,14 @@ def _merge_group_features(
 ) -> tuple[float, str, set[str], set[str], set[str], set[str], set[str], set[str]]:
     eff_len = sum(segs[i].eff_len for i in indices)
     kinds = {segs[i].record.kind for i in indices}
-    kind = "heading" if kinds == {"heading"} else ("quote" if kinds == {"quote"} else "paragraph")
+    if kinds == {"heading"}:
+        kind = "heading"
+    elif "heading" in kinds:
+        kind = "mixed_heading"
+    elif kinds == {"quote"}:
+        kind = "quote"
+    else:
+        kind = "paragraph"
     cites: set[str] = set()
     latin: set[str] = set()
     years: set[str] = set()
@@ -506,6 +547,8 @@ def _score_pair(
     p_len, p_kind, p_cites, p_lat, p_yrs, p_notes, p_margins, p_tri = _merge_group_features(p_segs, p_idxs)
     t_len, t_kind, t_cites, t_lat, t_yrs, t_notes, _, t_tri = _merge_group_features(t_segs, t_idxs)
 
+    if p_kind == "mixed_heading" or t_kind == "mixed_heading":
+        return -3.0, 0.0
     if p_kind == "heading" and t_kind != "heading":
         return -3.0, 0.0
     if t_kind == "heading" and p_kind != "heading":
@@ -556,9 +599,13 @@ def _score_pair(
 
     shared_lat = p_lat & t_lat
     if shared_lat and not same_lang:
-        idf_sum = sum(idf.get(tok, 1.0) for tok in shared_lat)
+        specific_lat = {tok for tok in shared_lat if tok not in _GENERIC_ACADEMIC_TOKENS}
+        generic_lat = shared_lat - specific_lat
+        idf_specific = sum(idf.get(tok, 1.0) for tok in specific_lat)
+        idf_generic = sum(0.25 * idf.get(tok, 1.0) for tok in generic_lat)
+        idf_sum = idf_specific + min(0.8, idf_generic)
         anchor_score += min(3.6, 1.15 * idf_sum)
-        if idf_sum >= 1.5:
+        if idf_specific >= 1.8 or len(specific_lat) >= 2:
             strong_hits += 1
 
     shared_yrs = p_yrs & t_yrs
@@ -652,7 +699,13 @@ def _dp_window(
         row = dp[i_rel]
         if not row:
             continue
-        for j_rel, cur_score in list(row.items()):
+        expected_j = (i_rel * dm / dn) if dn else 0.0
+        j_lo = max(0, int(math.floor(expected_j - band)))
+        j_hi = min(dm, int(math.ceil(expected_j + band)))
+        for j_rel in range(j_lo, j_hi + 1):
+            cur_score = row.get(j_rel)
+            if cur_score is None:
+                continue
             # Skip pivot segment (1:0)
             if i_rel + 1 <= dn and _valid_j(i_rel + 1, j_rel):
                 cand = cur_score - skip_cost
@@ -686,7 +739,8 @@ def _dp_window(
                 )
                 if pair_sc < -1.0:
                     continue
-                cand = cur_score + pair_sc
+                pos_bias = 1e-5 * (j_rel + dt_cnt * 0.5) / max(1, dm)
+                cand = cur_score + pair_sc - pos_bias
                 if cand > dp[ni].get(nj, neg_inf):
                     dp[ni][nj] = cand
                     method = "margin_anchor" if any(p_segs[k].margin_pages for k in p_idxs) and conf >= 0.8 else "anchor_dp"
@@ -750,22 +804,28 @@ def _discover_window_anchors(
         ps = p_segs[i]
         cand_js: dict[int, float] = {}
         reasons: dict[int, str] = {}
+        strong_backed_js: set[int] = set()
+        specific_hits_by_j: dict[int, int] = {}
 
         if soft_hints and i in soft_hints:
             hj = soft_hints[i]
             if t_lo <= hj < t_hi:
                 cand_js[hj] = cand_js.get(hj, 0.0) + 4.5
                 reasons[hj] = "anchor_dp"
+                strong_backed_js.add(hj)
 
-        for c in ps.citations:
+        for c in sorted(ps.citations):
             hits = t_cites_idx.get(c, [])
             if 1 <= len(hits) <= 2:
                 w = 4.2 / len(hits)
                 for j in hits:
                     cand_js[j] = cand_js.get(j, 0.0) + w
-                    reasons.setdefault(j, "anchor_dp")
+                    reasons[j] = "citation_anchor"
+                    strong_backed_js.add(j)
 
-        for tok in ps.latin_tokens:
+        for tok in sorted(ps.latin_tokens):
+            if not same_lang and tok in _GENERIC_ACADEMIC_TOKENS:
+                continue
             hits = t_lat_idx.get(tok, [])
             tok_idf = idf.get(tok, 1.0)
             if 1 <= len(hits) <= 2 and (same_lang or tok_idf >= 1.8):
@@ -773,21 +833,36 @@ def _discover_window_anchors(
                 for j in hits:
                     cand_js[j] = cand_js.get(j, 0.0) + w
                     reasons.setdefault(j, "anchor_dp")
+                    specific_hits_by_j[j] = specific_hits_by_j.get(j, 0) + 1
 
         if ps.margin_pages and page_label_map:
-            mapped_pages = {page_label_map[m] for m in ps.margin_pages if m in page_label_map}
+            mapped_pages = {page_label_map[m] for m in sorted(ps.margin_pages) if m in page_label_map}
             if mapped_pages:
                 for j in range(t_lo, t_hi):
                     ts = t_segs[j]
                     if ts.first_page in mapped_pages or ts.last_page in mapped_pages:
                         cand_js[j] = cand_js.get(j, 0.0) + 3.2
                         reasons[j] = "margin_anchor"
+                        strong_backed_js.add(j)
 
         if cand_js:
-            best_j = max(cand_js, key=lambda j: cand_js[j])
-            best_w = cand_js[best_j]
-            if best_w >= 3.2:
-                cand_scores[(i, best_j)] = (best_w, reasons.get(best_j, "anchor_dp"))
+            expected_j = t_lo + ((i - p_lo) * (t_hi - t_lo) / max(1, p_hi - p_lo))
+            ranked = sorted(
+                cand_js.items(),
+                key=lambda kv: (-kv[1], abs(kv[0] - expected_j), kv[0]),
+            )
+            best_j, best_w = ranked[0]
+            second_w = ranked[1][1] if len(ranked) > 1 else 0.0
+            has_strong_or_multi = (
+                same_lang
+                or best_j in strong_backed_js
+                or specific_hits_by_j.get(best_j, 0) >= 2
+            )
+            margin_clear = second_w <= 0.0 or best_w > second_w * 1.15
+            if best_w >= 3.2 and has_strong_or_multi and margin_clear:
+                raw_reason = reasons.get(best_j, "anchor_dp")
+                norm_reason = "anchor_dp" if raw_reason == "citation_anchor" else raw_reason
+                cand_scores[(i, best_j)] = (best_w, norm_reason)
 
     raw_anchors = [(i, j, w, reason) for (i, j), (w, reason) in cand_scores.items()]
     return _weighted_lis(raw_anchors)
@@ -870,7 +945,11 @@ def _solve_interval(
             page_label_map=page_label_map,
         )
         if pair_sc >= -1.0:
-            out.append(((ap,), (at,), max(conf, 0.85 if aw >= 4.0 else 0.78), reason))
+            has_structural_anchor = (
+                reason == "margin_anchor" or bool(p_segs[ap].citations & t_segs[at].citations)
+            )
+            eff_conf = max(conf, 0.82) if (has_structural_anchor and pair_sc >= 2.0) else conf
+            out.append(((ap,), (at,), eff_conf, reason))
         prev_p, prev_t = ap + 1, at + 1
 
     if prev_p < p_hi and prev_t < t_hi:
@@ -956,12 +1035,16 @@ def _links_from_steps(
 ) -> list[SegmentGroupLink]:
     links: list[SegmentGroupLink] = []
     for p_idxs, t_idxs, conf, method in steps:
+        has_low_ocr = any(p_segs[i].record.ocr_low_confidence for i in p_idxs) or any(
+            t_segs[j].record.ocr_low_confidence for j in t_idxs
+        )
+        eff_conf = min(conf, 0.78) if has_low_ocr else conf
         links.append(
             SegmentGroupLink(
                 link_id=f"lnk_{uuid4().hex[:10]}",
                 pivot_segment_ids=[p_segs[i].record.segment_id for i in p_idxs],
                 edition_segment_ids=[t_segs[j].record.segment_id for j in t_idxs],
-                confidence=round(conf, 3),
+                confidence=round(eff_conf, 3),
                 method=method,  # type: ignore[arg-type]
                 locked=False,
                 stale=False,
@@ -970,6 +1053,55 @@ def _links_from_steps(
             )
         )
     return links
+
+
+def _contiguous_page_ranges(pages: set[int], *, max_gap: int = 2) -> list[tuple[int, int]]:
+    if not pages:
+        return []
+    ordered = sorted(pages)
+    ranges: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for pg in ordered[1:]:
+        if pg - prev <= max_gap:
+            prev = pg
+        else:
+            ranges.append((start, prev))
+            start = prev = pg
+    ranges.append((start, prev))
+    return ranges
+
+
+def _resolve_margin_page_map(
+    p_body: list[_PreparedSegment],
+    t_body: list[_PreparedSegment],
+    printed_map: dict[str, int],
+    covered_target_pages: set[int],
+    chapter_map: list[ChapterAlignment],
+    p_node_span: dict[str, tuple[int, int]],
+    t_node_span: dict[str, tuple[int, int]],
+) -> dict[str, int]:
+    """Use printed_map when present; otherwise verify whether margin markers match target physical pages."""
+    if printed_map:
+        return printed_map
+    if not covered_target_pages or not chapter_map:
+        return {}
+    verified_hits = 0
+    for cm in chapter_map:
+        ps = p_node_span.get(cm.primary_node_id)
+        ts = t_node_span.get(cm.companion_node_id)
+        if not ps or not ts:
+            continue
+        p_head = p_body[ps[0] : min(ps[1], ps[0] + 4)]
+        t_head = t_body[ts[0] : min(ts[1], ts[0] + 4)]
+        t_phys = {tp for s in t_head for tp in (s.first_page, s.last_page)}
+        for seg in p_head:
+            for mk in seg.margin_pages:
+                if mk.isdigit() and any(abs(int(mk) - tp) <= 1 for tp in t_phys):
+                    verified_hits += 1
+                    break
+    if verified_hits >= 1:
+        return {str(pg): pg for pg in sorted(covered_target_pages)}
+    return {}
 
 
 def align_editions(
@@ -988,25 +1120,14 @@ def align_editions(
     bridge: tuple[DocSlotInfo, SegmentsDocument, TocDocument, AlignmentFile] | None = None,
 ) -> tuple[AlignmentFile, str]:
     """Run full alignment between pivot and target edition; return (AlignmentFile, strategy)."""
+    clean_p_toc, _ = effective_toc(pivot_toc, pivot_pages.page_count or pivot_doc.page_count)
+    clean_t_toc, _ = effective_toc(target_toc, target_pages.page_count or target_doc.page_count)
     p_map = build_page_label_map(target_pages, is_epub=(target_doc.source_type == "epub"))
     manual_anchors = list(existing_alignment.manual_anchors) if existing_alignment else []
 
-    if not pivot_doc.has_text_layer or not target_doc.has_text_layer:
-        return (
-            AlignmentFile(
-                pivot_edition_id=pivot_edition_id,
-                target_edition_id=target_edition_id,
-                pivot_revision=pivot_segments.source_revision,
-                target_revision=target_segments.source_revision,
-                page_label_map=p_map,
-                manual_anchors=manual_anchors,
-            ),
-            "scan_only_pending_ocr",
-        )
-
     same_lang = (pivot_doc.language or "").split("-")[0].lower() == (target_doc.language or "").split("-")[0].lower()
-    p_body = extract_body_segments(pivot_segments, pivot_toc, include_trigrams=same_lang)
-    t_body = extract_body_segments(target_segments, target_toc, include_trigrams=same_lang)
+    p_body = extract_body_segments(pivot_segments, clean_p_toc, include_trigrams=same_lang)
+    t_body = extract_body_segments(target_segments, clean_t_toc, include_trigrams=same_lang)
     if not p_body or not t_body:
         return (
             AlignmentFile(
@@ -1020,19 +1141,34 @@ def align_editions(
             "scan_only_pending_ocr",
         )
 
-    eff_pivot_toc, eff_p_raw_spans = _toc_with_heading_fallback(pivot_toc, pivot_segments)
-    eff_target_toc, eff_t_raw_spans = _toc_with_heading_fallback(target_toc, target_segments)
+    target_has_ocr = any(s.text_source != "native" for s in target_segments.segments)
+    covered_target_pages = {
+        frag.page_num for s in target_segments.segments for frag in s.fragments
+    }
+    target_is_partial_ocr = (
+        target_has_ocr
+        and not target_doc.has_text_layer
+        and target_doc.page_count > 0
+        and len(covered_target_pages) < max(1, int(target_doc.page_count * 0.85))
+    )
+
+    eff_pivot_toc, eff_p_raw_spans = _toc_with_heading_fallback(clean_p_toc, pivot_segments)
+    eff_target_toc, eff_t_raw_spans = _toc_with_heading_fallback(
+        clean_t_toc,
+        target_segments,
+        allow_single_marker=target_is_partial_ocr,
+    )
     chapter_map = align_chapters(eff_pivot_toc, eff_target_toc)
     idf = _compute_idf(p_body + t_body)
-    ratio = 1.0 if same_lang else _estimate_len_ratio(p_body, t_body)
 
     soft_hints: dict[int, int] | None = None
     strategy = "same_lang_dp" if same_lang else "cross_lang_anchor_dp"
     if not same_lang and bridge is not None:
         b_doc, b_segs, b_toc, b_align = bridge
         if (b_doc.language or "").split("-")[0].lower() == (target_doc.language or "").split("-")[0].lower():
-            b_body = extract_body_segments(b_segs, b_toc, include_trigrams=True)
-            t_tri_body = extract_body_segments(target_segments, target_toc, include_trigrams=True)
+            clean_b_toc, _ = effective_toc(b_toc, b_doc.page_count)
+            b_body = extract_body_segments(b_segs, clean_b_toc, include_trigrams=True)
+            t_tri_body = extract_body_segments(target_segments, clean_t_toc, include_trigrams=True)
             hints = _same_language_bridge_hints(p_body, t_tri_body, b_body, b_align)
             if hints:
                 soft_hints = hints
@@ -1072,67 +1208,231 @@ def align_editions(
     p_node_span = _compute_node_spans(p_body, pivot_segments, eff_p_raw_spans)
     t_node_span = _compute_node_spans(t_body, target_segments, eff_t_raw_spans)
 
+    p_map = _resolve_margin_page_map(
+        p_body,
+        t_body,
+        p_map,
+        covered_target_pages,
+        chapter_map,
+        p_node_span,
+        t_node_span,
+    )
+
     # First honor valid manual anchors as immovable barriers.
-    barriers: list[tuple[tuple[int, int], tuple[int, int], ManualAnchor]] = []
+    barriers: list[tuple[tuple[int, int], tuple[int, int], ManualAnchor, bool]] = []
     for anch in manual_anchors:
         pis = sorted(p_id_to_idx[sid] for sid in anch.pivot_segment_ids if sid in p_id_to_idx)
         tis = sorted(t_id_to_idx[sid] for sid in anch.edition_segment_ids if sid in t_id_to_idx)
         if pis and tis:
-            barriers.append(((pis[0], pis[-1] + 1), (tis[0], tis[-1] + 1), anch))
+            p_complete = len(pis) == len(anch.pivot_segment_ids) and pis == list(range(pis[0], pis[-1] + 1))
+            t_complete = len(tis) == len(anch.edition_segment_ids) and tis == list(range(tis[0], tis[-1] + 1))
+            barriers.append(((pis[0], pis[-1] + 1), (tis[0], tis[-1] + 1), anch, not (p_complete and t_complete)))
     barriers.sort(key=lambda b: (b[0][0], b[1][0]))
-    # Keep only monotonically increasing barriers.
-    clean_barriers: list[tuple[tuple[int, int], tuple[int, int], ManualAnchor]] = []
-    for bp, bt, anch in barriers:
+    clean_barriers: list[tuple[tuple[int, int], tuple[int, int], ManualAnchor, bool]] = []
+    for bp, bt, anch, is_stale in barriers:
         if not clean_barriers or (bp[0] >= clean_barriers[-1][0][1] and bt[0] >= clean_barriers[-1][1][1]):
-            clean_barriers.append((bp, bt, anch))
+            clean_barriers.append((bp, bt, anch, is_stale))
 
     # Chapter start/end boundaries as soft structural slicing when no manual barrier crosses them.
     chap_slices: list[tuple[int, int]] = []
+    chap_slice_confs: dict[tuple[int, int], float] = {}
     for cm in chapter_map:
         ps = p_node_span.get(cm.primary_node_id)
         ts = t_node_span.get(cm.companion_node_id)
         if ps and ts:
             if not chap_slices or (ps[0] >= chap_slices[-1][0] and ts[0] >= chap_slices[-1][1]):
-                chap_slices.append((ps[0], ts[0]))
+                pair = (ps[0], ts[0])
+                chap_slices.append(pair)
+                chap_slice_confs[pair] = cm.confidence
+
+    p_start_bound, p_end_bound = 0, len(p_body)
+    if target_is_partial_ocr and len(p_body) > len(t_body) + 12:
+        narrowed: tuple[int, int] | None = None
+        if p_map:
+            prt_nums = [
+                int(prt)
+                for prt, phys in p_map.items()
+                if phys in covered_target_pages and prt.isdigit()
+            ]
+            if prt_nums:
+                min_prt, max_prt = min(prt_nums), max(prt_nums)
+                margin_hits = [
+                    ps.idx
+                    for ps in p_body
+                    if any((min_prt - 5) <= int(m) <= (max_prt + 5) for m in ps.margin_pages if m.isdigit())
+                ]
+                if margin_hits:
+                    lo_hit = max(0, min(margin_hits) - 12)
+                    hi_hit = min(len(p_body), max(margin_hits) + 13)
+                    if chapter_map:
+                        first_cp = next(
+                            (p_node_span[cm.primary_node_id][0] for cm in chapter_map if cm.primary_node_id in p_node_span),
+                            lo_hit,
+                        )
+                        lo_hit = min(lo_hit, first_cp)
+                    narrowed = (lo_hit, hi_hit)
+        if narrowed is None and chapter_map:
+            ch_pairs = [
+                (p_node_span[cm.primary_node_id], t_node_span[cm.companion_node_id])
+                for cm in chapter_map
+                if cm.primary_node_id in p_node_span and cm.companion_node_id in t_node_span
+            ]
+            if ch_pairs:
+                first_ps = ch_pairs[0][0]
+                last_ps, last_ts = ch_pairs[-1]
+                lo_ch = 0 if ch_pairs[0][1][0] > 0 else first_ps[0]
+                hi_ch = last_ps[1]
+                if last_ts[1] >= len(t_body):
+                    t_in_last = max(1, last_ts[1] - last_ts[0])
+                    hi_ch = min(last_ps[1], last_ps[0] + max(12, t_in_last * 4))
+                narrowed = (lo_ch, min(len(p_body), hi_ch))
+        if narrowed is None:
+            raw_anchors = _discover_window_anchors(
+                p_body,
+                t_body,
+                0,
+                len(p_body),
+                0,
+                len(t_body),
+                same_lang=same_lang,
+                idf=idf,
+                page_label_map=p_map,
+                soft_hints=soft_hints,
+            )
+            chain = _weighted_lis(raw_anchors)
+            if chain:
+                ap = [a[0] for a in chain]
+                narrowed = (
+                    max(0, min(ap) - 15),
+                    min(len(p_body), max(ap) + 16),
+                )
+        if narrowed is None and covered_target_pages:
+            chunks = _contiguous_page_ranges(covered_target_pages)
+            lo_ratio = max(0.0, (chunks[0][0] - 1) / max(1, target_doc.page_count))
+            hi_ratio = min(1.0, chunks[-1][1] / max(1, target_doc.page_count))
+            pad = max(16, len(t_body))
+            narrowed = (
+                max(0, int(lo_ratio * len(p_body)) - pad),
+                min(len(p_body), int(hi_ratio * len(p_body)) + pad),
+            )
+        if narrowed is not None and narrowed[1] > narrowed[0]:
+            p_start_bound, p_end_bound = narrowed
+            for (bp0, bp1), _, _, _ in clean_barriers:
+                p_start_bound = min(p_start_bound, bp0)
+                p_end_bound = max(p_end_bound, bp1)
+
+    if same_lang:
+        ratio = 1.0
+    elif target_is_partial_ocr:
+        bounded_p = p_body[p_start_bound:p_end_bound]
+        ratio = 1.0 if len(bounded_p) > max(1, len(t_body) * 3) else _estimate_len_ratio(bounded_p, t_body)
+    else:
+        ratio = _estimate_len_ratio(p_body, t_body)
+
+    first_aligned_cp = chap_slices[0][0] if chap_slices else None
+    first_aligned_ct = chap_slices[0][1] if chap_slices else None
+
+    def _is_strong_link(lnk: SegmentGroupLink) -> bool:
+        if lnk.locked or lnk.method == "margin_anchor":
+            return True
+        if lnk.confidence < 0.78:
+            return False
+        p_cites = set().union(*(p_body[p_id_to_idx[sid]].citations for sid in lnk.pivot_segment_ids if sid in p_id_to_idx))
+        t_cites = set().union(*(t_body[t_id_to_idx[sid]].citations for sid in lnk.edition_segment_ids if sid in t_id_to_idx))
+        if p_cites & t_cites:
+            return True
+        p_lat = set().union(*(p_body[p_id_to_idx[sid]].latin_tokens for sid in lnk.pivot_segment_ids if sid in p_id_to_idx))
+        t_lat = set().union(*(t_body[t_id_to_idx[sid]].latin_tokens for sid in lnk.edition_segment_ids if sid in t_id_to_idx))
+        return len((p_lat & t_lat) - _GENERIC_ACADEMIC_TOKENS) >= 2
 
     def _run_span(lo_p: int, hi_p: int, lo_t: int, hi_t: int) -> list[SegmentGroupLink]:
+        cur_p, cur_t = lo_p, lo_t
+        for cp, ct in chap_slices:
+            if chap_slice_confs.get((cp, ct), 0.0) < 0.72:
+                continue
+            if cp == lo_p and lo_t < ct < hi_t:
+                cur_t = ct
+                break
+            if ct == lo_t and lo_p < cp < hi_p:
+                cur_p = cp
+                break
         sub_cuts = [
             (cp, ct)
             for cp, ct in chap_slices
-            if lo_p < cp < hi_p and lo_t < ct < hi_t
+            if cur_p < cp < hi_p and cur_t < ct < hi_t
         ]
         all_links: list[SegmentGroupLink] = []
-        cur_p, cur_t = lo_p, lo_t
         for cp, ct in [*sub_cuts, (hi_p, hi_t)]:
             if cp > cur_p and ct > cur_t:
-                steps = _solve_interval(
-                    p_body,
-                    t_body,
-                    cur_p,
-                    cp,
-                    cur_t,
-                    ct,
-                    same_lang=same_lang,
-                    len_ratio_prior=ratio,
-                    idf=idf,
-                    page_label_map=p_map,
-                    soft_hints=soft_hints,
-                )
-                all_links.extend(
-                    _links_from_steps(
+                t_slice_pages = {t_body[j].first_page for j in range(cur_t, ct)}
+                t_chunks = _contiguous_page_ranges(t_slice_pages) if target_is_partial_ocr else []
+                if target_is_partial_ocr and len(t_chunks) > 1:
+                    span_p_lo = cur_p
+                    for pg_lo, pg_hi in t_chunks:
+                        chunk_js = [j for j in range(cur_t, ct) if pg_lo <= t_body[j].first_page <= pg_hi]
+                        if not chunk_js:
+                            continue
+                        c_t_lo, c_t_hi = chunk_js[0], chunk_js[-1] + 1
+                        ratio_lo = max(0.0, (pg_lo - 1) / max(1, target_doc.page_count))
+                        ratio_hi = min(1.0, pg_hi / max(1, target_doc.page_count))
+                        est_lo = max(span_p_lo, int(ratio_lo * len(p_body)) - 12)
+                        est_hi = min(cp, max(est_lo + 1, int(ratio_hi * len(p_body)) + 12))
+                        steps = _solve_interval(
+                            p_body, t_body, est_lo, est_hi, c_t_lo, c_t_hi,
+                            same_lang=same_lang, len_ratio_prior=ratio, idf=idf,
+                            page_label_map=p_map, soft_hints=soft_hints,
+                        )
+                        links = _links_from_steps(
+                            p_body, t_body, steps,
+                            pivot_segments.source_revision, target_segments.source_revision,
+                        )
+                        if all_links and links:
+                            last_p = max(p_id_to_idx[sid] for sid in all_links[-1].pivot_segment_ids if sid in p_id_to_idx)
+                            links = [
+                                lk for lk in links
+                                if min(p_id_to_idx[sid] for sid in lk.pivot_segment_ids if sid in p_id_to_idx) > last_p
+                            ]
+                        all_links.extend(links)
+                        if links:
+                            span_p_lo = max(p_id_to_idx[sid] for sid in links[-1].pivot_segment_ids if sid in p_id_to_idx) + 1
+                else:
+                    steps = _solve_interval(
+                        p_body,
+                        t_body,
+                        cur_p,
+                        cp,
+                        cur_t,
+                        ct,
+                        same_lang=same_lang,
+                        len_ratio_prior=ratio,
+                        idf=idf,
+                        page_label_map=p_map,
+                        soft_hints=soft_hints,
+                    )
+                    links = _links_from_steps(
                         p_body,
                         t_body,
                         steps,
                         pivot_segments.source_revision,
                         target_segments.source_revision,
                     )
-                )
+                    is_pre_first_chapter = (
+                        target_is_partial_ocr
+                        and not same_lang
+                        and first_aligned_cp is not None
+                        and first_aligned_ct is not None
+                        and cp <= first_aligned_cp
+                        and ct <= first_aligned_ct
+                    )
+                    if is_pre_first_chapter:
+                        links = [lk for lk in links if _is_strong_link(lk)]
+                    all_links.extend(links)
             cur_p, cur_t = cp, ct
         return all_links
 
     segment_links: list[SegmentGroupLink] = []
-    cur_p, cur_t = 0, 0
-    for (bp0, bp1), (bt0, bt1), anch in clean_barriers:
+    cur_p, cur_t = p_start_bound, 0
+    for (bp0, bp1), (bt0, bt1), anch, anchor_stale in clean_barriers:
         if bp0 > cur_p and bt0 > cur_t:
             segment_links.extend(_run_span(cur_p, bp0, cur_t, bt0))
         segment_links.append(
@@ -1140,18 +1440,36 @@ def align_editions(
                 link_id=f"lnk_{anch.anchor_id}",
                 pivot_segment_ids=[p_body[i].record.segment_id for i in range(bp0, bp1)],
                 edition_segment_ids=[t_body[j].record.segment_id for j in range(bt0, bt1)],
-                confidence=1.0,
+                confidence=0.75 if anchor_stale else 1.0,
                 method="manual",
-                locked=True,
-                stale=False,
+                locked=not anchor_stale,
+                stale=anchor_stale,
                 pivot_revision=pivot_segments.source_revision,
                 edition_revision=target_segments.source_revision,
             )
         )
-        cur_p, cur_t = bp1, bt1
+        cur_p, cur_t = max(cur_p, bp1), bt1
 
-    if cur_p < len(p_body) and cur_t < len(t_body):
-        segment_links.extend(_run_span(cur_p, len(p_body), cur_t, len(t_body)))
+    if cur_p < p_end_bound and cur_t < len(t_body):
+        segment_links.extend(_run_span(cur_p, p_end_bound, cur_t, len(t_body)))
+
+    low_conf_seg_ids = {
+        s.record.segment_id
+        for s in (*p_body, *t_body)
+        if s.record.ocr_low_confidence
+    }
+    if low_conf_seg_ids:
+        for lnk in segment_links:
+            if not lnk.locked and (
+                any(sid in low_conf_seg_ids for sid in lnk.pivot_segment_ids)
+                or any(sid in low_conf_seg_ids for sid in lnk.edition_segment_ids)
+            ):
+                lnk.confidence = min(lnk.confidence, 0.78)
+
+    if target_is_partial_ocr:
+        strategy = "partial_ocr_same_lang_dp" if same_lang else "partial_ocr_anchor_dp"
+    elif target_has_ocr and not strategy.endswith("_ocr"):
+        strategy = f"{strategy}_ocr"
 
     return (
         AlignmentFile(
@@ -1186,7 +1504,10 @@ def _neighbor_trusted_bounds(
     right_p_start, right_t_start = 10**9, 10**9
 
     for li, lnk in enumerate(alignment.segment_links):
-        if li == skip_link_idx or lnk.stale or not (lnk.locked or lnk.confidence >= 0.85):
+        if li == skip_link_idx or lnk.stale:
+            continue
+        is_trusted_auto = lnk.method in ("manual", "margin_anchor") and lnk.confidence >= 0.85
+        if not (lnk.locked or is_trusted_auto):
             continue
         lpis = [p_id_to_idx[sid] for sid in lnk.pivot_segment_ids if sid in p_id_to_idx]
         ltis = [t_id_to_idx[sid] for sid in lnk.edition_segment_ids if sid in t_id_to_idx]
@@ -1218,8 +1539,10 @@ def apply_manual_anchor(
 ) -> tuple[AlignmentFile, ManualAnchor]:
     """Pin a user-verified segment link and locally re-run DP between neighboring trusted anchors."""
     same_lang = (pivot_doc.language or "").split("-")[0].lower() == (target_doc.language or "").split("-")[0].lower()
-    p_body = extract_body_segments(pivot_segments, pivot_toc, include_trigrams=same_lang)
-    t_body = extract_body_segments(target_segments, target_toc, include_trigrams=same_lang)
+    clean_p_toc, _ = effective_toc(pivot_toc, pivot_doc.page_count)
+    clean_t_toc, _ = effective_toc(target_toc, target_doc.page_count)
+    p_body = extract_body_segments(pivot_segments, clean_p_toc, include_trigrams=same_lang)
+    t_body = extract_body_segments(target_segments, clean_t_toc, include_trigrams=same_lang)
     p_id_to_idx = {s.record.segment_id: s.idx for s in p_body}
     t_id_to_idx = {s.record.segment_id: s.idx for s in t_body}
 
@@ -1378,8 +1701,10 @@ def remove_manual_anchor(
 
     remaining_anchors = [a for a in alignment.manual_anchors if a.anchor_id != anchor_id]
     same_lang = (pivot_doc.language or "").split("-")[0].lower() == (target_doc.language or "").split("-")[0].lower()
-    p_body = extract_body_segments(pivot_segments, pivot_toc, include_trigrams=same_lang)
-    t_body = extract_body_segments(target_segments, target_toc, include_trigrams=same_lang)
+    clean_p_toc, _ = effective_toc(pivot_toc, pivot_doc.page_count)
+    clean_t_toc, _ = effective_toc(target_toc, target_doc.page_count)
+    p_body = extract_body_segments(pivot_segments, clean_p_toc, include_trigrams=same_lang)
+    t_body = extract_body_segments(target_segments, clean_t_toc, include_trigrams=same_lang)
     p_id_to_idx = {s.record.segment_id: s.idx for s in p_body}
     t_id_to_idx = {s.record.segment_id: s.idx for s in t_body}
 
@@ -1443,6 +1768,163 @@ def remove_manual_anchor(
         *suffix_links,
     ]
     return alignment
+
+
+def realign_local_window(
+    *,
+    alignment: AlignmentFile,
+    pivot_doc: DocSlotInfo,
+    target_doc: DocSlotInfo,
+    pivot_pages: PagesDocument,
+    target_pages: PagesDocument,
+    pivot_toc: TocDocument,
+    target_toc: TocDocument,
+    pivot_segments: SegmentsDocument,
+    target_segments: SegmentsDocument,
+    changed_pivot_ids: set[str] | None = None,
+    changed_target_ids: set[str] | None = None,
+) -> AlignmentFile:
+    """Recompute only the bounded interval around changed segments while preserving trusted links & manual anchors."""
+    if not alignment.segment_links:
+        return alignment
+    same_lang = (pivot_doc.language or "").split("-")[0].lower() == (target_doc.language or "").split("-")[0].lower()
+    clean_p_toc, _ = effective_toc(pivot_toc, pivot_pages.page_count or pivot_doc.page_count)
+    clean_t_toc, _ = effective_toc(target_toc, target_pages.page_count or target_doc.page_count)
+    p_body = extract_body_segments(pivot_segments, clean_p_toc, include_trigrams=same_lang)
+    t_body = extract_body_segments(target_segments, clean_t_toc, include_trigrams=same_lang)
+    if not p_body or not t_body:
+        return alignment
+
+    p_id_to_idx = {s.record.segment_id: s.idx for s in p_body}
+    t_id_to_idx = {s.record.segment_id: s.idx for s in t_body}
+    chg_p = set(changed_pivot_ids or ())
+    chg_t = set(changed_target_ids or ())
+
+    touched_p: list[int] = [p_id_to_idx[sid] for sid in chg_p if sid in p_id_to_idx]
+    touched_t: list[int] = [t_id_to_idx[sid] for sid in chg_t if sid in t_id_to_idx]
+    for lnk in alignment.segment_links:
+        if lnk.locked:
+            continue
+        if lnk.stale or any(sid in chg_p for sid in lnk.pivot_segment_ids) or any(
+            sid in chg_t for sid in lnk.edition_segment_ids
+        ):
+            touched_p.extend(p_id_to_idx[sid] for sid in lnk.pivot_segment_ids if sid in p_id_to_idx)
+            touched_t.extend(t_id_to_idx[sid] for sid in lnk.edition_segment_ids if sid in t_id_to_idx)
+
+    if not touched_p and not touched_t:
+        return alignment.model_copy(
+            update={
+                "pivot_revision": pivot_segments.source_revision,
+                "target_revision": target_segments.source_revision,
+            }
+        )
+
+    p_lo = min(touched_p) if touched_p else 0
+    p_hi = (max(touched_p) + 1) if touched_p else len(p_body)
+    t_lo = min(touched_t) if touched_t else 0
+    t_hi = (max(touched_t) + 1) if touched_t else len(t_body)
+
+    (
+        left_link_idx,
+        right_link_idx,
+        left_p_end,
+        left_t_end,
+        right_p_start,
+        right_t_start,
+    ) = _neighbor_trusted_bounds(
+        alignment,
+        p_id_to_idx,
+        t_id_to_idx,
+        p_start=p_lo,
+        p_end=p_hi,
+        t_start=t_lo,
+        t_end=t_hi,
+    )
+    right_p_start = min(right_p_start, len(p_body))
+    right_t_start = min(right_t_start, len(t_body))
+
+    prefix_links = alignment.segment_links[: left_link_idx + 1] if left_link_idx is not None else []
+    suffix_links = alignment.segment_links[right_link_idx:] if right_link_idx is not None else []
+
+    if right_p_start <= left_p_end or right_t_start <= left_t_end:
+        return alignment.model_copy(
+            update={
+                "pivot_revision": pivot_segments.source_revision,
+                "target_revision": target_segments.source_revision,
+            }
+        )
+
+    # Guard against unbounded expansion into full book during partial OCR
+    covered_target_pages = {frag.page_num for s in target_segments.segments for frag in s.fragments}
+    target_is_partial = (
+        any(s.text_source != "native" for s in target_segments.segments)
+        and not target_doc.has_text_layer
+        and target_doc.page_count > 0
+        and len(covered_target_pages) < max(1, int(target_doc.page_count * 0.85))
+    )
+    if target_is_partial and right_link_idx is None and (right_p_start - left_p_end) > max(24, (right_t_start - left_t_end) * 4):
+        right_p_start = min(right_p_start, left_p_end + max(24, (right_t_start - left_t_end) * 4))
+
+    inner_locked: list[tuple[int, int, int, int, SegmentGroupLink]] = []
+    start_scan = (left_link_idx + 1) if left_link_idx is not None else 0
+    end_scan = right_link_idx if right_link_idx is not None else len(alignment.segment_links)
+    for lnk in alignment.segment_links[start_scan:end_scan]:
+        if not lnk.locked:
+            continue
+        lpis = sorted(p_id_to_idx[sid] for sid in lnk.pivot_segment_ids if sid in p_id_to_idx)
+        ltis = sorted(t_id_to_idx[sid] for sid in lnk.edition_segment_ids if sid in t_id_to_idx)
+        if lpis and ltis:
+            inner_locked.append((
+                lpis[0], lpis[-1] + 1, ltis[0], ltis[-1] + 1,
+                lnk.model_copy(update={
+                    "stale": False,
+                    "pivot_revision": pivot_segments.source_revision,
+                    "edition_revision": target_segments.source_revision,
+                }),
+            ))
+
+    idf = _compute_idf(p_body + t_body)
+    if same_lang:
+        ratio = 1.0
+    else:
+        win_p = p_body[left_p_end:right_p_start]
+        win_t = t_body[left_t_end:right_t_start]
+        ratio = 1.0 if len(win_p) > max(1, len(win_t) * 3) else _estimate_len_ratio(win_p, win_t)
+
+    new_links: list[SegmentGroupLink] = []
+    cur_p, cur_t = left_p_end, left_t_end
+    for lp0, lp1, lt0, lt1, locked_lnk in inner_locked:
+        if lp0 > cur_p and lt0 > cur_t:
+            steps = _solve_interval(
+                p_body, t_body, cur_p, lp0, cur_t, lt0,
+                same_lang=same_lang, len_ratio_prior=ratio, idf=idf,
+                page_label_map=alignment.page_label_map,
+            )
+            new_links.extend(_links_from_steps(
+                p_body, t_body, steps,
+                pivot_segments.source_revision, target_segments.source_revision,
+            ))
+        new_links.append(locked_lnk)
+        cur_p, cur_t = max(cur_p, lp1), max(cur_t, lt1)
+
+    if right_p_start > cur_p and right_t_start > cur_t:
+        steps = _solve_interval(
+            p_body, t_body, cur_p, right_p_start, cur_t, right_t_start,
+            same_lang=same_lang, len_ratio_prior=ratio, idf=idf,
+            page_label_map=alignment.page_label_map,
+        )
+        new_links.extend(_links_from_steps(
+            p_body, t_body, steps,
+            pivot_segments.source_revision, target_segments.source_revision,
+        ))
+
+    return alignment.model_copy(
+        update={
+            "pivot_revision": pivot_segments.source_revision,
+            "target_revision": target_segments.source_revision,
+            "segment_links": [*prefix_links, *new_links, *suffix_links],
+        }
+    )
 
 
 def summarize_alignment(alignment: AlignmentFile) -> dict[str, int]:

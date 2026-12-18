@@ -370,3 +370,175 @@ def test_heading_fallback_ignores_citation_fragments() -> None:
     titles = [n.title for n in eff_toc.nodes]
     assert titles == ["导论", "第1章 康德在1760年代的形而上学", "第2章 康德的就职论文"]
     assert spans is not None and len(spans) == 3
+
+
+def test_dp_window_skips_mixed_heading_clean_barriers_and_determinism(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    from app.pipelines.alignment_engine import _PreparedSegment, _dp_window, _score_pair
+    from app.schemas.alignment import AlignmentFile, ManualAnchor
+
+    def _prep(idx: int, sid: str, tokens: set[str], page: int, kind: str = "paragraph") -> _PreparedSegment:
+        return _PreparedSegment(
+            idx=idx,
+            record=SegmentRecord(
+                segment_id=sid,
+                edition_id="test",
+                source_revision="r",
+                kind=kind,  # type: ignore[arg-type]
+                text=" ".join(sorted(tokens)) or "text",
+                normalized_hash=sid,
+                fragments=[SourceSpan(page_num=page)],
+            ),
+            clean_text=" ".join(sorted(tokens)) or "text",
+            eff_len=120,
+            citations=set(),
+            latin_tokens=tokens,
+            years=set(),
+            note_markers=set(),
+            margin_pages=set(),
+            trigrams=set(),
+        )
+
+    # 1) _dp_window consecutive target skips vs brute-force optimal
+    p_feats = [
+        _prep(0, "p0", {"apperception"}, 1),
+        _prep(1, "p1", {"schematism"}, 2),
+    ]
+    t_feats = [
+        _prep(0, "t0", {"noise1"}, 1),
+        _prep(1, "t1", {"noise2"}, 2),
+        _prep(2, "t2", {"apperception"}, 3),
+        _prep(3, "t3", {"noise3"}, 4),
+        _prep(4, "t4", {"schematism"}, 5),
+    ]
+    idf = {"apperception": 3.0, "schematism": 3.0, "noise1": 1.0, "noise2": 1.0, "noise3": 1.0}
+    pairs = _dp_window(p_feats, t_feats, 0, 2, 0, 5, same_lang=True, len_ratio_prior=1.0, idf=idf, page_label_map={})
+    assert any(p == (0,) and t == (2,) for p, t, *_ in pairs)
+    assert any(p == (1,) and t == (4,) for p, t, *_ in pairs)
+
+    # 2) mixed_heading group (heading + paragraph) must receive -3.0, 0.0
+    p_mixed = [
+        _prep(0, "h0", {"kant"}, 1, kind="heading"),
+        _prep(1, "b0", {"apperception"}, 1, kind="paragraph"),
+    ]
+    dp_sc, conf = _score_pair(
+        p_mixed,
+        t_feats,
+        (0, 1),
+        (2,),
+        same_lang=True,
+        len_ratio_prior=1.0,
+        idf=idf,
+        page_label_map={},
+    )
+    assert dp_sc == -3.0 and conf == 0.0
+
+    # 3) Partial OCR + junk TOC + copyright/TOC/Preface noise + clean_barriers 4-tuple unpack
+    zh_segs = SegmentsDocument(
+        edition_id="primary",
+        segments=[
+            SegmentRecord(segment_id="z0", edition_id="primary", source_revision="r1", chapter_id="c1", kind="heading", text="译名与格式说明", normalized_hash="h0", fragments=[SourceSpan(page_num=1)]),
+            SegmentRecord(segment_id="z1", edition_id="primary", source_revision="r1", chapter_id="c1", kind="paragraph", text="中译本保留原书边码与专名脚注体例。", normalized_hash="h1", fragments=[SourceSpan(page_num=2)]),
+            SegmentRecord(segment_id="z1b", edition_id="primary", source_revision="r1", chapter_id="c2", kind="heading", text="第一部分 问题之所在", normalized_hash="h1b", fragments=[SourceSpan(page_num=3)]),
+            SegmentRecord(segment_id="z2", edition_id="primary", source_revision="r1", chapter_id="c3", kind="heading", text="第1章 问题导论", normalized_hash="h2", fragments=[SourceSpan(page_num=14)]),
+            SegmentRecord(segment_id="z3", edition_id="primary", source_revision="r1", chapter_id="c3", kind="paragraph", text="本章对整个先验观念论问题作导论，并提出认识条件概念。", normalized_hash="h3", margin_markers=["3"], fragments=[SourceSpan(page_num=15)]),
+            SegmentRecord(segment_id="z4", edition_id="primary", source_revision="r1", chapter_id="c3", kind="paragraph", text="先验观念论区别于经验实在论与先验实在论。", normalized_hash="h4", margin_markers=["4"], fragments=[SourceSpan(page_num=16)]),
+            SegmentRecord(segment_id="z5", edition_id="primary", source_revision="r1", chapter_id="c4", kind="heading", text="第2章 先验感性论", normalized_hash="h5", fragments=[SourceSpan(page_num=25)]),
+            SegmentRecord(segment_id="z6", edition_id="primary", source_revision="r1", chapter_id="c4", kind="paragraph", text="空间与时间是人类感性直观的纯形式。", normalized_hash="h6", margin_markers=["50"], fragments=[SourceSpan(page_num=26)]),
+        ],
+    )
+    en_segs = SegmentsDocument(
+        edition_id="en",
+        segments=[
+            SegmentRecord(segment_id="e0", edition_id="en", source_revision="r2", text_source="ocr_machine", page_role="copyright", kind="paragraph", text="ISBN 0-300-03629-9 Copyright Yale University Press.", normalized_hash="eh0", fragments=[SourceSpan(page_num=4)]),
+            SegmentRecord(segment_id="e1", edition_id="en", source_revision="r2", text_source="ocr_machine", page_role="toc", kind="paragraph", text="Contents 1 Introduction 3", normalized_hash="eh1", fragments=[SourceSpan(page_num=7)]),
+            SegmentRecord(segment_id="e2", edition_id="en", source_revision="r2", text_source="ocr_machine", kind="heading", text="Preface", normalized_hash="eh2", fragments=[SourceSpan(page_num=11)]),
+            SegmentRecord(segment_id="e3", edition_id="en", source_revision="r2", text_source="ocr_machine", kind="paragraph", text="I would like to thank colleagues for reading drafts of Kant.", normalized_hash="eh3", fragments=[SourceSpan(page_num=12)]),
+            SegmentRecord(segment_id="e4", edition_id="en", source_revision="r2", text_source="ocr_machine", kind="heading", text="Chapter 1 An Introduction to the Problem", normalized_hash="eh4", fragments=[SourceSpan(page_num=20)]),
+            SegmentRecord(segment_id="e5", edition_id="en", source_revision="r2", text_source="ocr_machine", kind="paragraph", text="This chapter serves as an introduction to the problem of epistemic conditions.", normalized_hash="eh5", margin_markers=["3"], fragments=[SourceSpan(page_num=20)]),
+        ],
+    )
+    junk_zh_toc = TocDocument(
+        doc_slot="primary",
+        nodes=[TocNode(node_id=f"j{i}", title=f"Image {i:04d}", level=1, start_page=i, end_page=i) for i in range(1, 16)],
+    )
+    p_doc = DocSlotInfo(
+        slot="primary", abs_path="/tmp/p.pdf", sha256="1" * 64, page_count=20,
+        file_size_bytes=100, extracted_at="2026-12-01T00:00:00Z", has_text_layer=True, language="zh", source_type="pdf",
+    )
+    t_doc = DocSlotInfo(
+        slot="primary", abs_path="/tmp/t.pdf", sha256="2" * 64, page_count=100,
+        file_size_bytes=100, extracted_at="2026-12-01T00:00:00Z", has_text_layer=False, language="en", source_type="pdf",
+    )
+    p_pages = PagesDocument(doc_slot="primary", source_pdf_sha256="1" * 64, page_count=20, pages=[])
+    t_pages = PagesDocument(doc_slot="primary", source_pdf_sha256="2" * 64, page_count=100, pages=[])
+    # 3a) Automatic alignment must emit 0 ISBN/TOC/Preface false links and match Chapter 1 + para 1
+    aligned_auto, _ = align_editions(
+        pivot_edition_id="primary",
+        target_edition_id="en",
+        pivot_doc=p_doc,
+        target_doc=t_doc,
+        pivot_pages=p_pages,
+        target_pages=t_pages,
+        pivot_toc=junk_zh_toc,
+        target_toc=TocDocument(doc_slot="en"),
+        pivot_segments=zh_segs,
+        target_segments=en_segs,
+    )
+    matched_ed = {sid for lnk in aligned_auto.segment_links for sid in lnk.edition_segment_ids}
+    assert "e0" not in matched_ed and "e1" not in matched_ed and "e2" not in matched_ed and "e3" not in matched_ed
+    assert "e5" in matched_ed
+
+    # 3b) Re-run with a manual anchor on partial OCR to exercise clean_barriers 4-tuple unpack
+    existing_al = AlignmentFile(
+        target_edition_id="en",
+        manual_anchors=[
+            ManualAnchor(
+                anchor_id="a1",
+                pivot_segment_ids=["z2"],
+                edition_segment_ids=["e4"],
+                created_at="2026-12-01T00:00:00Z",
+            )
+        ],
+    )
+    aligned_manual, _ = align_editions(
+        pivot_edition_id="primary",
+        target_edition_id="en",
+        pivot_doc=p_doc,
+        target_doc=t_doc,
+        pivot_pages=p_pages,
+        target_pages=t_pages,
+        pivot_toc=junk_zh_toc,
+        target_toc=TocDocument(doc_slot="en"),
+        pivot_segments=zh_segs,
+        target_segments=en_segs,
+        existing_alignment=existing_al,
+    )
+    assert any(lnk.locked and "e4" in lnk.edition_segment_ids for lnk in aligned_manual.segment_links)
+
+    # 4) PYTHONHASHSEED determinism check across seeds 1 & 42
+    script = (
+        "import json\n"
+        "from app.schemas.segments import SegmentsDocument\n"
+        "from app.schemas.bookpack import DocSlotInfo, PagesDocument, TocDocument\n"
+        "from app.pipelines.alignment_engine import align_editions\n"
+        f"pdoc = DocSlotInfo.model_validate({p_doc.model_dump(mode='json')!r})\n"
+        f"tdoc = DocSlotInfo.model_validate({t_doc.model_dump(mode='json')!r})\n"
+        f"pp = PagesDocument.model_validate({p_pages.model_dump(mode='json')!r})\n"
+        f"tp = PagesDocument.model_validate({t_pages.model_dump(mode='json')!r})\n"
+        f"zs = SegmentsDocument.model_validate({zh_segs.model_dump(mode='json')!r})\n"
+        f"es = SegmentsDocument.model_validate({en_segs.model_dump(mode='json')!r})\n"
+        f"zt = TocDocument.model_validate({junk_zh_toc.model_dump(mode='json')!r})\n"
+        "al, _ = align_editions(pivot_edition_id='primary', target_edition_id='en', pivot_doc=pdoc, target_doc=tdoc, pivot_pages=pp, target_pages=tp, pivot_toc=zt, target_toc=TocDocument(doc_slot='en'), pivot_segments=zs, target_segments=es)\n"
+        "print(json.dumps([(l.pivot_segment_ids, l.edition_segment_ids, round(l.confidence, 4)) for l in al.segment_links]))\n"
+    )
+    backend_dir = str(Path(__file__).resolve().parents[1])
+    env1 = {**os.environ, "PYTHONHASHSEED": "1"}
+    env42 = {**os.environ, "PYTHONHASHSEED": "42"}
+    out1 = subprocess.check_output([sys.executable, "-c", script], cwd=backend_dir, env=env1, text=True).strip()
+    out42 = subprocess.check_output([sys.executable, "-c", script], cwd=backend_dir, env=env42, text=True).strip()
+    assert out1 == out42
+

@@ -101,8 +101,12 @@ class EditionSummary(BaseModel):
     translator: str | None = None
     year: int | None = None
     source_exists: bool = True
+    has_text_layer: bool = True
+    textless_count: int = 0
+    ocr_page_count: int = 0
     segment_count: int = 0
     alignment_status: Literal["none", "ready", "stale"] = "none"
+    alignment_strategy: str | None = None
 
 
 class BookManifest(BaseModel):
@@ -204,6 +208,7 @@ class ReflowPage(BaseModel):
     chapter_title: str | None = None
     source: Literal["native", "ocr_reviewed", "ocr_machine", "scan_only"] = "native"
     ocr_revision: str | None = None
+    page_role: Literal["body", "copyright", "toc", "abbreviations", "frontmatter_sparse"] = "body"
     blocks: list[ReflowBlock] = Field(default_factory=list)
     notes: list[InlineNoteItem] = Field(default_factory=list)
 
@@ -272,6 +277,7 @@ class HighlightItem(BaseModel):
     ocr_revision: str | None = None
     highlight_id: str
     doc_slot: str = "primary"
+    edition_id: str | None = None
     page_num: int
     text: str
     rects: list[list[float]] = Field(default_factory=list)

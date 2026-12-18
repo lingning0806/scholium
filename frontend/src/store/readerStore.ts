@@ -5,6 +5,7 @@ import type {
   BookManifest,
   CloudApiPreset,
   DocSlot,
+  EditionSummary,
   HarnessCatalog,
   HighlightItem,
   ModelPreset,
@@ -17,6 +18,16 @@ import type {
   SelectionContext,
   TocDocument,
 } from "../types/bookpack";
+
+export type ParallelBlockState = "collapsed" | "expanded" | "flipped";
+
+export function makeParallelKey(
+  sourceEditionId: string,
+  segmentId: string,
+  targetEditionId: string
+): string {
+  return `${sourceEditionId}::${segmentId}::${targetEditionId}`;
+}
 
 export interface PaneState {
   docSlot: DocSlot;
@@ -64,6 +75,14 @@ interface ReaderStore {
   threads: QaThread[];
   activeThreadId: string | null;
   highlights: HighlightItem[];
+  editions: EditionSummary[];
+  activeEditionId: string;
+  compareEditionId: string | null;
+  interleavedMode: boolean;
+  parallelStates: Record<string, ParallelBlockState>;
+  parallelRevision: number;
+  contentRevision: number;
+  lastPrimaryPage: number;
 
   // 双槽位原生状态机（Phase 3 只需激活 panes.companion 即可实现双栏同步）
   panes: {
@@ -116,9 +135,22 @@ interface ReaderStore {
     citation?: CitationTarget,
     sourceEl?: HTMLElement | null
   ) => void;
+  jumpToEditionPage: (
+    editionId: string,
+    pageNum: number,
+    citation?: CitationTarget,
+    sourceEl?: HTMLElement | null
+  ) => Promise<boolean>;
 
   setActiveSelection: (sel: SelectionContext | null) => void;
   setActiveThreadId: (id: string | null) => void;
+  refreshEditions: (bookId: string) => Promise<EditionSummary[]>;
+  setActiveEdition: (editionId: string, targetPage?: number) => Promise<boolean>;
+  setCompareEdition: (editionId: string | null) => void;
+  setInterleavedMode: (enabled: boolean) => void;
+  setSegmentParallelState: (key: string, nextState: ParallelBlockState) => void;
+  bumpParallelRevision: () => void;
+  bumpContentRevision: () => void;
 
   loadModels: () => Promise<void>;
   saveAiConfig: (patch: Partial<AiRuntimeConfig>) => Promise<void>;
@@ -136,10 +168,42 @@ interface ReaderStore {
 let _saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 let saving: Promise<void> | undefined;
+let _navSeq = 0;
 
 // A tab can go away before the normal scroll debounce fires.
 export function flushReadingState() {
   if (_saveTimer) void useReaderStore.getState().persistReadingState();
+}
+
+function editionPageCount(
+  manifest: BookManifest | null,
+  editions: EditionSummary[],
+  editionId: string
+): number {
+  if (!manifest) return 1;
+  if (editionId === "primary") return manifest.primary_doc.page_count;
+  const fromSummary = editions.find((e) => e.edition_id === editionId);
+  if (fromSummary) return fromSummary.page_count;
+  const fromManifest = manifest.editions?.find((e) => e.edition_id === editionId);
+  return fromManifest?.doc.page_count ?? manifest.primary_doc.page_count;
+}
+
+function pickDefaultCompareEdition(
+  activeEditionId: string,
+  editions: EditionSummary[],
+  currentCompare: string | null
+): string | null {
+  if (editions.length <= 1) return null;
+  if (activeEditionId !== "primary") {
+    return editions.some((e) => e.edition_id === "primary") ? "primary" : null;
+  }
+  const candidates = editions.filter((e) => !e.is_primary && e.edition_id !== activeEditionId);
+  if (!candidates.length) return null;
+  if (currentCompare && candidates.some((e) => e.edition_id === currentCompare)) {
+    return currentCompare;
+  }
+  const ready = candidates.find((e) => e.alignment_status !== "none");
+  return (ready ?? candidates[0]).edition_id;
 }
 
 function schedulePersist(getState: () => ReaderStore) {
@@ -164,6 +228,14 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   threads: [],
   activeThreadId: null,
   highlights: [],
+  editions: [],
+  activeEditionId: "primary",
+  compareEditionId: null,
+  interleavedMode: false,
+  parallelStates: {},
+  parallelRevision: 0,
+  contentRevision: 0,
+  lastPrimaryPage: 1,
 
   panes: {
     primary: { docSlot: "primary", currentPage: 1, currentPageLabel: "1", zoom: 1.15 },
@@ -235,6 +307,8 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       const pane = s.panes[slot];
       if (!pane) return s;
       return {
+        lastPrimaryPage:
+          slot === "primary" && s.activeEditionId === "primary" ? pageNum : s.lastPrimaryPage,
         panes: {
           ...s.panes,
           [slot]: {
@@ -264,11 +338,14 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   jumpToPage: (pageNum, bbox = null, slot = "primary", citation, sourceEl = null) => {
-    const total = get().manifest?.primary_doc.page_count ?? 1;
+    const sNow = get();
+    const total = editionPageCount(sNow.manifest, sNow.editions, sNow.activeEditionId);
     const safePage = Math.max(1, Math.min(total, pageNum));
     set((s) => ({
       viewMode: "reader",
       preludeChapterId: null,
+      lastPrimaryPage:
+        slot === "primary" && s.activeEditionId === "primary" ? safePage : s.lastPrimaryPage,
       panes: {
         ...s.panes,
         [slot]: s.panes[slot]
@@ -287,12 +364,168 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     schedulePersist(get);
   },
 
+  jumpToEditionPage: async (editionId, pageNum, citation, sourceEl = null) => {
+    const s = get();
+    const bookId = s.activeBookId;
+    if (!bookId) return false;
+    const reqSeq = ++_navSeq;
+    if (editionId !== s.activeEditionId) {
+      const ok = await get().setActiveEdition(editionId, pageNum);
+      if (!ok) return false;
+    } else if (_navSeq !== reqSeq) {
+      return false;
+    }
+    const after = get();
+    if (after.activeBookId !== bookId || after.activeEditionId !== editionId) return false;
+    const total = editionPageCount(after.manifest, after.editions, editionId);
+    const safePage = Math.max(1, Math.min(total, pageNum));
+    set((cur) => ({
+      viewMode: "reader",
+      preludeChapterId: null,
+      panes: {
+        ...cur.panes,
+        primary: {
+          ...cur.panes.primary,
+          currentPage: safePage,
+          currentPageLabel: String(safePage),
+        },
+      },
+      pendingJump: {
+        docSlot: "primary",
+        pageNum: safePage,
+        bbox: citation?.search ? undefined : null,
+        citation,
+        sourceEl,
+        nonce: Date.now() + Math.random(),
+      },
+    }));
+    return true;
+  },
+
   setDictionaryQuery: (dictionaryQuery) => set({ dictionaryQuery }),
   setActiveSelection: (activeSelection) => set({ activeSelection }),
   setJumpReturn: (jumpReturn) => set({ jumpReturn }),
   setActiveThreadId: (activeThreadId) => {
     set({ activeThreadId });
     schedulePersist(get);
+  },
+
+  refreshEditions: async (bookId) => {
+    const [nextManifest, nextEditions] = await Promise.all([
+      api.getBook(bookId),
+      api.listEditions(bookId),
+    ]);
+    if (get().activeBookId !== bookId) return [];
+    const curActive = get().activeEditionId;
+    const activeStillExists =
+      curActive === "primary" || nextEditions.some((e) => e.edition_id === curActive);
+    const nextCompare = pickDefaultCompareEdition(
+      activeStillExists ? curActive : "primary",
+      nextEditions,
+      get().compareEditionId
+    );
+    set({
+      manifest: nextManifest,
+      editions: nextEditions,
+      compareEditionId: nextCompare,
+    });
+    if (!activeStillExists) {
+      await get().setActiveEdition("primary", get().lastPrimaryPage);
+    }
+    return nextEditions;
+  },
+
+  setActiveEdition: async (editionId, targetPage) => {
+    const s = get();
+    const bookId = s.activeBookId;
+    if (!bookId || !s.manifest) return false;
+    if (editionId !== "primary" && !s.editions.some((e) => e.edition_id === editionId)) {
+      return false;
+    }
+    if (editionId === s.activeEditionId) {
+      if (targetPage !== undefined) get().jumpToPage(targetPage);
+      return true;
+    }
+    const seq = ++_navSeq;
+    const prevTotal = editionPageCount(s.manifest, s.editions, s.activeEditionId);
+    const nextTotal = editionPageCount(s.manifest, s.editions, editionId);
+    const mappedPage =
+      targetPage !== undefined
+        ? Math.max(1, Math.min(nextTotal, Math.round(targetPage)))
+        : Math.max(
+            1,
+            Math.min(
+              nextTotal,
+              Math.round((s.panes.primary.currentPage * nextTotal) / Math.max(1, prevTotal))
+            )
+          );
+    const nextToc = await api.getToc(bookId, editionId !== "primary" ? editionId : undefined);
+    if (_navSeq !== seq || get().activeBookId !== bookId) return false;
+
+    const latest = get();
+    if (editionId !== "primary" && !latest.editions.some((e) => e.edition_id === editionId)) {
+      return false;
+    }
+    const nextCompare = pickDefaultCompareEdition(editionId, latest.editions, null);
+    set((cur) => ({
+      activeEditionId: editionId,
+      compareEditionId: nextCompare,
+      interleavedMode: false,
+      toc: nextToc,
+      activeSelection: null,
+      jumpReturn: null,
+      lastPrimaryPage:
+        cur.activeEditionId === "primary" ? cur.panes.primary.currentPage : cur.lastPrimaryPage,
+      panes: {
+        ...cur.panes,
+        primary: {
+          ...cur.panes.primary,
+          currentPage: mappedPage,
+          currentPageLabel: String(mappedPage),
+        },
+      },
+      pendingJump: {
+        docSlot: "primary",
+        pageNum: mappedPage,
+        bbox: null,
+        nonce: Date.now() + Math.random(),
+      },
+    }));
+    return true;
+  },
+
+  setCompareEdition: (compareEditionId) => {
+    const s = get();
+    const active = s.activeEditionId;
+    if (compareEditionId === null) {
+      set({ compareEditionId: null });
+      return;
+    }
+    if (compareEditionId === active) return;
+    if (active !== "primary" && compareEditionId !== "primary") return;
+    if (!s.editions.some((e) => e.edition_id === compareEditionId)) return;
+    set({ compareEditionId });
+  },
+
+  setInterleavedMode: (interleavedMode) => {
+    set({ interleavedMode, parallelStates: {} });
+  },
+
+  setSegmentParallelState: (key, nextState) => {
+    set((s) => ({
+      parallelStates: {
+        ...s.parallelStates,
+        [key]: nextState,
+      },
+    }));
+  },
+
+  bumpParallelRevision: () => {
+    set((s) => ({ parallelRevision: s.parallelRevision + 1 }));
+  },
+
+  bumpContentRevision: () => {
+    set((s) => ({ contentRevision: s.contentRevision + 1 }));
   },
 
   loadModels: async () => {
@@ -339,7 +572,8 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   openBook: async (bookId, preferredView) => {
-    const [manifest, toc, prelude, readingState, threads, highlights] =
+    const seq = ++_navSeq;
+    const [manifest, toc, prelude, readingState, threads, highlights, editions] =
       await Promise.all([
         api.getBook(bookId),
         api.getToc(bookId),
@@ -347,7 +581,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         api.getReadingState(bookId),
         api.listThreads(bookId),
         api.listHighlights(bookId),
+        api.listEditions(bookId).catch(() => []),
       ]);
+    if (_navSeq !== seq) return;
 
     const lastPage = Math.max(1, Math.min(manifest.primary_doc.page_count, readingState.last_page || 1));
     const nextView: "prelude" | "reader" =
@@ -355,6 +591,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       (readingState.view_mode === "reader" && lastPage > 1
         ? "reader"
         : "prelude");
+    const defaultCompare = pickDefaultCompareEdition("primary", editions, null);
 
     set({
       activeBookId: bookId,
@@ -366,6 +603,14 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       threads,
       activeThreadId: readingState.active_thread_id || threads[0]?.thread_id || null,
       highlights,
+      editions,
+      activeEditionId: "primary",
+      compareEditionId: defaultCompare,
+      interleavedMode: false,
+      parallelStates: {},
+      parallelRevision: 0,
+      contentRevision: 0,
+      lastPrimaryPage: lastPage,
       viewMode: nextView,
       preludeChapterId: null,
       layoutMode: readingState.layout_mode || "single",
@@ -424,7 +669,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     const s = get();
     if (!s.activeBookId || s.progressBlocked || s.viewMode === "library") return;
     const payload: ReadingState = {
-      last_page: s.panes.primary.currentPage,
+      last_page: s.activeEditionId === "primary" ? s.panes.primary.currentPage : s.lastPrimaryPage,
       zoom: s.panes.primary.zoom,
       view_mode: s.viewMode === "reader" ? "reader" : "prelude",
       layout_mode: s.layoutMode,
@@ -452,13 +697,14 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   closeBook: async () => {
+    const seq = ++_navSeq;
     const bookId = get().activeBookId;
     if (_saveTimer || get().progressError) await get().persistReadingState();
     else if (saving) await saving;
     // An in-flight save may overlap the last page change.
-    if (get().activeBookId !== bookId) return;
+    if (_navSeq !== seq || get().activeBookId !== bookId) return;
     if (_saveTimer) await get().persistReadingState();
-    if (get().activeBookId !== bookId) return;
+    if (_navSeq !== seq || get().activeBookId !== bookId) return;
     set({
       viewMode: "library",
       progressBlocked: false,
@@ -469,6 +715,14 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       prelude: null,
       threads: [],
       highlights: [],
+      editions: [],
+      activeEditionId: "primary",
+      compareEditionId: null,
+      interleavedMode: false,
+      parallelStates: {},
+      parallelRevision: 0,
+      contentRevision: 0,
+      lastPrimaryPage: 1,
       activeSelection: null,
       dictionaryQuery: "",
       pendingJump: null,

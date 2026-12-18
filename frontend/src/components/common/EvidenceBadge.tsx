@@ -70,27 +70,42 @@ export const PageSources = createContext<Record<number, OcrSource> | undefined>(
 export function PageAnchor({
   pageNum,
   endPage,
+  editionLabel,
+  disabled = false,
+  titleOverride,
   onJump,
 }: {
   pageNum: number;
   endPage?: number;
+  editionLabel?: string | null;
+  disabled?: boolean;
+  titleOverride?: string;
   onJump: (pageNum: number, sourceEl?: HTMLElement | null) => void;
 }) {
-  const meta = useContext(PageSources)?.[pageNum];
+  const pageSources = useContext(PageSources);
+  const meta = editionLabel ? undefined : pageSources?.[pageNum];
   return (
     <button
       type="button"
+      disabled={disabled}
       data-inline-page={pageNum}
+      data-inline-edition={editionLabel ?? undefined}
       onClick={(e) => onJump(pageNum, e.currentTarget)}
-      title={`跳转至 PDF 第 ${pageNum}${endPage ? `–${endPage}` : ""} 页`}
-      className="mx-0.5 inline-flex items-center border px-1.5 py-0.5 align-baseline font-index text-[11px] leading-none rounded-[2px] transition-colors cursor-pointer"
+      title={
+        titleOverride ??
+        `跳转至 ${editionLabel ? `${editionLabel} ` : "PDF "}第 ${pageNum}${endPage ? `–${endPage}` : ""} 页`
+      }
+      className={
+        "mx-0.5 inline-flex items-center border px-1.5 py-0.5 align-baseline font-index text-[11px] leading-none rounded-[2px] transition-colors " +
+        (disabled ? "opacity-60 cursor-wait" : "cursor-pointer")
+      }
       style={{
-        color: "var(--accent-vermilion)",
-        borderColor: "var(--accent-vermilion)",
-        backgroundColor: "var(--accent-vermilion-soft)",
+        color: editionLabel ? "var(--accent-gold)" : "var(--accent-vermilion)",
+        borderColor: editionLabel ? "var(--accent-gold)" : "var(--accent-vermilion)",
+        backgroundColor: editionLabel ? "var(--accent-gold-soft)" : "var(--accent-vermilion-soft)",
       }}
     >
-      p.{pageNum}{endPage && `–${endPage}`}
+      {editionLabel ? `${editionLabel} ` : ""}p.{pageNum}{endPage && `–${endPage}`}
       {meta && (meta.quality === "reviewed" ? " · 校订" : " · OCR")}
     </button>
   );

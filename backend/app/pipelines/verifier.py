@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from app.citation_text import adjacent_quote, fold_text, locate_quote, page_edge
-from app.schemas.bookpack import EvidenceTier, PageData, PagesDocument
+from app.schemas.bookpack import EvidenceTier, OcrSource, PageData, PagesDocument
 from app.schemas.prelude import ChapterBrief, CitationEntry, GlossaryEntry
 from app.schemas.qa import CitationRef
 
@@ -17,6 +18,28 @@ _BRACKET_PAGE_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_PAGE_ANCHOR_RE = re.compile(r"\[\[p:(\d+)\]\]")
+_ANY_EDITION_ANCHOR_RE = re.compile(r"\[\[ed:([^\]:]+):(\d+)\]\]")
+
+
+@dataclass
+class EditionVerificationContext:
+    edition_id: str
+    short_label: str
+    pages_doc: PagesDocument
+    page_label_map: dict[str, int] = field(default_factory=dict)
+    ocr_sources: dict[int, OcrSource] = field(default_factory=dict)
+
+    def resolve_physical_page(self, page_str: str) -> int | None:
+        clean = page_str.strip()
+        if not clean.isdigit():
+            return None
+        mapped = self.page_label_map.get(clean)
+        if mapped is not None and 1 <= mapped <= self.pages_doc.page_count:
+            return mapped
+        num = int(clean)
+        if 1 <= num <= self.pages_doc.page_count:
+            return num
+        return None
 
 # 哲学原典常见标准引文正则（Phase 1 抽取并盘点，Phase 2 联动批判版数据库）
 _CLASSICAL_CITATION_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
@@ -27,6 +50,41 @@ _CLASSICAL_CITATION_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ("Schelling", "Sämmtliche Werke", re.compile(r"\bSW\s+[IVX\d]+(?:/\d+)?\s*[,，]\s*\d+")),
     ("Heidegger", "Sein und Zeit", re.compile(r"\bSZ\s+\d+(?:\s*[-–]\s*\d+)?")),
 ]
+
+
+def normalize_and_verify_edition_anchors(
+    text: str,
+    edition_contexts: dict[str, EditionVerificationContext] | None,
+) -> str:
+    """在通用主本正则之前，按已注册版本短标签规范化并校验跨版本页码锚点。"""
+    if not edition_contexts:
+        return text
+    by_label = {
+        ctx.short_label.strip().lower(): ctx
+        for ctx in edition_contexts.values()
+        if ctx.short_label.strip()
+    }
+    if not by_label:
+        return text
+    sorted_labels = sorted(by_label.keys(), key=len, reverse=True)
+    alt = "|".join(re.escape(lbl) for lbl in sorted_labels)
+    pattern = re.compile(
+        rf"\[\[ed:({alt})[:：]\s*(\d+)\]\]|\[({alt})\s+p[.:：]?\s*(\d+)\](?!\()",
+        re.IGNORECASE,
+    )
+
+    def _repl(m: re.Match[str]) -> str:
+        raw_lbl = m.group(1) or m.group(3) or ""
+        page_str = m.group(2) or m.group(4) or ""
+        ctx = by_label.get(raw_lbl.lower())
+        if ctx is None or not page_str:
+            return m.group(0)
+        phys = ctx.resolve_physical_page(page_str)
+        if phys is not None:
+            return f"[[ed:{ctx.short_label}:{page_str}]]"
+        return f"[页码越界已剥离: {ctx.short_label} p.{page_str}]"
+
+    return pattern.sub(_repl, text)
 
 
 def normalize_and_verify_page_anchors(text: str, page_count: int) -> str:
@@ -49,59 +107,170 @@ _ADJACENT_QUOTE = re.compile(
 )
 
 
+def _coerce_allowed_scope(
+    allowed_pages: set[int] | set[tuple[str, int]] | None,
+    primary_edition_id: str,
+) -> set[tuple[str, int]] | None:
+    if allowed_pages is None:
+        return None
+    scope: set[tuple[str, int]] = set()
+    for item in allowed_pages:
+        if isinstance(item, tuple):
+            scope.add((str(item[0]), int(item[1])))
+        else:
+            scope.add((primary_edition_id, int(item)))
+    return scope
+
+
+def _verify_single_anchor(
+    *,
+    edition_id: str,
+    edition_short_label: str | None,
+    printed_page_label: str | None,
+    pnum: int,
+    candidate: str,
+    pages_by_num: dict[int, PageData],
+    allowed_scope: set[tuple[str, int]] | None,
+    stored_edition_id: str | None,
+    ocr_source: OcrSource | None = None,
+    next_ocr_source: OcrSource | None = None,
+) -> CitationRef:
+    phrase = None
+    segments = None
+    page = pages_by_num.get(pnum)
+    in_context = allowed_scope is None or (edition_id, pnum) in allowed_scope
+    snippet = ""
+    bbox: list[float] | None = None
+    verified = page is not None and in_context and bool(page.text.strip() or candidate)
+    if page is not None and candidate and verified:
+        bbox = locate_quote(page, candidate)
+        if bbox is None and (allowed_scope is None or (edition_id, pnum + 1) in allowed_scope):
+            segments = adjacent_quote(page, pages_by_num.get(pnum + 1), candidate)
+        verified = bbox is not None or segments is not None
+        if verified:
+            phrase = snippet = candidate
+    elif verified and page is not None:
+        for blk in page.blocks:
+            if blk.kind != "header_footer" and blk.text.strip():
+                snippet = blk.text.replace("\n", " ").strip()[:120]
+                bbox = blk.bbox
+                break
+    was_verified = verified
+    tier = EvidenceTier.BOOK_TEXT if was_verified else EvidenceTier.MODEL_INFERENCE
+    if was_verified and (ocr_source is not None or (segments and next_ocr_source is not None)):
+        verified = False
+        ocr_used = [s for s in (ocr_source, next_ocr_source if segments else None) if s is not None]
+        if segments and ocr_used:
+            tier = (
+                EvidenceTier.REVIEWED
+                if all(s.quality == "reviewed" for s in ocr_used)
+                else EvidenceTier.OCR
+            )
+            phrase = bbox = segments = None
+        elif ocr_source is not None:
+            tier = EvidenceTier.REVIEWED if ocr_source.quality == "reviewed" else EvidenceTier.OCR
+            if not phrase:
+                bbox = None
+    return CitationRef(
+        page_num=pnum,
+        edition_id=stored_edition_id,
+        edition_short_label=edition_short_label,
+        printed_page_label=printed_page_label,
+        verified=verified,
+        phrase=phrase,
+        segments=segments,
+        requested_quote=candidate or None,
+        snippet=snippet,
+        bbox=bbox,
+        tier=tier,
+    )
+
+
 def verify_qa_citations(
     answer_text: str,
     pages_doc: PagesDocument,
-    allowed_pages: set[int] | None = None,
+    allowed_pages: set[int] | set[tuple[str, int]] | None = None,
+    edition_contexts: dict[str, EditionVerificationContext] | None = None,
+    primary_edition_id: str = "primary",
 ) -> tuple[str, list[CitationRef]]:
-    """校验问答输出中的所有 [[p:N]] 锚点，返回修正后文本及可点击引用列表。"""
-    normalized = normalize_and_verify_page_anchors(answer_text, pages_doc.page_count)
-    pages_by_num = {p.page_num: p for p in pages_doc.pages}
+    """校验问答输出中的所有 [[p:N]] 与 [[ed:LABEL:N]] 锚点，返回修正后文本及可点击引用列表。"""
+    normalized = normalize_and_verify_edition_anchors(answer_text, edition_contexts)
+    normalized = normalize_and_verify_page_anchors(normalized, pages_doc.page_count)
+    allowed_scope = _coerce_allowed_scope(allowed_pages, primary_edition_id)
+
+    primary_pages_by_num = {p.page_num: p for p in pages_doc.pages}
+    ctx_by_label: dict[str, EditionVerificationContext] = {}
+    pages_by_edition: dict[str, dict[int, PageData]] = {}
+    if edition_contexts:
+        for ctx in edition_contexts.values():
+            ctx_by_label[ctx.short_label.strip().lower()] = ctx
+            pages_by_edition[ctx.edition_id] = {p.page_num: p for p in ctx.pages_doc.pages}
+
+    occurrences: list[tuple[int, str, re.Match[str]]] = []
+    for m in _ANY_PAGE_ANCHOR_RE.finditer(normalized):
+        occurrences.append((m.start(), "primary", m))
+    for m in _ANY_EDITION_ANCHOR_RE.finditer(normalized):
+        occurrences.append((m.start(), "edition", m))
+    occurrences.sort(key=lambda item: item[0])
 
     refs: list[CitationRef] = []
-    seen: set[tuple[int, str | None]] = set()
-    for m in _ANY_PAGE_ANCHOR_RE.finditer(normalized):
-        pnum = int(m.group(1))
+    seen: set[tuple[str, int, str | None]] = set()
+    for _, kind, m in occurrences:
         quote = _ADJACENT_QUOTE.search(normalized[max(0, m.start() - 540):m.start()])
         candidate = " ".join(next(g for g in quote.groups() if g).split()) if quote else ""
-        key = (pnum, candidate or None)
+
+        if kind == "primary":
+            pnum = int(m.group(1))
+            key = (primary_edition_id, pnum, candidate or None)
+            if key in seen:
+                continue
+            seen.add(key)
+            primary_ctx = (edition_contexts or {}).get(primary_edition_id)
+            refs.append(
+                _verify_single_anchor(
+                    edition_id=primary_edition_id,
+                    edition_short_label=(
+                        primary_ctx.short_label
+                        if primary_ctx and primary_edition_id != "primary"
+                        else None
+                    ),
+                    printed_page_label=None,
+                    pnum=pnum,
+                    candidate=candidate,
+                    pages_by_num=primary_pages_by_num,
+                    allowed_scope=allowed_scope,
+                    stored_edition_id=primary_edition_id if primary_edition_id != "primary" else None,
+                    ocr_source=primary_ctx.ocr_sources.get(pnum) if primary_ctx else None,
+                    next_ocr_source=primary_ctx.ocr_sources.get(pnum + 1) if primary_ctx else None,
+                )
+            )
+            continue
+
+        raw_lbl = m.group(1)
+        page_str = m.group(2)
+        ctx = ctx_by_label.get(raw_lbl.strip().lower())
+        if ctx is None:
+            continue
+        phys = ctx.resolve_physical_page(page_str)
+        if phys is None:
+            continue
+        key = (ctx.edition_id, phys, candidate or None)
         if key in seen:
             continue
         seen.add(key)
-        phrase = None
-        segments = None
-        page = pages_by_num.get(pnum)
-        in_context = allowed_pages is None or pnum in allowed_pages
-        snippet = ""
-        bbox: list[float] | None = None
-        verified = page is not None and in_context and bool(page.text.strip() or candidate)
-        if page is not None and candidate and verified:
-            bbox = locate_quote(page, candidate)
-            if bbox is None and (allowed_pages is None or pnum + 1 in allowed_pages):
-                segments = adjacent_quote(page, pages_by_num.get(pnum + 1), candidate)
-            verified = bbox is not None or segments is not None
-            if verified:
-                phrase = snippet = candidate
-        elif verified and page is not None:
-            for blk in page.blocks:
-                if blk.kind != "header_footer" and blk.text.strip():
-                    snippet = blk.text.replace("\n", " ").strip()[:120]
-                    bbox = blk.bbox
-                    break
+        ed_pages = pages_by_edition.get(ctx.edition_id) or primary_pages_by_num
         refs.append(
-            CitationRef(
-                page_num=pnum,
-                verified=verified,
-                phrase=phrase,
-                segments=segments,
-                requested_quote=candidate or None,
-                snippet=snippet,
-                bbox=bbox,
-                tier=(
-                    EvidenceTier.BOOK_TEXT
-                    if verified
-                    else EvidenceTier.MODEL_INFERENCE
-                ),
+            _verify_single_anchor(
+                edition_id=ctx.edition_id,
+                edition_short_label=ctx.short_label,
+                printed_page_label=page_str if page_str != str(phys) else None,
+                pnum=phys,
+                candidate=candidate,
+                pages_by_num=ed_pages,
+                allowed_scope=allowed_scope,
+                stored_edition_id=ctx.edition_id,
+                ocr_source=ctx.ocr_sources.get(phys),
+                next_ocr_source=ctx.ocr_sources.get(phys + 1),
             )
         )
     return normalized, refs

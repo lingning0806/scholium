@@ -509,3 +509,101 @@ def test_pack_zip_roundtrip_and_tamper_check_with_three_editions(tmp_path: Path,
             headers={"content-type": "application/zip"},
         )
         assert rejected.status_code == 422
+
+
+def test_junk_toc_block_chapter_switch_footnote_and_quote_continuation():
+    junk_toc = TocDocument(
+        doc_slot="primary",
+        nodes=[
+            TocNode(node_id=f"j-{i}", title=f"Image {i:04d}", level=1, start_page=i, end_page=i)
+            for i in range(1, 16)
+        ],
+    )
+    # Also attach a real chapter TOC separately for block-level switching check
+    real_toc = TocDocument(
+        doc_slot="primary",
+        nodes=[
+            TocNode(node_id="ch-01", title="Introduction", level=1, start_page=1, end_page=2),
+            TocNode(node_id="ch-02", title="Chapter 1", level=1, start_page=2, end_page=3),
+            TocNode(node_id="ch-02-01", title="Section 1.1", level=2, start_page=2, end_page=3),
+        ],
+    )
+    pages_doc = PagesDocument(
+        doc_slot="primary",
+        source_pdf_sha256="f" * 64,
+        page_count=3,
+        pages=[
+            PageData(
+                page_num=1,
+                page_label="1",
+                chapter_node_id="j-1",
+                width_pt=460,
+                height_pt=640,
+                text="",
+                blocks=[
+                    PageBlock(block_id="b1", text="Introduction", bbox=[0.12, 0.10, 0.45, 0.135]),
+                    PageBlock(block_id="b1p", text="This introductory sentence finishes cleanly on page one before the next paragraph.", bbox=[0.12, 0.17, 0.88, 0.19]),
+                    PageBlock(block_id="b2", text="Kant begins his systematic philosophical defense of ob-", bbox=[0.16, 0.23, 0.88, 0.25]),
+                    PageBlock(block_id="fn1", text="1 Bottom page footnote should not block body merge.", bbox=[0.12, 0.85, 0.82, 0.864]),
+                ],
+            ),
+            PageData(
+                page_num=2,
+                page_label="2",
+                chapter_node_id="j-2",
+                width_pt=460,
+                height_pt=640,
+                text="",
+                blocks=[
+                    PageBlock(block_id="b3", text="scurities in the Critique.", bbox=[0.12, 0.10, 0.55, 0.12]),
+                    PageBlock(block_id="b4", text="Section 1.1", bbox=[0.12, 0.18, 0.42, 0.21]),
+                    PageBlock(block_id="b5", text="A sub-section paragraph ends cleanly on this line.", bbox=[0.12, 0.24, 0.85, 0.26]),
+                    PageBlock(block_id="b6a", text="“Space is not an empirical concept which", bbox=[0.18, 0.30, 0.80, 0.318]),
+                    PageBlock(block_id="b6b", text="has been drawn from any outer intuition,", bbox=[0.18, 0.326, 0.78, 0.344]),
+                ],
+            ),
+            PageData(
+                page_num=3,
+                page_label="3",
+                chapter_node_id="j-3",
+                width_pt=460,
+                height_pt=640,
+                text="",
+                blocks=[
+                    PageBlock(block_id="b7a", text="derived from any outer intuition, but is an a priori", bbox=[0.18, 0.10, 0.78, 0.118]),
+                    PageBlock(block_id="b7b", text="representation derived from outer experience.”", bbox=[0.18, 0.126, 0.72, 0.144]),
+                    PageBlock(block_id="b8", text="Following this claim, Kant turns to synthetic geometry.", bbox=[0.12, 0.18, 0.85, 0.20]),
+                ],
+            ),
+        ],
+    )
+    doc_info = DocSlotInfo(
+        slot="primary",
+        abs_path="/tmp/dummy.pdf",
+        sha256="f" * 64,
+        page_count=3,
+        file_size_bytes=1234,
+        extracted_at="2026-12-01T00:00:00Z",
+        has_text_layer=True,
+        language="en",
+        source_type="pdf",
+    )
+    # Junk TOC is filtered -> chapter_node_id fallback j-1/j-2 must not leak into segments
+    segs_junk = build_segments_document("primary", doc_info, pages_doc, junk_toc)
+    assert all(not (s.chapter_id or "").startswith("j-") for s in segs_junk.segments)
+
+    # Real TOC: p.1->p.2 hyphen continuation stays in ch-01 and de-hyphenates without char overlap,
+    # Section 1.1 switches mid-page to ch-02-01, and quote continues across p.2->p.3!
+    segs_real = build_segments_document("primary", doc_info, pages_doc, real_toc)
+    merged = [s for s in segs_real.segments if "obscurities" in s.text][0]
+    assert merged.chapter_id == "ch-01"
+    assert len(merged.fragments) == 2
+    assert merged.fragments[0].char_end <= merged.fragments[1].char_start
+
+    sub_para = [s for s in segs_real.segments if "sub-section paragraph" in s.text][0]
+    assert sub_para.chapter_id == "ch-02-01"
+
+    quote_seg = [s for s in segs_real.segments if "Space is not an empirical" in s.text][0]
+    assert quote_seg.kind == "quote"
+    assert "outer experience." in quote_seg.text and len(quote_seg.fragments) == 2
+

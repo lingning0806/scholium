@@ -359,3 +359,63 @@ def test_lower_page_circled_footnote_inflated_height_and_prose_with_period_headi
     assert "然而很清楚可以看出的是，这个预先提醒" in result.blocks[0].text
     assert result.blocks[0].margin_markers == ["A426/B454", "原 483"]
     assert result.blocks[1].text.startswith("① 恩斯特·卡西尔") and "尔的康德诠释" in result.blocks[1].text
+
+
+def test_ocr_jitter_skew_hyphen_superscript_and_source_ids():
+    # 1) Vision 48% height jitter on prose tail must NOT promote prose to heading,
+    #    while multi-line heading with 16.4% jitter MUST merge into one heading.
+    p = PageData(
+        page_num=20,
+        page_label="20",
+        width_pt=460,
+        height_pt=640,
+        text="",
+        blocks=[
+            PageBlock(block_id="h1", text="Chapter 1 An Introduction", bbox=[0.11, 0.14, 0.72, 0.174]),
+            PageBlock(block_id="h2", text="to the Problem", bbox=[0.11, 0.184, 0.42, 0.213]),
+            PageBlock(block_id="p1", text="This study defends transcendental idealism with ob-", bbox=[0.12, 0.26, 0.88, 0.278]),
+            PageBlock(block_id="p2", text="scures, a two-", bbox=[0.105, 0.29, 0.30, 0.308]),
+            PageBlock(block_id="p2b", text="aspect reading from", bbox=[0.31, 0.29, 0.86, 0.308]),
+            # 48% taller single line inside prose due to Vision bbox jitter + closing quote & superscript 2
+            PageBlock(block_id="p3", text='the publishers and Library modesty."2', bbox=[0.103, 0.32, 0.86, 0.347]),
+            PageBlock(block_id="p4", text="Another new paragraph begins cleanly here.", bbox=[0.15, 0.38, 0.78, 0.398]),
+        ],
+    )
+    ref, ends_mid = build_reflow_page(p, source="ocr_machine")
+    assert ends_mid is False
+    headings = [b for b in ref.blocks if b.kind == "heading"]
+    assert len(headings) == 1
+    assert headings[0].text == "Chapter 1 An Introduction to the Problem"
+
+    paras = [b for b in ref.blocks if b.kind == "paragraph"]
+    assert len(paras) == 2
+    assert "obscures" in paras[0].text
+    assert "two-aspect" in paras[0].text
+    assert 'Library modesty."2' in paras[0].text
+    # Same-line merged blocks keep all source_block_ids
+    assert {"p2", "p2b", "p3"}.issubset(set(paras[0].source_block_ids))
+
+
+def test_dotless_toc_page_role_and_entry_grouping():
+    p = PageData(
+        page_num=7,
+        page_label="7",
+        width_pt=460,
+        height_pt=640,
+        text="",
+        blocks=[
+            PageBlock(block_id="c0", text="Contents", bbox=[0.12, 0.10, 0.35, 0.135]),
+            PageBlock(block_id="c1", text="4 Discursivity and Judgment, 77", bbox=[0.12, 0.18, 0.78, 0.198]),
+            PageBlock(block_id="c2", text="5 Critique of the Aesthetic", bbox=[0.12, 0.21, 0.75, 0.228]),
+            PageBlock(block_id="c3", text="of Judgment, 202", bbox=[0.16, 0.235, 0.50, 0.253]),
+            PageBlock(block_id="c4", text="Notes, 449", bbox=[0.12, 0.27, 0.40, 0.288]),
+        ],
+    )
+    ref, _ = build_reflow_page(p, source="ocr_machine")
+    assert ref.page_role == "toc"
+    texts = [b.text for b in ref.blocks if b.kind != "heading"]
+    assert len(texts) == 3
+    assert "4 Discursivity and Judgment, 77" in texts[0]
+    assert "5 Critique of the Aesthetic of Judgment, 202" in texts[1]
+    assert "Notes, 449" in texts[2]
+

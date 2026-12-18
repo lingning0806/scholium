@@ -5,17 +5,24 @@ import type { EvidenceTier } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "./EvidenceBadge";
 import { formatDisplayMarkdown } from "./markdownFormat";
 
-type JumpHandler = (pageNum: number, quote?: string, sourceEl?: HTMLElement | null) => void;
+type JumpHandler = (
+  pageNum: number,
+  quote?: string,
+  sourceEl?: HTMLElement | null,
+  editionLabel?: string
+) => void;
 
 const JumpHandlerContext = createContext<JumpHandler>(() => {});
+const StreamingContext = createContext<boolean>(false);
 const REMARK_PLUGINS = [remarkGfm];
 
 const TOKEN_RE =
-  /(\[\[p:\d+\]\]|\[原书页码实证\]|\[原书实证(?:\s*p\.\d+)?\]|\[本地库原典实查\]|\[术语库命中\]|\[外部背景\/模型解释\])/g;
+  /(\[\[ed:[^\]:]+:\d+\]\]|\[\[p:\d+\]\]|\[原书页码实证\]|\[原书实证(?:\s*p\.\d+)?\]|\[本地库原典实查\]|\[术语库命中\]|\[外部背景\/模型解释\])/g;
 
 function parseInlineTokens(
   text: string,
-  onJumpPage: (pageNum: number, quote?: string, sourceEl?: HTMLElement | null) => void
+  onJumpPage: JumpHandler,
+  streaming = false
 ): React.ReactNode[] {
   // Normalize legacy anchors only in rendered text, keeping stored Markdown intact.
   const parts = text.replace(
@@ -23,6 +30,25 @@ function parseInlineTokens(
     (_, a, b, c) => `[[p:${Number(a || b || c)}]]`
   ).split(TOKEN_RE);
   return parts.map((part, idx) => {
+    const editionMatch = part.match(/^\[\[ed:([^\]:]+):(\d+)\]\]$/);
+    if (editionMatch) {
+      const before = parts[idx - 1] ?? "";
+      const quoted = before.match(/(?:「([^」]{2,512})」|“([^”]{2,512})”|"([^"]{2,512})")\s*(?:[（(]\s*)?$/);
+      const quote = quoted?.slice(1).find(Boolean)?.trim().replace(/\s+/g, " ") || undefined;
+      const edLabel = editionMatch[1];
+      return (
+        <PageAnchor
+          key={`ed-${idx}`}
+          pageNum={Number(editionMatch[2])}
+          editionLabel={edLabel}
+          disabled={streaming}
+          titleOverride={streaming ? "回答完成后核验版本页码即可跳转" : undefined}
+          onJump={(pg, el) => {
+            if (!streaming) onJumpPage(pg, quote, el, edLabel);
+          }}
+        />
+      );
+    }
     const pageMatch = part.match(/^\[\[p:(\d+)\]\]$/);
     if (pageMatch) {
       const before = parts[idx - 1] ?? "";
@@ -74,17 +100,18 @@ function parseInlineTokens(
 
 function renderWithScholarlyNodes(
   children: React.ReactNode,
-  onJumpPage: (pageNum: number, quote?: string, sourceEl?: HTMLElement | null) => void
+  onJumpPage: JumpHandler,
+  streaming = false
 ): React.ReactNode {
   return React.Children.map(children, (child) => {
     if (typeof child === "string") {
-      return parseInlineTokens(child, onJumpPage);
+      return parseInlineTokens(child, onJumpPage, streaming);
     }
     if (React.isValidElement<{ children?: React.ReactNode }>(child)) {
       if (child.props?.children) {
         return React.cloneElement(child, {
           ...child.props,
-          children: renderWithScholarlyNodes(child.props.children, onJumpPage),
+          children: renderWithScholarlyNodes(child.props.children, onJumpPage, streaming),
         });
       }
     }
@@ -102,7 +129,8 @@ function ScholarlyBlock({
   children?: React.ReactNode;
 }) {
   const onJumpPage = useContext(JumpHandlerContext);
-  return <Tag className={className}>{renderWithScholarlyNodes(children, onJumpPage)}</Tag>;
+  const streaming = useContext(StreamingContext);
+  return <Tag className={className}>{renderWithScholarlyNodes(children, onJumpPage, streaming)}</Tag>;
 }
 
 const SCHOLARLY_COMPONENTS: Components = {
@@ -137,10 +165,12 @@ export function ScholarlyMarkdown({
   content,
   onJumpPage,
   variant = "editorial",
+  streaming = false,
 }: {
   content: string;
   onJumpPage: JumpHandler;
   variant?: "editorial" | "qa" | "sidebar";
+  streaming?: boolean;
 }) {
   const cls =
     variant === "editorial"
@@ -151,11 +181,13 @@ export function ScholarlyMarkdown({
   const displayContent = formatDisplayMarkdown(content);
   return (
     <div className={cls}>
-      <JumpHandlerContext.Provider value={onJumpPage}>
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={SCHOLARLY_COMPONENTS}>
-          {displayContent}
-        </ReactMarkdown>
-      </JumpHandlerContext.Provider>
+      <StreamingContext.Provider value={streaming}>
+        <JumpHandlerContext.Provider value={onJumpPage}>
+          <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={SCHOLARLY_COMPONENTS}>
+            {displayContent}
+          </ReactMarkdown>
+        </JumpHandlerContext.Provider>
+      </StreamingContext.Provider>
     </div>
   );
 }

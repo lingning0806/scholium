@@ -2,21 +2,24 @@ import { BookOpenCheck, ChevronDown, ChevronUp, CornerUpLeft, FileImage, X } fro
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { CitationTarget } from "../../store/readerStore";
-import { useReaderStore } from "../../store/readerStore";
-import type {
-  DocSlot,
-  GlossaryEntry,
-  HighlightItem,
-  InlineNoteItem,
-  ReflowBlock,
-  ReflowPage,
-  SelectionContext,
+import { makeParallelKey, useReaderStore, type ParallelBlockState } from "../../store/readerStore";
+import {
+  highlightEditionId,
+  type DocSlot,
+  type GlossaryEntry,
+  type HighlightItem,
+  type InlineNoteItem,
+  type ParallelSegmentMatch,
+  type ReflowBlock,
+  type ReflowPage,
+  type SelectionContext,
 } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
-import { useReflowTermHints } from "../common/ReadingSettings";
+import { useReflowFullPageBreaks, useReflowTermHints } from "../common/ReadingSettings";
 import { watchOcrRevisions } from "./usePageOcr";
 import { QuickDefinition } from "./Dictionary";
 import { anchorNotePopover, InlineNotePopover, type InlineNoteAnchor } from "./InlineNotePopover";
+import { ParallelBlockCard } from "./ParallelBlockCard";
 import { StudyTools, type StudyDraftPrefill, type StudyHandle } from "./StudyTools";
 
 interface AnchorRect {
@@ -436,12 +439,14 @@ export function ReflowPane({
   study,
   bookId,
   slot = "primary",
+  editionId = "primary",
   dockLeft = false,
   onSwitchToPdf,
 }: {
   study: React.RefObject<StudyHandle | null>;
   bookId: string;
   slot?: DocSlot;
+  editionId?: string;
   dockLeft?: boolean;
   onSwitchToPdf: (pageNum: number) => void;
 }) {
@@ -451,19 +456,55 @@ export function ReflowPane({
   const highlights = useReaderStore(s => s.highlights);
   const pendingJump = useReaderStore(s => s.pendingJump);
   const jumpReturn = useReaderStore(s => s.jumpReturn);
+  const editions = useReaderStore(s => s.editions);
+  const compareEditionId = useReaderStore(s => s.compareEditionId);
+  const interleavedMode = useReaderStore(s => s.interleavedMode);
+  const parallelStates = useReaderStore(s => s.parallelStates);
+  const parallelRevision = useReaderStore(s => s.parallelRevision);
+  const contentRevision = useReaderStore(s => s.contentRevision);
   const termHintsEnabled = useReflowTermHints();
+  const fullPageBreaks = useReflowFullPageBreaks();
   const { setCurrentPage, setActiveSelection, setRightCollapsed, setActiveRightTab,
-    setDictionaryQuery, jumpToPage, refreshHighlights, setJumpReturn } = useReaderStore.getState();
+    setDictionaryQuery, jumpToPage, jumpToEditionPage, refreshHighlights, setJumpReturn,
+    setSegmentParallelState, bumpParallelRevision } = useReaderStore.getState();
+
+  const handleOpenSourcePage = useCallback(
+    async (targetEdId: string, targetPage: number) => {
+      try {
+        const ok = await jumpToEditionPage(targetEdId, targetPage);
+        if (ok) onSwitchToPdf(targetPage);
+      } catch {
+        // Navigation errors should not crash the reader pane.
+      }
+    },
+    [jumpToEditionPage, onSwitchToPdf]
+  );
 
   const paneState = panes[slot] ?? panes.primary;
-  const doc = slot === "primary" ? manifest?.primary_doc : manifest?.companion_doc;
+  const doc =
+    editionId !== "primary"
+      ? manifest?.editions?.find((e) => e.edition_id === editionId)?.doc
+      : slot === "primary"
+        ? manifest?.primary_doc
+        : manifest?.companion_doc;
   const isEpub = doc?.source_type === "epub";
   const pageCount = doc?.page_count ?? 1;
+  const compareSummary = editions.find(
+    (e) =>
+      e.edition_id === compareEditionId &&
+      e.edition_id !== editionId &&
+      (editionId === "primary" || e.edition_id === "primary")
+  );
+  const canCompare = Boolean(compareEditionId && compareSummary);
+  const compareShort = compareSummary?.short_label ?? "";
+  const comparePageCount = compareSummary?.page_count ?? pageCount;
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cacheRef = useRef<Map<number, ReflowPage>>(new Map());
   const visibleRef = useRef<Record<number, number>>({});
   const suppressObserverUntil = useRef<number>(0);
   const prependAnchorRef = useRef<{ prevHeight: number } | null>(null);
+  const parallelScrollAnchorRef = useRef<{ segmentId: string; prevTop: number } | null>(null);
 
   const initialCenter = paneState.currentPage || 1;
   const [windowRange, setWindowRange] = useState<[number, number]>(() => [
@@ -471,6 +512,14 @@ export function ReflowPane({
     Math.min(pageCount, initialCenter + 8),
   ]);
   const [pages, setPages] = useState<ReflowPage[]>([]);
+  const [parallelStateData, setParallelStateData] = useState<{
+    key: string;
+    map: Record<string, ParallelSegmentMatch>;
+    error: string | null;
+    covered: number | null;
+    total: number | null;
+  }>({ key: "", map: {}, error: null, covered: null, total: null });
+  const [parallelLoading, setParallelLoading] = useState(false);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -541,12 +590,13 @@ export function ReflowPane({
   const handledJumpRef = useRef<number>(0);
   const mountedAnchorRef = useRef(false);
 
-  // Reset cache cleanly on book switch.
+  // Reset cache cleanly on book or edition switch.
   useEffect(() => {
     clearHoverTimers();
     cacheRef.current = new Map();
     visibleRef.current = {};
     setPages([]);
+    setParallelStateData({ key: "", map: {}, error: null, covered: null, total: null });
     setPopover(null);
     setInlineNote(null);
     setHighlightToast(null);
@@ -554,24 +604,25 @@ export function ReflowPane({
     setTermPopover(null);
     setLoadError(null);
     prependAnchorRef.current = null;
+    parallelScrollAnchorRef.current = null;
     mountedAnchorRef.current = false;
     handledJumpRef.current = 0;
     const cur = useReaderStore.getState().panes[slot]?.currentPage || 1;
     const start = Math.max(1, cur - 2);
     const end = Math.min(pageCount, cur + 8);
     setWindowRange(range => range[0] === start && range[1] === end ? range : [start, end]);
-  }, [bookId, slot, pageCount, clearHoverTimers]);
+  }, [bookId, slot, editionId, pageCount, clearHoverTimers]);
 
   // The next page also depends on the corrected page's sentence ending.
-  useEffect(() => watchOcrRevisions((book, page) => {
-    if (book !== bookId || slot !== "primary") return;
+  useEffect(() => watchOcrRevisions((book, page, revEdition = "primary") => {
+    if (book !== bookId || slot !== "primary" || revEdition !== editionId) return;
     cacheRef.current.delete(page);
     cacheRef.current.delete(page + 1);
     if (page <= windowRange[1] && page + 1 >= windowRange[0]) {
       setPopover(null);
       setRevision(value => value + 1);
     }
-  }), [bookId, slot, windowRange]);
+  }), [bookId, slot, editionId, windowRange]);
 
   // Fetch missing pages inside windowRange and materialize ordered slice.
   useEffect(() => {
@@ -612,7 +663,14 @@ export function ReflowPane({
         const cur = missing[i++];
         let batchEnd = cur;
         while (missing[i] === batchEnd + 1 && batchEnd - cur < 29) batchEnd = missing[i++];
-        const fetched = await api.getReflowPages(bookId, cur, batchEnd, slot, controller.signal);
+        const fetched = await api.getReflowPages(
+          bookId,
+          cur,
+          batchEnd,
+          slot,
+          controller.signal,
+          editionId !== "primary" ? editionId : undefined
+        );
         if (controller.signal.aborted) return;
         for (const pg of fetched) {
           cacheRef.current.set(pg.page_num, pg);
@@ -637,19 +695,104 @@ export function ReflowPane({
     return () => {
       controller.abort();
     };
-  }, [bookId, slot, windowRange, pageCount, revision]);
+  }, [bookId, slot, editionId, windowRange, pageCount, revision]);
 
-  // Keep scroll steady when prepending earlier pages.
+  // Invalidate mounted reflow cache when background OCR advances or completes.
+  useEffect(() => {
+    if (contentRevision === 0) return;
+    cacheRef.current.clear();
+    setPopover(null);
+    setRevision((v) => v + 1);
+  }, [contentRevision]);
+
+  // Fetch parallel alignment matches for the currently materialized pages.
+  const currentPairKey =
+    canCompare && compareEditionId ? `${bookId}::${editionId}::${compareEditionId}` : "";
+  useEffect(() => {
+    if (!canCompare || !compareEditionId || pages.length === 0) {
+      setParallelStateData({ key: "", map: {}, error: null, covered: null, total: null });
+      setParallelLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const pairKey = `${bookId}::${editionId}::${compareEditionId}`;
+    const lo = pages[0].page_num;
+    const hi = pages[pages.length - 1].page_num;
+    setParallelStateData({ key: pairKey, map: {}, error: null, covered: null, total: null });
+    setParallelLoading(true);
+    void api
+      .getParallelSegments(bookId, compareEditionId, lo, hi, editionId)
+      .then((res) => {
+        if (cancelled) return;
+        const next: Record<string, ParallelSegmentMatch> = {};
+        for (const m of res.matches) {
+          next[m.source_segment_id] = m;
+        }
+        setParallelStateData({
+          key: pairKey,
+          map: next,
+          error: null,
+          covered: res.target_ocr_covered_pages ?? null,
+          total: res.target_total_pages ?? null,
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setParallelStateData({
+            key: pairKey,
+            map: {},
+            error: err instanceof Error ? err.message : "加载对照段落失败",
+            covered: null,
+            total: null,
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setParallelLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bookId, editionId, compareEditionId, canCompare, pages, parallelRevision]);
+
+  const activeParallelMap =
+    parallelStateData.key === currentPairKey ? parallelStateData.map : {};
+  const activeParallelError =
+    parallelStateData.key === currentPairKey ? parallelStateData.error : null;
+  const activeParallelCovered =
+    parallelStateData.key === currentPairKey ? parallelStateData.covered : null;
+  const activeParallelTotal =
+    parallelStateData.key === currentPairKey ? parallelStateData.total : null;
+  const effectiveParallelLoading =
+    parallelLoading ||
+    (Boolean(canCompare && compareEditionId && pages.length) && parallelStateData.key !== currentPairKey);
+
+  // Keep scroll steady when prepending earlier pages or toggling parallel cards.
   useLayoutEffect(() => {
     const anchor = prependAnchorRef.current;
     const el = containerRef.current;
-    if (!anchor || !el) return;
-    const diff = el.scrollHeight - anchor.prevHeight;
-    if (diff > 0) {
-      el.scrollTop += diff;
+    if (anchor && el) {
+      const diff = el.scrollHeight - anchor.prevHeight;
+      if (diff > 0) {
+        el.scrollTop += diff;
+      }
+      prependAnchorRef.current = null;
     }
-    prependAnchorRef.current = null;
-  }, [pages]);
+    const segAnchor = parallelScrollAnchorRef.current;
+    if (segAnchor && el) {
+      const targetEl = el.querySelector<HTMLElement>(
+        `[data-segment-id="${segAnchor.segmentId}"]`
+      );
+      if (targetEl) {
+        const diff = targetEl.getBoundingClientRect().top - segAnchor.prevTop;
+        if (Math.abs(diff) > 1) {
+          suppressObserverUntil.current = Date.now() + 250;
+          el.scrollTop += diff;
+        }
+      }
+      parallelScrollAnchorRef.current = null;
+    }
+  }, [pages, parallelStates, interleavedMode, parallelStateData]);
 
   // Handle jumps from TOC, page box, search, or prelude citations.
   useEffect(() => {
@@ -734,12 +877,48 @@ export function ReflowPane({
 
   const highlightsByPage = useMemo(() => {
     const map: Record<number, HighlightItem[]> = {};
+    const targetEdition = editionId !== "primary" ? editionId : slot;
     for (const h of highlights) {
-      if (h.doc_slot !== slot) continue;
+      if (highlightEditionId(h) !== targetEdition) continue;
       (map[h.page_num] ??= []).push(h);
     }
     return map;
-  }, [highlights, slot]);
+  }, [highlights, slot, editionId]);
+
+  const segmentEdges = useMemo(() => {
+    const edges = new Map<string, { first: string; last: string }>();
+    for (const pg of pages) {
+      for (const blk of pg.blocks) {
+        if (blk.kind === "footnote" || !blk.segment_id) continue;
+        const blkKey = `${pg.page_num}:${blk.block_id}`;
+        const prev = edges.get(blk.segment_id);
+        if (!prev) {
+          edges.set(blk.segment_id, { first: blkKey, last: blkKey });
+        } else {
+          prev.last = blkKey;
+        }
+      }
+    }
+    return edges;
+  }, [pages]);
+
+  const updateSegmentStateWithAnchor = useCallback(
+    (segmentId: string, nextState: ParallelBlockState) => {
+      if (!compareEditionId) return;
+      const el = containerRef.current;
+      if (el) {
+        const segEl = el.querySelector<HTMLElement>(`[data-segment-id="${segmentId}"]`);
+        if (segEl) {
+          parallelScrollAnchorRef.current = {
+            segmentId,
+            prevTop: segEl.getBoundingClientRect().top,
+          };
+        }
+      }
+      setSegmentParallelState(makeParallelKey(editionId, segmentId, compareEditionId), nextState);
+    },
+    [compareEditionId, editionId, setSegmentParallelState]
+  );
 
   // A cross-page citation is valid only if both supplied segments match.
   const citations = useMemo(() => {
@@ -908,7 +1087,8 @@ export function ReflowPane({
   }, [windowRange, pageCount, loading]);
 
   const handleMouseUp = (event: React.MouseEvent) => {
-    if ((event.target as Element).closest("[data-selection-tools]")) return;
+    const targetEl = event.target as Element;
+    if (targetEl.closest("[data-selection-tools]") || targetEl.closest("[data-parallel-controls]")) return;
     setSaveError("");
     setPopover(null);
     const sel = window.getSelection();
@@ -921,16 +1101,37 @@ export function ReflowPane({
     const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
     if (!el || !containerRef.current.contains(el)) return;
 
-    const pageEl = el.closest<HTMLElement>("[data-reflow-page]");
-    if (!pageEl) return;
-    const pgNum = Number(pageEl.dataset.reflowPage);
-    if (!pgNum) return;
+    const parallelCardEl = el.closest<HTMLElement>("[data-parallel-card][data-parallel-edition]");
+    let pgNum = 0;
+    let selEditionId: string | undefined = editionId !== "primary" ? editionId : undefined;
+    let selSegmentId: string | undefined;
+    let rects: number[][] = [];
+    let ocrRevision: string | undefined;
 
-    const rects = Array.from(pageEl.querySelectorAll<HTMLElement>("[data-block-bbox]"))
-      .filter(block => range.intersectsNode(block))
-      .map(block => JSON.parse(block.dataset.blockBbox!) as number[]);
-    if (!rects.length) return;
-    const ocrRevision = pageEl.dataset.ocrRevision || undefined;
+    if (parallelCardEl) {
+      const targetParaEl = el.closest<HTMLElement>("[data-target-segment-id]");
+      pgNum =
+        Number(targetParaEl?.dataset.targetPage) ||
+        Number(parallelCardEl.dataset.parallelPage) ||
+        1;
+      selEditionId = parallelCardEl.dataset.parallelEdition || undefined;
+      selSegmentId =
+        targetParaEl?.dataset.targetSegmentId ||
+        parallelCardEl.dataset.segmentId ||
+        undefined;
+    } else {
+      const pageEl = el.closest<HTMLElement>("[data-reflow-page]");
+      if (!pageEl) return;
+      pgNum = Number(pageEl.dataset.reflowPage);
+      if (!pgNum) return;
+
+      rects = Array.from(pageEl.querySelectorAll<HTMLElement>("[data-block-bbox]"))
+        .filter((block) => range.intersectsNode(block))
+        .map((block) => JSON.parse(block.dataset.blockBbox!) as number[]);
+      if (!rects.length) return;
+      ocrRevision = pageEl.dataset.ocrRevision || undefined;
+      selSegmentId = el.closest<HTMLElement>("[data-segment-id]")?.dataset.segmentId || undefined;
+    }
 
     const rawRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
     const first = rawRects[0] ?? range.getBoundingClientRect();
@@ -956,6 +1157,8 @@ export function ReflowPane({
       },
       selection: {
         doc_slot: slot,
+        edition_id: selEditionId,
+        segment_id: selSegmentId,
         page_num: pgNum,
         selected_text: txt,
         ocr_revision: ocrRevision,
@@ -981,6 +1184,9 @@ export function ReflowPane({
     try {
       created = await api.addHighlight(bookId, {
         doc_slot: popover.selection.doc_slot,
+        edition_id:
+          popover.selection.edition_id ??
+          (editionId !== "primary" ? editionId : undefined),
         page_num: popover.selection.page_num,
         text: popover.selection.selected_text,
         rects: popover.selection.rects,
@@ -1184,11 +1390,28 @@ export function ReflowPane({
             </div>
           ) : (
             <div className="reflow-prose space-y-8">
-              {pages.map((pg) => {
+              {pages.map((pg, pgIdx) => {
                 const marks = marksByPage.get(pg.page_num) ?? new Map<string, TextSpanMark[]>();
                 const bodyBlocks = pg.blocks.filter((b) => b.kind !== "footnote");
                 const footnotes = pg.blocks.filter((b) => b.kind === "footnote");
                 const pgNotes = pg.notes ?? [];
+                const prevPg = pgIdx > 0 ? pages[pgIdx - 1] : null;
+                const prevBodyBlocks = prevPg ? prevPg.blocks.filter((b) => b.kind !== "footnote") : [];
+                const prevLastBody = prevBodyBlocks.length > 0 ? prevBodyBlocks[prevBodyBlocks.length - 1] : null;
+                const firstBody = bodyBlocks.length > 0 ? bodyBlocks[0] : null;
+                const isSeamlessContinuation =
+                  !fullPageBreaks &&
+                  pg.source !== "scan_only" &&
+                  prevPg !== null &&
+                  prevPg.source !== "scan_only" &&
+                  prevPg.page_num === pg.page_num - 1 &&
+                  Boolean(
+                    firstBody &&
+                    (firstBody.continued_from_prev ||
+                      (firstBody.segment_id &&
+                        prevLastBody?.segment_id &&
+                        firstBody.segment_id === prevLastBody.segment_id))
+                  );
 
                 const renderBlock = (blk: ReflowBlock) => {
                   const label = blk.margin_markers?.join(" · ");
@@ -1231,38 +1454,151 @@ export function ReflowPane({
                     "data-block-id": blk.block_id,
                     "data-block-bbox": JSON.stringify(blk.bbox),
                   };
+
+                  const segId = blk.kind !== "footnote" ? blk.segment_id ?? null : null;
+                  const parallelEnabled = Boolean(segId && canCompare && compareEditionId);
+                  const blkKey = `${pg.page_num}:${blk.block_id}`;
+                  const edge = segId ? segmentEdges.get(segId) : undefined;
+                  const isFirstFrag = !edge || edge.first === blkKey;
+                  const isLastFrag = !edge || edge.last === blkKey;
+                  const parallelState: ParallelBlockState =
+                    parallelEnabled && segId && compareEditionId
+                      ? (parallelStates[makeParallelKey(editionId, segId, compareEditionId)] ??
+                        (interleavedMode ? "expanded" : "collapsed"))
+                      : "collapsed";
+                  const segMatch = segId ? activeParallelMap[segId] : undefined;
+
+                  if (parallelEnabled && segId && compareEditionId && parallelState === "flipped") {
+                    return (
+                      <div
+                        key={`pflip-${blk.block_id}`}
+                        data-segment-id={segId}
+                        data-parallel-state="flipped"
+                        className="reflow-segment-wrap"
+                      >
+                        <ParallelBlockCard
+                          mode="flipped"
+                          bookId={bookId}
+                          sourceEditionId={editionId}
+                          sourceSegmentId={segId}
+                          sourcePageCount={pageCount}
+                          currentPage={pg.page_num}
+                          targetEditionId={compareEditionId}
+                          targetShortLabel={compareShort}
+                          targetPageCount={comparePageCount}
+                          targetOcrCoveredPages={activeParallelCovered}
+                          targetTotalPages={activeParallelTotal}
+                          match={segMatch}
+                          loading={effectiveParallelLoading}
+                          error={activeParallelError}
+                          isContinuationFlipped={!isFirstFrag}
+                          onFlip={() => updateSegmentStateWithAnchor(segId, "flipped")}
+                          onExpand={() => updateSegmentStateWithAnchor(segId, "expanded")}
+                          onCollapse={() => updateSegmentStateWithAnchor(segId, "collapsed")}
+                          onPinned={bumpParallelRevision}
+                          onRetry={bumpParallelRevision}
+                          onOpenSourcePage={(edId, pgNum) => void handleOpenSourcePage(edId, pgNum)}
+                        />
+                      </div>
+                    );
+                  }
+
+                  let renderedEl: React.ReactNode;
                   if (blk.kind === "heading") {
                     const Tag = blk.level <= 1 ? "h2" : "h3";
-                    return (
+                    renderedEl = (
                       <Tag key={blk.block_id} {...commonProps}>
                         {content}
                       </Tag>
                     );
-                  }
-                  if (blk.kind === "quote") {
-                    return (
+                  } else if (blk.kind === "quote") {
+                    renderedEl = (
                       <blockquote key={blk.block_id} {...commonProps}>
                         {content}
                       </blockquote>
                     );
-                  }
-                  if (blk.kind === "footnote") {
-                    return (
+                  } else if (blk.kind === "footnote") {
+                    renderedEl = (
                       <p key={blk.block_id} {...commonProps}>
                         {content}
                       </p>
                     );
+                  } else {
+                    const isChinese = CJK_RE.test(blk.text);
+                    renderedEl = (
+                      <p
+                        key={blk.block_id}
+                        {...commonProps}
+                        data-continued={blk.continued_from_prev ? "true" : undefined}
+                        className={isChinese && !blk.continued_from_prev ? "reflow-indent" : undefined}
+                      >
+                        {content}
+                      </p>
+                    );
                   }
-                  const isChinese = CJK_RE.test(blk.text);
+
+                  if (!parallelEnabled || !segId || !compareEditionId) {
+                    return renderedEl;
+                  }
+
                   return (
-                    <p
-                      key={blk.block_id}
-                      {...commonProps}
-                      data-continued={blk.continued_from_prev ? "true" : undefined}
-                      className={isChinese && !blk.continued_from_prev ? "reflow-indent" : undefined}
+                    <div
+                      key={`seg-${blk.block_id}`}
+                      data-segment-id={segId}
+                      data-parallel-state={parallelState}
+                      className="reflow-segment-wrap"
                     >
-                      {content}
-                    </p>
+                      {renderedEl}
+                      {isFirstFrag ? (
+                        <button
+                          type="button"
+                          data-parallel-controls="true"
+                          data-parallel-pill={segId}
+                          aria-label={`对照 ${compareShort}`}
+                          aria-pressed={parallelState !== "collapsed"}
+                          title={
+                            parallelState === "collapsed"
+                              ? `展开 ${compareShort} 段落对照`
+                              : `收起 ${compareShort} 对照`
+                          }
+                          onMouseUp={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            updateSegmentStateWithAnchor(
+                              segId,
+                              parallelState === "collapsed" ? "expanded" : "collapsed"
+                            );
+                          }}
+                          className="reflow-parallel-pill select-none"
+                        >
+                          {compareShort}
+                        </button>
+                      ) : null}
+                      {parallelState === "expanded" && isLastFrag ? (
+                        <ParallelBlockCard
+                          mode="expanded"
+                          bookId={bookId}
+                          sourceEditionId={editionId}
+                          sourceSegmentId={segId}
+                          sourcePageCount={pageCount}
+                          currentPage={pg.page_num}
+                          targetEditionId={compareEditionId}
+                          targetShortLabel={compareShort}
+                          targetPageCount={comparePageCount}
+                          targetOcrCoveredPages={activeParallelCovered}
+                          targetTotalPages={activeParallelTotal}
+                          match={segMatch}
+                          loading={effectiveParallelLoading}
+                          error={activeParallelError}
+                          onFlip={() => updateSegmentStateWithAnchor(segId, "flipped")}
+                          onExpand={() => updateSegmentStateWithAnchor(segId, "expanded")}
+                          onCollapse={() => updateSegmentStateWithAnchor(segId, "collapsed")}
+                          onPinned={bumpParallelRevision}
+                          onRetry={bumpParallelRevision}
+                          onOpenSourcePage={(edId, pgNum) => void handleOpenSourcePage(edId, pgNum)}
+                        />
+                      ) : null}
+                    </div>
                   );
                 };
 
@@ -1271,12 +1607,18 @@ export function ReflowPane({
                     key={pg.page_num}
                     data-reflow-page={pg.page_num}
                     data-ocr-revision={pg.ocr_revision ?? undefined}
-                    className="space-y-4"
+                    data-seamless-continuation={isSeamlessContinuation ? "true" : undefined}
+                    className={isSeamlessContinuation ? "!mt-2 space-y-4" : "space-y-4"}
                   >
                     {/* 页码分界条（支持一键回跳核对原页） */}
                     <div
                       data-reflow-page-header="true"
-                      className="flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 text-[11px] font-index select-none"
+                      data-compact={isSeamlessContinuation ? "true" : undefined}
+                      className={
+                        isSeamlessContinuation
+                          ? "flex flex-wrap items-center justify-between gap-2 border-b border-dashed pb-0.5 text-[10px] opacity-75 font-index select-none"
+                          : "flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 text-[11px] font-index select-none"
+                      }
                       style={{
                         borderColor: "var(--border-hairline)",
                         color: "var(--text-muted)",
@@ -1286,7 +1628,7 @@ export function ReflowPane({
                         <span style={{ color: "var(--accent-vermilion)" }}>
                           {isEpub ? `EPUB · p.${pg.page_num}` : `PDF p.${pg.page_num}`}
                         </span>
-                        {pg.chapter_title ? (
+                        {!isSeamlessContinuation && pg.chapter_title ? (
                           <span className="truncate font-sans">{pg.chapter_title}</span>
                         ) : null}
                         {pg.source === "ocr_reviewed" && (
@@ -1404,13 +1746,15 @@ export function ReflowPane({
               >
                 翻译
               </button>
-              <button
-                type="button"
-                onClick={openInlineCreate}
-                className="px-1 py-1 text-xs cursor-pointer"
-              >
-                笔记
-              </button>
+              {(!popover.selection.edition_id || popover.selection.edition_id === "primary") ? (
+                <button
+                  type="button"
+                  onClick={openInlineCreate}
+                  className="px-1 py-1 text-xs cursor-pointer"
+                >
+                  笔记
+                </button>
+              ) : null}
               {popover.selection.ocr_revision && (
                 <span className="text-[10px]">OCR 转写</span>
               )}
@@ -1421,15 +1765,19 @@ export function ReflowPane({
               >
                 查术语
               </button>
-              <span className="opacity-30">|</span>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleSaveHighlight()}
-                className="px-2 py-0.5 text-xs hover:opacity-80 cursor-pointer"
-              >
-                高亮保存
-              </button>
+              {(!popover.selection.edition_id || popover.selection.edition_id === "primary") ? (
+                <>
+                  <span className="opacity-30">|</span>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSaveHighlight()}
+                    className="px-2 py-0.5 text-xs hover:opacity-80 cursor-pointer"
+                  >
+                    高亮保存
+                  </button>
+                </>
+              ) : null}
             </div>
             {saveError && <span role="alert" className="bg-[var(--bg-elevated)]">{saveError}</span>}
             <QuickDefinition

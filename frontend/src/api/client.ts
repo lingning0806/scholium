@@ -161,15 +161,68 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  uploadEdition: (
+    bookId: string,
+    file: File,
+    options: {
+      label: string;
+      short_label: string;
+      edition_id?: string;
+      language?: string;
+      translator?: string;
+      year?: number;
+    },
+    progress: (percent: number) => void
+  ) =>
+    new Promise<{ edition: EditionSummary; manifest: BookManifest }>((resolve, reject) => {
+      if (!localFileImport) return reject(new Error("请在本机打开星注后再选择文件。"));
+      const isEpub = /\.epub$/i.test(file.name);
+      const params = new URLSearchParams({
+        label: options.label,
+        short_label: options.short_label,
+      });
+      if (options.edition_id) params.set("edition_id", options.edition_id);
+      if (options.language) params.set("language", options.language);
+      if (options.translator) params.set("translator", options.translator);
+      if (options.year !== undefined) params.set("year", String(options.year));
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${API_BASE}/books/${bookId}/editions/upload?${params.toString()}`);
+      xhr.responseType = "json";
+      xhr.setRequestHeader("Content-Type", isEpub ? "application/epub+zip" : "application/pdf");
+      xhr.setRequestHeader("X-PDF-Name", encodeURIComponent(file.name));
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total) {
+          progress(Math.floor((100 * event.loaded) / event.total));
+        }
+      };
+      xhr.upload.onload = () => progress(100);
+      xhr.onload = () => {
+        if (xhr.status === 200 && xhr.response?.manifest) resolve(xhr.response);
+        else reject(new Error(xhr.response?.detail || "版本文件挂载失败，请检查文件完整性。"));
+      };
+      xhr.onerror = () => reject(new Error("文件读取或传输失败，请确认文件已下载至本机。"));
+      xhr.onabort = () => reject(new Error("文件传输已取消。"));
+      xhr.send(file);
+    }),
   deleteEdition: (bookId: string, editionId: string) =>
     apiJson<{ deleted: boolean; book_id: string; edition_id: string }>(
       `/books/${bookId}/editions/${encodeURIComponent(editionId)}`,
       { method: "DELETE" }
     ),
-  getEditionSegments: (bookId: string, editionId: string, startPage?: number, endPage?: number) => {
+  getEditionSegments: (
+    bookId: string,
+    editionId: string,
+    startPage?: number,
+    endPage?: number,
+    q?: string,
+    limit?: number
+  ) => {
     const params = new URLSearchParams();
     if (startPage !== undefined) params.set("start_page", String(startPage));
     if (endPage !== undefined) params.set("end_page", String(endPage));
+    if (q !== undefined && q.trim()) params.set("q", q.trim());
+    if (limit !== undefined) params.set("limit", String(limit));
     const qs = params.toString();
     return apiJson<SegmentsDocument>(
       `/books/${bookId}/editions/${encodeURIComponent(editionId)}/segments${qs ? `?${qs}` : ""}`
@@ -237,28 +290,86 @@ export const api = {
       region_bbox?: [number, number, number, number];
       mode?: "auto" | "line" | "block";
       refiner?: string | null;
+    },
+    edition = "primary"
+  ) =>
+    apiJson<OcrRefineLineResult | OcrRefineRegionResult>(
+      edition && edition !== "primary"
+        ? `/books/${book}/ocr/${page}/refine?edition=${encodeURIComponent(edition)}`
+        : `/books/${book}/ocr/${page}/refine`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  ocrJob: (book: string, edition = "primary") =>
+    apiJson<OcrJob | null>(
+      edition && edition !== "primary"
+        ? `/books/${book}/ocr-job?edition=${encodeURIComponent(edition)}`
+        : `/books/${book}/ocr-job`
+    ),
+  changeOcrJob: (
+    book: string,
+    action: OcrAction,
+    job_id?: string,
+    engine?: OcrEngine,
+    language?: string,
+    opts?: {
+      edition_id?: string;
+      start_page?: number;
+      end_page?: number;
+      auto_align?: boolean;
     }
   ) =>
-    apiJson<OcrRefineLineResult | OcrRefineRegionResult>("/books/" + book + "/ocr/" + page + "/refine", {
+    apiJson<OcrJob>(`/books/${book}/ocr-job`, {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ action, job_id, engine, language, ...opts }),
     }),
-  ocrJob: (book: string) => apiJson<OcrJob | null>("/books/" + book + "/ocr-job"),
-  changeOcrJob: (book: string, action: OcrAction, job_id?: string, engine?: OcrEngine, language?: string) =>
-    apiJson<OcrJob>("/books/" + book + "/ocr-job", {
-      method: "POST", body: JSON.stringify({ action, job_id, engine, language }),
-    }),
-  ocrVersions: (book: string, page: number) =>
-    apiJson<OcrVersion[]>("/books/" + book + "/ocr/" + page + "/versions"),
-  reviseOcr: (book: string, page: number, expected: string, edit: { lines: string[] } | { version: string }) =>
-    apiJson<PageOcr>("/books/" + book + "/ocr/" + page + "/versions", {
-      method: "POST", body: JSON.stringify({ expected, ...edit }),
-    }),
-  cachedOcr: (book: string, page: number) => apiJson<PageOcr | null>('/books/' + book + '/ocr/' + page),
-  recognizePage: (book: string, page: number, engine: OcrEngine, language: string, force: boolean) =>
-    apiJson<PageOcr>('/books/' + book + '/ocr/' + page, {
-      method: "POST", body: JSON.stringify({ engine, language, force }),
-    }),
+  ocrVersions: (book: string, page: number, edition = "primary") =>
+    apiJson<OcrVersion[]>(
+      edition && edition !== "primary"
+        ? `/books/${book}/ocr/${page}/versions?edition=${encodeURIComponent(edition)}`
+        : `/books/${book}/ocr/${page}/versions`
+    ),
+  reviseOcr: (
+    book: string,
+    page: number,
+    expected: string,
+    edit: { lines: string[] } | { version: string },
+    edition = "primary"
+  ) =>
+    apiJson<PageOcr>(
+      edition && edition !== "primary"
+        ? `/books/${book}/ocr/${page}/versions?edition=${encodeURIComponent(edition)}`
+        : `/books/${book}/ocr/${page}/versions`,
+      {
+        method: "POST",
+        body: JSON.stringify({ expected, ...edit }),
+      }
+    ),
+  cachedOcr: (book: string, page: number, edition = "primary") =>
+    apiJson<PageOcr | null>(
+      edition && edition !== "primary"
+        ? `/books/${book}/ocr/${page}?edition=${encodeURIComponent(edition)}`
+        : `/books/${book}/ocr/${page}`
+    ),
+  recognizePage: (
+    book: string,
+    page: number,
+    engine: OcrEngine,
+    language: string,
+    force: boolean,
+    edition = "primary"
+  ) =>
+    apiJson<PageOcr>(
+      edition && edition !== "primary"
+        ? `/books/${book}/ocr/${page}?edition=${encodeURIComponent(edition)}`
+        : `/books/${book}/ocr/${page}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ engine, language, force }),
+      }
+    ),
   getPage: (bookId: string, pageNum: number) =>
     apiJson<PageData>(`/books/${bookId}/pages/${pageNum}`),
   getReflowPages: (
@@ -275,8 +386,12 @@ export const api = {
         : `/books/${bookId}/reflow?start=${start}&end=${end}&slot=${slot}`,
       { signal }
     ),
-  searchBook: (bookId: string, q: string) =>
-    apiJson<SearchHit[]>(`/books/${bookId}/search?q=${encodeURIComponent(q)}`),
+  searchBook: (bookId: string, q: string, edition?: string) =>
+    apiJson<SearchHit[]>(
+      edition
+        ? `/books/${bookId}/search?q=${encodeURIComponent(q)}&edition=${encodeURIComponent(edition)}`
+        : `/books/${bookId}/search?q=${encodeURIComponent(q)}`
+    ),
   getReadingState: (bookId: string) =>
     apiJson<ReadingState>(`/books/${bookId}/reading-state`),
   saveReadingState: (bookId: string, state: ReadingState) =>
@@ -343,6 +458,7 @@ export const api = {
     bookId: string,
     payload: {
       doc_slot?: "primary" | "companion";
+      edition_id?: string | null;
       page_num: number;
       text: string;
       rects: number[][];
@@ -358,6 +474,7 @@ export const api = {
     }),
   translate: (bookId: string, payload: ModelTarget & {
     page_num: number; text: string; ocr_revision?: string | null; target: string;
+    edition_id?: string | null; segment_id?: string | null;
     terms: {original: string; preferred: string}[];
   }) => apiJson<ModelTarget & {translation: string; source: string}>(
     `/books/${bookId}/translate`, { method: "POST", body: JSON.stringify(payload) }),
@@ -438,6 +555,8 @@ export async function streamQaRequest(
     thread_id?: string | null;
     question: string;
     page_num: number;
+    active_edition_id?: string | null;
+    parallel_edition_id?: string | null;
     selection?: SelectionContext | null;
     ocr_revision?: string;
     include_ocr?: boolean;

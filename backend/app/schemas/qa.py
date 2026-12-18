@@ -22,6 +22,8 @@ class ReadingModel(BaseModel):
 class SelectionContext(BaseModel):
     ocr_revision: str | None = None
     doc_slot: Literal["primary", "companion"] = "primary"
+    edition_id: str | None = None
+    segment_id: str | None = None
     page_num: int
     selected_text: str
     rects: list[list[float]] = Field(default_factory=list)
@@ -36,6 +38,10 @@ class ContextManifest(BaseModel):
     budget_tokens: int
     estimated_input_tokens: int
     focus_page: int
+    active_edition_id: str | None = None
+    parallel_edition_id: str | None = None
+    parallel_edition_label: str | None = None
+    parallel_low_confidence: bool = False
     reading_mode: ReadingMode | None = None
     previous_reading_mode: ReadingMode | None = None
     mode_source: Literal["question", "manual", "auto", "followup"] | None = None
@@ -50,6 +56,9 @@ class ContextManifest(BaseModel):
 
 class CitationRef(BaseModel):
     page_num: int
+    edition_id: str | None = None
+    edition_short_label: str | None = None
+    printed_page_label: str | None = None
     verified: bool = True
     snippet: str = ""
     phrase: str | None = None
@@ -79,6 +88,7 @@ class QaMessage(BaseModel):
     citations: list[CitationRef] = Field(default_factory=list)
     # Exact replay scope for new answers. Legacy messages omit this field.
     citation_pages: list[int] | None = None
+    citation_edition_pages: dict[str, list[int]] | None = None
     provider: str | None = None
     model: str | None = None
     effort: str | None = None
@@ -109,6 +119,8 @@ class QaStreamRequest(BaseModel):
     question: str
     reading_mode: ReadingChoice = "auto"
     page_num: int = 1
+    active_edition_id: str | None = None
+    parallel_edition_id: str | None = None
     selection: SelectionContext | None = None
     provider: str | None = None
     model: str | None = None

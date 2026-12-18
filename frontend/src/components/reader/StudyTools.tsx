@@ -3,7 +3,7 @@ import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "reac
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { api } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
-import type { HighlightItem, SelectionContext, StudyNote } from "../../types/bookpack";
+import { highlightEditionId, type HighlightItem, type SelectionContext, type StudyNote } from "../../types/bookpack";
 import { usePageOcr } from "./usePageOcr";
 import { PassageTranslation, type Version } from "./PassageTranslation";
 import { ReferencePages } from "./ReferencePages";
@@ -20,14 +20,16 @@ export type StudyHandle = (
   prefill?: StudyDraftPrefill
 ) => void;
 const kinds: StudyNote["kind"][] = ["摘录","疑问","解释","假说","反例","待核查","译文"];
-function reference(item: HighlightItem, labels: string[]) {
-  const label = item.study?.page_label || labels[item.page_num-1];
-  return ["PDF p." + item.page_num, label && label !== String(item.page_num) ? "页签 " + label : "",
+function reference(item: HighlightItem, labels: string[], shortLabel?: string) {
+  const edId = highlightEditionId(item);
+  const label = edId === "primary" ? (item.study?.page_label || labels[item.page_num-1]) : item.study?.page_label;
+  return [shortLabel ? `${shortLabel} p.${item.page_num}` : "PDF p." + item.page_num,
+    label && label !== String(item.page_num) ? "页签 " + label : "",
     item.study?.locator, item.ocr_revision ? "OCR 转写 · " + item.ocr_revision.slice(0,8) : ""].filter(Boolean).join(" · ");
 }
 
 function Notebook({ close, labels }: { close: () => void; labels: string[] }) {
-  const { manifest, highlights, refreshHighlights, jumpToPage } = useReaderStore();
+  const { manifest, editions, activeEditionId, highlights, refreshHighlights, jumpToPage, jumpToEditionPage } = useReaderStore();
   const [query,setQuery] = useState("");
   const [kind,setKind] = useState("");
   const [editing,setEditing] = useState<HighlightItem>();
@@ -36,15 +38,25 @@ function Notebook({ close, labels }: { close: () => void; labels: string[] }) {
   const [busy,setBusy] = useState(false);
   if (!manifest) return null;
   const book = manifest;
-  const items = highlights.filter(h=>h.doc_slot==="primary").sort((a,b)=>a.page_num-b.page_num);
+  const shortByEdition = new Map(editions.map(e => [e.edition_id, e.short_label]));
+  const items = highlights.slice().sort((a,b)=>{
+    const ea = highlightEditionId(a);
+    const eb = highlightEditionId(b);
+    if (ea !== eb) return ea === "primary" ? -1 : eb === "primary" ? 1 : ea.localeCompare(eb);
+    return a.page_num - b.page_num;
+  });
   const category = (h: HighlightItem) => h.study?.kind || (h.note ? "页批注" : "高亮");
+  const itemShort = (h: HighlightItem) => {
+    const eid = highlightEditionId(h);
+    return eid === "primary" ? undefined : (shortByEdition.get(eid) ?? eid);
+  };
   const visible = items.filter(h=>(!kind || category(h)===kind) &&
-    [h.text,h.note,h.study?.translation,reference(h,labels)].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+    [h.text,h.note,h.study?.translation,reference(h,labels,itemShort(h))].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   function download() {
     const lines = ["# " + book.title, "", book.authors.join("、"), "PDF SHA-256 · " + book.primary_doc.sha256];
     const quote = (s:string) => s.split(/\r?\n/).map(line=>"> "+line).join("\n");
     for (const h of items) {
-      lines.push("", "## "+category(h)+" · "+reference(h,labels), "", h.created_at);
+      lines.push("", "## "+category(h)+" · "+reference(h,labels,itemShort(h)), "", h.created_at);
       if (h.text) lines.push("", h.ocr_revision ? "OCR 选段，引用前请核对原图" : "原文摘录", "", quote(h.text));
       if (h.study?.translation) lines.push("", "模型译文 · "+h.study.target+" · "+h.study.translated_by, "",quote(h.study.translation));
       if (h.note) lines.push("", "我的笔记", "", h.note);
@@ -81,8 +93,14 @@ function Notebook({ close, labels }: { close: () => void; labels: string[] }) {
       <div className="flex gap-2 items-center flex-wrap text-xs">
         <b>{category(h)}</b>
         <button className="mr-auto underline cursor-pointer text-[var(--accent-gold)]" onClick={()=>{
-          close(); jumpToPage(h.page_num,h.rects[0] ?? null);
-        }}>{reference(h,labels)}</button>
+          close();
+          const eid = highlightEditionId(h);
+          if (eid !== activeEditionId) {
+            void jumpToEditionPage(eid, h.page_num);
+          } else {
+            jumpToPage(h.page_num, h.rects[0] ?? null);
+          }
+        }}>{reference(h,labels,itemShort(h))}</button>
         <button className={action} disabled={!!editing || busy} onClick={()=>{setEditing(h);setText(h.note);}}>编辑笔记</button>
         <button className={action} disabled={!!editing || busy} onClick={()=>void change(h,true)}>移除记录</button>
       </div>
@@ -100,7 +118,7 @@ function Notebook({ close, labels }: { close: () => void; labels: string[] }) {
 export function StudyTools({ control, pdf, page, connect }: {
   control: Ref<StudyHandle>; pdf: PDFDocumentProxy | null; page: number; connect: () => void;
 }) {
-  const { manifest, refreshHighlights } = useReaderStore();
+  const { manifest, activeEditionId, refreshHighlights } = useReaderStore();
   const dialog=useRef<HTMLDialogElement>(null);
   const [section,setSection]=useState<Section>("全书笔记");
   const [selected,setSelected]=useState<SelectionContext>();
@@ -113,7 +131,8 @@ export function StudyTools({ control, pdf, page, connect }: {
   const [notice,setNotice]=useState("");
   const [opened,setOpened]=useState(false);
   const n=selected?.page_num ?? page;
-  const {record}=usePageOcr(selected?.ocr_revision ? manifest?.book_id ?? null : null,n);
+  const selectedEdition = selected?.edition_id ?? activeEditionId;
+  const {record}=usePageOcr(selected?.ocr_revision ? manifest?.book_id ?? null : null,n,selectedEdition);
   useEffect(()=>{
     let live=true;
     if (pdf) void pdf.getPageLabels().then(l=>{if(live)setLabels(l || []);}).catch(()=>{});
@@ -144,9 +163,11 @@ export function StudyTools({ control, pdf, page, connect }: {
     setSaving(true); setNotice("");
     try {
       await api.addHighlight(book,{
-        doc_slot:selected.doc_slot, page_num:n, text:selected.selected_text, rects:selected.rects,
+        doc_slot:selected.doc_slot,
+        edition_id:selectedEdition !== "primary" ? selectedEdition : undefined,
+        page_num:n, text:selected.selected_text, rects:selected.rects,
         ocr_revision:selected.ocr_revision, note:note.trim(),
-        study:{kind, page_label:(labels[n-1] || "").slice(0,160), locator:locator.trim(), translation:translation?.translation || "",
+        study:{kind, page_label: selectedEdition === "primary" ? (labels[n-1] || "").slice(0,160) : "", locator:locator.trim(), translation:translation?.translation || "",
           translated_by:translation ? translation.provider+" / "+translation.model : "",target:translation?.target || ""},
       });
       setNote(""); setLocator(""); setTranslation(undefined); setSelected(undefined);

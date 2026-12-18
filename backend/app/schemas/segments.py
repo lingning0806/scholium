@@ -45,6 +45,9 @@ class SegmentRecord(BaseModel):
     suffix: str = ""
     margin_markers: list[str] = Field(default_factory=list)
     fragments: list[SourceSpan] = Field(default_factory=list)
+    text_source: Literal["native", "ocr_machine", "ocr_reviewed"] = "native"
+    ocr_low_confidence: bool = False
+    page_role: Literal["body", "copyright", "toc", "abbreviations", "frontmatter_sparse"] = "body"
     stale: bool = False
 
 

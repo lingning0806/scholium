@@ -115,22 +115,75 @@ def revise(root: Path, sha: str, page: int, expected: str, texts: list[str] | No
         return _publish(root, prev, selected, choose=True)
 
 
-def recognize_page(store: PackStore, manifest: BookManifest, page: int, engine: Engine,
-                   language: str, *, force: bool = False, batch: bool = False) -> PageOcr:
+def recognize_page(
+    store: PackStore,
+    manifest: BookManifest,
+    page: int,
+    engine: Engine,
+    language: str,
+    *,
+    force: bool = False,
+    batch: bool = False,
+    edition_id: str = "primary",
+) -> PageOcr:
     """Caller owns engine_slot. A concurrent manual correction always wins."""
-    root = store.pack_dir(manifest.book_id)
-    sha = manifest.primary_doc.sha256
-    pdf = check_source(manifest)
+    root = store.ocr_root(manifest.book_id, edition_id)
+    _, resolved = store.resolve_edition(manifest.book_id, edition_id)
+    doc = resolved.doc
+    sha = doc.sha256
+    pdf = check_source(manifest, edition_id=edition_id)
     prev = read_cached(root, sha, page)
     if prev and not force and (batch or (prev.engine, prev.language) == (engine, language)):
         return prev
     lines = page_ocr.recognize(pdf, page, engine, language, store.settings.tesseract_bin)
     if not lines:
         raise OcrError("本页未识别到文字，请核对原图和识别语言。")
-    record = PageOcr(version=1, source_sha256=sha, page_num=page, engine=engine,
-                     language=language, created_at=now(), lines=lines)
+    return publish_batch_record(
+        store,
+        manifest,
+        edition_id,
+        page,
+        engine,
+        language,
+        lines,
+        pdf=pdf,
+        prev=prev,
+    )
+
+
+def publish_batch_record(
+    store: PackStore,
+    manifest: BookManifest,
+    edition_id: str,
+    page: int,
+    engine: Engine,
+    language: str,
+    lines: list[page_ocr.OcrLine],
+    *,
+    pdf: Path | None = None,
+    prev: PageOcr | None = None,
+) -> PageOcr:
+    """Publish recognized lines for any edition under archive_lock while honoring manual revisions."""
+    root = store.ocr_root(manifest.book_id, edition_id)
+    _, resolved = store.resolve_edition(manifest.book_id, edition_id)
+    doc = resolved.doc
+    sha = doc.sha256
+    if pdf is None:
+        pdf = check_source(manifest, edition_id=edition_id)
+    if prev is None:
+        prev = read_cached(root, sha, page)
+    record = PageOcr(
+        version=1,
+        source_sha256=sha,
+        page_num=page,
+        engine=engine,
+        language=language,
+        created_at=now(),
+        lines=lines,
+    )
     with archive_lock:
-        if store.get_manifest(manifest.book_id).primary_doc != manifest.primary_doc or check_source(manifest) != pdf:
+        _, latest_res = store.resolve_edition(manifest.book_id, edition_id)
+        if latest_res.doc != doc or check_source(manifest, edition_id=edition_id) != pdf:
             raise RepairConflict("识别期间原件发生变化，结果未保存。")
         current = read_cached(root, sha, page)
         if current != prev:

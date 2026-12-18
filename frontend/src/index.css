@@ -668,3 +668,101 @@ button:focus-visible, summary:focus-visible {
 .reflow-prose ::selection {
   background: var(--selection-bg);
 }
+
+/* Multi-edition per-paragraph parallel controls */
+.reflow-segment-wrap {
+  position: relative;
+}
+
+.reflow-parallel-pill {
+  position: absolute;
+  top: -16px;
+  right: 0;
+  z-index: 2;
+  padding: 1px 6px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.5;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 150ms ease, color 150ms ease, border-color 150ms ease, background-color 150ms ease;
+}
+
+@container reflow-sheet (min-width: 580px) {
+  .reflow-parallel-pill {
+    right: auto;
+    left: -34px;
+    top: 4px;
+  }
+}
+
+.reflow-segment-wrap:is(:hover, :focus-within) > .reflow-parallel-pill,
+.reflow-parallel-pill:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  opacity: 0.96;
+}
+
+.reflow-parallel-pill[aria-pressed="true"] {
+  border-color: var(--accent-gold);
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold);
+}
+
+@media (hover: none) {
+  .reflow-parallel-pill {
+    opacity: 0.65;
+  }
+}
+
+.reflow-parallel-card {
+  margin-top: calc(var(--reflow-gap, 14px) * -0.25);
+  margin-bottom: var(--reflow-gap, 14px);
+  padding: 10px 14px;
+  border-left: 2px solid var(--accent-gold);
+  border-top: 1px solid var(--border-hairline);
+  border-right: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+  border-radius: 0 3px 3px 0;
+  background: var(--bg-surface);
+  font-size: 0.91em;
+  line-height: 1.72;
+}
+
+.reflow-parallel-flipped {
+  margin-top: 0;
+  background: var(--bg-elevated);
+  border-left-width: 3px;
+  font-size: 0.98em;
+  line-height: var(--reflow-leading, 1.85);
+}
+
+.reflow-parallel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding-bottom: 5px;
+  border-bottom: 1px dashed var(--border-hairline);
+}
+
+.reflow-parallel-body {
+  color: var(--text-primary);
+}
+
+.reflow-parallel-para {
+  margin: 0 0 0.55em 0;
+  text-indent: 0 !important;
+}
+
+.reflow-parallel-para:last-child {
+  margin-bottom: 0;
+}
+
+.reflow-parallel-latin {
+  text-align: left;
+}

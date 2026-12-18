@@ -22,11 +22,13 @@ function isRegionResult(
 
 export function OcrRefinePanel({
   book,
+  editionId = "primary",
   page,
   record,
   onAdopted,
 }: {
   book: string;
+  editionId?: string;
   page: number;
   record: PageOcr;
   onAdopted: () => void;
@@ -100,7 +102,7 @@ export function OcrRefinePanel({
         line_indices: selected,
         mode,
         refiner: refinerId,
-      });
+      }, editionId);
       if (isRegionResult(data) || !Array.isArray(data.diffs) || !Array.isArray(data.raw_block_lines) ||
           !data.diffs.every(d=>d && selected.includes(d.line_index) && typeof d.new_text==="string" &&
             typeof d.old_text==="string" && Array.isArray(d.bbox))) {
@@ -138,7 +140,7 @@ export function OcrRefinePanel({
         expected: record.revision,
         region_bbox: [nums[0], nums[1], nums[2], nums[3]],
         refiner: refinerId,
-      });
+      }, editionId);
       if (!isRegionResult(data) || typeof data.raw_text!=="string") {
         throw new Error("区域转写结果无效，请重试。");
       }
@@ -165,8 +167,8 @@ export function OcrRefinePanel({
     setBusy(true);
     setError("");
     try {
-      const updated = await api.reviseOcr(book, page, record.revision, { lines: merged });
-      onRevision(book, record, updated);
+      const updated = await api.reviseOcr(book, page, record.revision, { lines: merged }, editionId);
+      onRevision(book, record, updated, editionId);
       setLineResult(null);
       onAdopted();
     } catch (e) {
@@ -184,8 +186,8 @@ export function OcrRefinePanel({
     try {
       const updated = await api.reviseOcr(book, page, record.revision, {
         version: lineResult.candidate_key,
-      });
-      onRevision(book, record, updated);
+      }, editionId);
+      onRevision(book, record, updated, editionId);
       setLineResult(null);
       onAdopted();
     } catch (e) {

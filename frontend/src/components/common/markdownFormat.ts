@@ -1,8 +1,8 @@
 const INLINE_ANNOTATION_STRIP_RE =
-  /\[\[p[:：]?\s*\d+\]\]|\[p[.:：]?\s*\d+\]|\[页\s*\d+\]|\[(?:原书页码实证|原书实证(?:\s*p\.\d+)?|本地库原典实查|术语库命中|外部背景\/模型解释)\]/gi;
+  /\[\[ed:[^\]:]+:\d+\]\]|\[\[p[:：]?\s*\d+\]\]|\[p[.:：]?\s*\d+\]|\[页\s*\d+\]|\[(?:原书页码实证|原书实证(?:\s*p\.\d+)?|本地库原典实查|术语库命中|外部背景\/模型解释)\]/gi;
 
 const TRAILING_ANNOTATION_RE =
-  /^(?:\s*(?:（\s*pp?\.\s*[\d,\s\-–—]+\s*）|\(\s*pp?\.\s*[\d,\s\-–—]+\s*\)|\[\[p[:：]?\s*\d+\]\]|\[p[.:：]?\s*\d+\]|\[页\s*\d+\]|\[(?:原书页码实证|原书实证(?:\s*p\.\d+)?|本地库原典实查|术语库命中|外部背景\/模型解释)\]))+/i;
+  /^(?:\s*(?:（\s*pp?\.\s*[\d,\s\-–—]+\s*）|\(\s*pp?\.\s*[\d,\s\-–—]+\s*\)|\[\[ed:[^\]:]+:\d+\]\]|\[\[p[:：]?\s*\d+\]\]|\[p[.:：]?\s*\d+\]|\[页\s*\d+\]|\[(?:原书页码实证|原书实证(?:\s*p\.\d+)?|本地库原典实查|术语库命中|外部背景\/模型解释)\]))+/i;
 
 const FENCE_RE = /^\s*(?:```|~~~)/;
 const STRUCTURED_LINE_RE =
@@ -50,7 +50,7 @@ function preserveSingleNewlines(text: string): string {
       const next = lines[i + 1];
       if (isPlainProseLine(line) && isPlainProseLine(next)) {
         // Keep trailing provenance tags or open quote blocks attached when split on a single line break.
-        const nextStartsTag = /^\s*(?:\[\[p[:：]?\s*\d+\]\]|\[(?:p[.:：]?\s*\d+|页\s*\d+|原书页码实证|原书实证|本地库原典实查|术语库命中|外部背景\/模型解释)\])/i.test(next);
+        const nextStartsTag = /^\s*(?:\[\[ed:[^\]:]+:\d+\]\]|\[\[p[:：]?\s*\d+\]\]|\[(?:p[.:：]?\s*\d+|页\s*\d+|原书页码实证|原书实证|本地库原典实查|术语库命中|外部背景\/模型解释)\])/i.test(next);
         if (!nextStartsTag) {
           out.push("");
         }

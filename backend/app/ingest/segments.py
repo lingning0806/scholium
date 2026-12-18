@@ -8,7 +8,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.citation_text import fold_text
-from app.ingest.reflow import build_epub_reflow_page, build_reflow_page
+from app.ingest.reflow import (
+    build_epub_reflow_page,
+    build_reflow_page,
+    join_hyphenated_text,
+)
+from app.ingest.toc_filter import effective_toc, flatten_toc_nodes, toc_structure_digest
 from app.pipelines.ocr_book import transcript
 from app.pipelines.page_ocr import read_cached, source as ocr_source
 from app.schemas.bookpack import (
@@ -28,10 +33,7 @@ from app.schemas.segments import (
     SourceSpan,
 )
 
-_REFLOW_SEGMENT_VERSION = 1
-_CJK_BOUNDARY_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？；：、（）「」『』〔〕【】《》“”‘’—…·]")
-_ASCII_HYPHEN_END_RE = re.compile(r"[A-Za-z]-$")
-_ASCII_WORD_START_RE = re.compile(r"^[A-Za-z]")
+_REFLOW_SEGMENT_VERSION = 2
 
 
 def normalize_segment_text(text: str) -> str:
@@ -53,28 +55,28 @@ def _affix(text: str) -> tuple[str, str]:
 
 def _join_fragment_text(left: str, right: str) -> tuple[str, int]:
     """Join continuation across pages and return (merged_text, right_char_start)."""
-    a = left.rstrip()
-    b = right.lstrip()
-    if not a:
-        return b, 0
-    if not b:
-        return a, len(a)
-    if _ASCII_HYPHEN_END_RE.search(a) and _ASCII_WORD_START_RE.match(b):
-        base = a[:-1]
-        return base + b, len(base)
-    if _CJK_BOUNDARY_RE.match(a[-1]) or _CJK_BOUNDARY_RE.match(b[0]):
-        return a + b, len(a)
-    return f"{a} {b}", len(a) + 1
+    merged, start_off, _ = join_hyphenated_text(left, right)
+    return merged, start_off
+
+
+def _norm_heading_key(text: str) -> str:
+    return re.sub(r"[\s·•\-—–:：()（）\[\]、.]+", "", text).lower()
+
+
+def _matches_toc_node_title(block_text: str, node_title: str) -> bool:
+    nb = _norm_heading_key(block_text)
+    nt = _norm_heading_key(node_title)
+    if not nb or not nt:
+        return False
+    if nb == nt:
+        return True
+    if min(len(nb), len(nt)) >= 4 and (nt in nb or nb in nt):
+        return True
+    return False
 
 
 def _flatten_toc(toc: TocDocument) -> tuple[dict[str, str], dict[int, set[str]], list[TocNode]]:
-    flat: list[TocNode] = []
-    stack = list(reversed(toc.nodes))
-    while stack:
-        node = stack.pop()
-        flat.append(node)
-        if node.children:
-            stack.extend(reversed(node.children))
+    flat = flatten_toc_nodes(toc.nodes)
     toc_by_id = {n.node_id: n.title for n in flat}
     titles_by_page: dict[int, set[str]] = {}
     for node in flat:
@@ -86,22 +88,30 @@ def _resolve_chapter(
     page: PageData,
     flat_toc: list[TocNode],
     toc_by_id: dict[str, str],
+    *,
+    allow_page_fallback: bool = True,
 ) -> tuple[str | None, str | None]:
-    if page.chapter_node_id and page.chapter_node_id in toc_by_id:
+    if allow_page_fallback and page.chapter_node_id and page.chapter_node_id in toc_by_id:
         return page.chapter_node_id, toc_by_id[page.chapter_node_id]
     matching = [n for n in flat_toc if n.start_page <= page.page_num <= n.end_page]
     if matching:
         deepest = max(matching, key=lambda n: n.level)
         return deepest.node_id, deepest.title
-    return page.chapter_node_id, None
+    if allow_page_fallback:
+        return page.chapter_node_id, None
+    return None, None
 
 
 def compute_source_revision(
     doc_info: DocSlotInfo,
     ocr_revisions: dict[int, str] | None = None,
+    *,
+    toc_digest: str | None = None,
 ) -> str:
-    """Compute revision token reflecting source SHA, extraction, reflow, and active OCR."""
+    """Compute revision token reflecting source SHA, extraction, reflow, TOC, and active OCR."""
     base = f"{doc_info.sha256[:16]}:e{PAGE_EXTRACTION_VERSION}:r{_REFLOW_SEGMENT_VERSION}"
+    if toc_digest:
+        base = f"{base}:t{toc_digest}"
     if not ocr_revisions:
         return base
     joined = "|".join(f"{pg}:{rev}" for pg, rev in sorted(ocr_revisions.items()))
@@ -118,6 +128,8 @@ def resolve_reflow_pages(
     start: int = 1,
     end: int | None = None,
     pack_dir: Path | None = None,
+    ocr_root: Path | None = None,
+    ocr_qualities_out: dict[int, str] | None = None,
 ) -> tuple[list[ReflowPage], dict[int, str], dict[int, tuple[str | None, str | None]]]:
     """Build deterministic ReflowPage sequence and collect active OCR revisions."""
     total = pages_doc.page_count
@@ -126,9 +138,26 @@ def resolve_reflow_pages(
     safe_start = max(1, min(start, total))
     safe_end = total if end is None else min(total, max(safe_start, end))
 
-    toc_by_id, titles_by_page, flat_toc = _flatten_toc(toc)
+    eff_toc, toc_was_junk = effective_toc(toc, total)
+    toc_by_id, titles_by_page, flat_toc = _flatten_toc(eff_toc)
     is_epub = doc_info.source_type == "epub"
-    is_primary = edition_id == "primary"
+    resolved_ocr_root = (
+        ocr_root
+        if ocr_root is not None
+        else (
+            None
+            if pack_dir is None
+            else (
+                pack_dir
+                if edition_id == "primary"
+                else (
+                    pack_dir / "companion"
+                    if edition_id == "companion"
+                    else pack_dir / "editions" / edition_id
+                )
+            )
+        )
+    )
     scanned = set(doc_info.textless_pages)
     ocr_revs: dict[int, str] = {}
 
@@ -136,16 +165,17 @@ def resolve_reflow_pages(
         raw = pages_doc.pages[page_num - 1]
         if (
             not is_epub
-            and is_primary
-            and pack_dir is not None
+            and resolved_ocr_root is not None
             and (not doc_info.has_text_layer or page_num in scanned or not raw.blocks)
         ):
-            rec = read_cached(pack_dir, doc_info.sha256, page_num)
+            rec = read_cached(resolved_ocr_root, doc_info.sha256, page_num)
             if rec is not None:
                 meta = ocr_source(rec)
                 tr_page = transcript(rec, total).pages[0]
                 src = "ocr_reviewed" if meta.quality == "reviewed" else "ocr_machine"
                 ocr_revs[page_num] = meta.revision
+                if ocr_qualities_out is not None:
+                    ocr_qualities_out[page_num] = meta.quality
                 merged = raw.model_copy(update={"text": tr_page.text, "blocks": tr_page.blocks})
                 return merged, src, meta.revision
             if not raw.blocks:
@@ -155,20 +185,27 @@ def resolve_reflow_pages(
         return raw, "native", None
 
     prev_mid = False
+    prev_role = "body"
     if not is_epub and safe_start > 1:
         prev_raw, prev_src, prev_rev = _resolve_one(safe_start - 1)
-        _, prev_mid = build_reflow_page(
+        prev_rp, prev_mid = build_reflow_page(
             prev_raw,
             toc_titles_on_page=titles_by_page.get(safe_start - 1),
             source=prev_src,
             ocr_revision=prev_rev,
         )
+        prev_role = next((b.kind for b in reversed(prev_rp.blocks) if b.kind != "footnote"), "body")
 
     out_pages: list[ReflowPage] = []
     chapters: dict[int, tuple[str | None, str | None]] = {}
     for pnum in range(safe_start, safe_end + 1):
         pg, src, rev = _resolve_one(pnum)
-        ch_id, ch_title = _resolve_chapter(pg, flat_toc, toc_by_id)
+        ch_id, ch_title = _resolve_chapter(
+            pg,
+            flat_toc,
+            toc_by_id,
+            allow_page_fallback=(not toc_was_junk and bool(flat_toc)),
+        )
         chapters[pnum] = (ch_id, ch_title)
         if is_epub:
             reflowed = build_epub_reflow_page(pg, chapter_title=ch_title)
@@ -178,9 +215,11 @@ def resolve_reflow_pages(
                 chapter_title=ch_title,
                 toc_titles_on_page=titles_by_page.get(pnum),
                 prev_ended_mid_sentence=prev_mid,
+                prev_ended_role=prev_role,
                 source=src,
                 ocr_revision=rev,
             )
+            prev_role = next((b.kind for b in reversed(reflowed.blocks) if b.kind != "footnote"), "body")
         out_pages.append(reflowed)
     return out_pages, ocr_revs, chapters
 
@@ -191,8 +230,18 @@ def _same_chapter(a: str | None, b: str | None) -> bool:
     return a == b
 
 
-def _can_merge_continuation(active: SegmentRecord | None, blk: ReflowBlock, chapter_id: str | None) -> bool:
-    if active is None or not blk.continued_from_prev:
+def _can_merge_continuation(
+    active: SegmentRecord | None,
+    blk: ReflowBlock,
+    chapter_id: str | None,
+    page_num: int,
+    page_role: str,
+) -> bool:
+    if active is None or not blk.continued_from_prev or page_role != "body":
+        return False
+    if active.page_role != "body":
+        return False
+    if not active.fragments or active.fragments[-1].page_num != page_num - 1:
         return False
     if blk.kind not in ("paragraph", "quote") or active.kind != blk.kind:
         return False
@@ -280,7 +329,6 @@ def reconcile_segments(
             matched_new_to_old[ni] = oi
 
     # Pass 3: split (1 old -> >=2 contiguous new) and merge (>=2 contiguous old -> 1 new).
-    # Run before 1:1 fuzzy matching so a split's larger half cannot steal the old UUID.
     unmatched_new_norms = {
         ni: normalize_segment_text(seg.text)
         for ni, seg in enumerate(new_segments)
@@ -302,7 +350,6 @@ def reconcile_segments(
             if ni not in matched_new_to_old and ni not in split_or_merged_new
             and abs(_first_page(new_segments[ni]) - opg) <= 2
         ]
-        # Scan contiguous runs of candidate new segments.
         for start in range(len(candidates)):
             run = [candidates[start]]
             combined = unmatched_new_norms[candidates[start]]
@@ -373,7 +420,6 @@ def reconcile_segments(
         assigned_old[oi] = ([ni], "fuzzy")
         matched_new_to_old[ni] = oi
 
-    # Materialize inherited IDs and build migration ledger.
     for ni, oi in matched_new_to_old.items():
         new_segments[ni].segment_id = old_segs[oi].segment_id
         new_segments[ni].stale = False
@@ -404,26 +450,150 @@ def build_segments_document(
     toc: TocDocument,
     *,
     pack_dir: Path | None = None,
+    ocr_root: Path | None = None,
     prev_doc: SegmentsDocument | None = None,
 ) -> SegmentsDocument:
     """Build persisted SegmentsDocument from extracted pages + TOC (read-only on sources)."""
-    reflow_pages, ocr_revs, chapters = resolve_reflow_pages(
-        edition_id, doc_info, pages_doc, toc, pack_dir=pack_dir
+    eff_toc, toc_was_junk = effective_toc(toc, pages_doc.page_count)
+    flat_toc = flatten_toc_nodes(eff_toc.nodes)
+    nodes_starting_on_page: dict[int, list[TocNode]] = {}
+    for node in flat_toc:
+        nodes_starting_on_page.setdefault(node.start_page, []).append(node)
+
+    ocr_qualities: dict[int, str] = {}
+    reflow_pages, ocr_revs, _ = resolve_reflow_pages(
+        edition_id,
+        doc_info,
+        pages_doc,
+        eff_toc,
+        pack_dir=pack_dir,
+        ocr_root=ocr_root,
+        ocr_qualities_out=ocr_qualities,
     )
-    revision = compute_source_revision(doc_info, ocr_revs or None)
+    toc_digest = toc_structure_digest(eff_toc)
+    revision = compute_source_revision(doc_info, ocr_revs or None, toc_digest=toc_digest)
     segments: list[SegmentRecord] = []
 
+    def _merge_text_source(cur: str, page_src: str) -> str:
+        if cur == "ocr_machine" or page_src == "ocr_machine":
+            return "ocr_machine"
+        if cur == "ocr_reviewed" or page_src == "ocr_reviewed":
+            return "ocr_reviewed"
+        return "native"
+
+    def _deepest_covering(pnum: int) -> TocNode | None:
+        covering = [n for n in flat_toc if n.start_page <= pnum <= n.end_page]
+        if not covering:
+            return None
+        return max(covering, key=lambda n: n.level)
+
+    active_node: TocNode | None = None
+    activated_ids: set[str] = set()
+    last_continuable: SegmentRecord | None = None
+
     for rpage in reflow_pages:
-        ch_id, ch_title = chapters.get(rpage.page_num, (None, rpage.chapter_title))
-        for blk in rpage.blocks:
+        pnum = rpage.page_num
+        page_src = rpage.source if rpage.source in ("ocr_machine", "ocr_reviewed") else "native"
+        page_low = ocr_qualities.get(pnum) == "low"
+
+        if rpage.page_role != "body" or not rpage.blocks:
+            last_continuable = None
+
+        pending_starts = [
+            n for n in nodes_starting_on_page.get(pnum, []) if n.node_id not in activated_ids
+        ]
+        matched_blocks: dict[int, TocNode] = {}
+        if pending_starts:
+            remaining = list(pending_starts)
+            for b_idx, blk in enumerate(rpage.blocks):
+                if blk.continued_from_prev:
+                    continue
+                if blk.kind != "heading" and len(blk.text.strip()) > 95:
+                    continue
+                for idx_n, node in enumerate(remaining):
+                    if _matches_toc_node_title(blk.text, node.title):
+                        matched_blocks[b_idx] = node
+                        remaining.pop(idx_n)
+                        break
+
+        fallback_node_id = (
+            pages_doc.pages[pnum - 1].chapter_node_id
+            if (not toc_was_junk and flat_toc and 1 <= pnum <= len(pages_doc.pages))
+            else None
+        )
+
+        for b_idx, blk in enumerate(rpage.blocks):
             clean_text = blk.text.strip()
             if not clean_text:
                 continue
-            active = segments[-1] if segments else None
-            if _can_merge_continuation(active, blk, ch_id) and active is not None:
-                merged_text, start_off = _join_fragment_text(active.text, clean_text)
+
+            # Update block-level active chapter only at matching heading or non-continuation boundary.
+            if b_idx in matched_blocks:
+                active_node = matched_blocks[b_idx]
+                activated_ids.add(active_node.node_id)
+            elif not blk.continued_from_prev and not matched_blocks:
+                if pending_starts:
+                    active_node = pending_starts[-1]
+                    for pn_node in pending_starts:
+                        activated_ids.add(pn_node.node_id)
+                    pending_starts = []
+                elif active_node is None or active_node.end_page < pnum:
+                    active_node = _deepest_covering(pnum)
+
+            if active_node is not None:
+                ch_id: str | None = active_node.node_id
+                ch_title: str | None = active_node.title
+            elif fallback_node_id and not blk.continued_from_prev:
+                ch_id, ch_title = fallback_node_id, None
+            else:
+                ch_id, ch_title = None, None
+
+            if blk.kind == "footnote":
+                pref, suff = _affix(clean_text)
+                segments.append(
+                    SegmentRecord(
+                        segment_id=f"seg_{uuid4().hex[:12]}",
+                        edition_id=edition_id,
+                        source_revision=revision,
+                        kind="footnote",
+                        level=0,
+                        chapter_id=ch_id,
+                        chapter_title=ch_title,
+                        text=clean_text,
+                        normalized_hash=segment_text_hash(clean_text),
+                        prefix=pref,
+                        suffix=suff,
+                        margin_markers=list(blk.margin_markers),
+                        text_source=page_src,  # type: ignore[arg-type]
+                        ocr_low_confidence=page_low,
+                        page_role=rpage.page_role,
+                        fragments=[
+                            SourceSpan(
+                                page_num=pnum,
+                                page_label=rpage.page_label,
+                                block_ids=list(blk.source_block_ids),
+                                bbox=list(blk.bbox),
+                                text=clean_text,
+                                char_start=0,
+                                char_end=len(clean_text),
+                                reflow_block_id=blk.block_id,
+                                margin_markers=list(blk.margin_markers),
+                            )
+                        ],
+                    )
+                )
+                continue
+
+            if _can_merge_continuation(last_continuable, blk, ch_id, pnum, rpage.page_role) and last_continuable is not None:
+                merged_text, start_off, stripped_hyphen = join_hyphenated_text(
+                    last_continuable.text, clean_text
+                )
+                if stripped_hyphen and last_continuable.fragments:
+                    last_continuable.fragments[-1].char_end = min(
+                        last_continuable.fragments[-1].char_end, start_off
+                    )
                 span = SourceSpan(
-                    page_num=rpage.page_num,
+                    page_num=pnum,
                     page_label=rpage.page_label,
                     block_ids=list(blk.source_block_ids),
                     bbox=list(blk.bbox),
@@ -433,43 +603,55 @@ def build_segments_document(
                     reflow_block_id=blk.block_id,
                     margin_markers=list(blk.margin_markers),
                 )
-                active.text = merged_text
-                active.normalized_hash = segment_text_hash(merged_text)
-                active.prefix, active.suffix = _affix(merged_text)
-                active.margin_markers = list(dict.fromkeys([*active.margin_markers, *blk.margin_markers]))
-                active.fragments.append(span)
+                last_continuable.text = merged_text
+                last_continuable.normalized_hash = segment_text_hash(merged_text)
+                last_continuable.prefix, last_continuable.suffix = _affix(merged_text)
+                last_continuable.margin_markers = list(
+                    dict.fromkeys([*last_continuable.margin_markers, *blk.margin_markers])
+                )
+                last_continuable.text_source = _merge_text_source(
+                    last_continuable.text_source, page_src
+                )  # type: ignore[assignment]
+                last_continuable.ocr_low_confidence = last_continuable.ocr_low_confidence or page_low
+                last_continuable.fragments.append(span)
                 continue
 
             pref, suff = _affix(clean_text)
-            segments.append(
-                SegmentRecord(
-                    segment_id=f"seg_{uuid4().hex[:12]}",
-                    edition_id=edition_id,
-                    source_revision=revision,
-                    kind=blk.kind,
-                    level=blk.level,
-                    chapter_id=ch_id,
-                    chapter_title=ch_title,
-                    text=clean_text,
-                    normalized_hash=segment_text_hash(clean_text),
-                    prefix=pref,
-                    suffix=suff,
-                    margin_markers=list(blk.margin_markers),
-                    fragments=[
-                        SourceSpan(
-                            page_num=rpage.page_num,
-                            page_label=rpage.page_label,
-                            block_ids=list(blk.source_block_ids),
-                            bbox=list(blk.bbox),
-                            text=clean_text,
-                            char_start=0,
-                            char_end=len(clean_text),
-                            reflow_block_id=blk.block_id,
-                            margin_markers=list(blk.margin_markers),
-                        )
-                    ],
-                )
+            new_seg = SegmentRecord(
+                segment_id=f"seg_{uuid4().hex[:12]}",
+                edition_id=edition_id,
+                source_revision=revision,
+                kind=blk.kind,
+                level=blk.level,
+                chapter_id=ch_id,
+                chapter_title=ch_title,
+                text=clean_text,
+                normalized_hash=segment_text_hash(clean_text),
+                prefix=pref,
+                suffix=suff,
+                margin_markers=list(blk.margin_markers),
+                text_source=page_src,  # type: ignore[arg-type]
+                ocr_low_confidence=page_low,
+                page_role=rpage.page_role,
+                fragments=[
+                    SourceSpan(
+                        page_num=pnum,
+                        page_label=rpage.page_label,
+                        block_ids=list(blk.source_block_ids),
+                        bbox=list(blk.bbox),
+                        text=clean_text,
+                        char_start=0,
+                        char_end=len(clean_text),
+                        reflow_block_id=blk.block_id,
+                        margin_markers=list(blk.margin_markers),
+                    )
+                ],
             )
+            segments.append(new_seg)
+            if blk.kind in ("paragraph", "quote") and rpage.page_role == "body":
+                last_continuable = new_seg
+            else:
+                last_continuable = None
 
     migrations: list[SegmentMigration] = []
     if prev_doc is not None:

@@ -9,6 +9,7 @@ from pathlib import Path
 import pymupdf as fitz
 
 from app.ingest.reading_order import line_bands, reading_columns
+from app.ingest.toc_filter import is_scanner_junk_toc
 from app.schemas.bookpack import (
     BlockKind,
     BookManifest,
@@ -580,9 +581,15 @@ def extract_pdf_book(
         raw_toc = doc.get_toc(simple=False)
         toc_nodes = _build_toc_tree(raw_toc, page_count)
         toc_source = "pdf_outline"
+        if toc_nodes and is_scanner_junk_toc(TocDocument(doc_slot="primary", nodes=toc_nodes), page_count):
+            toc_nodes = []
+            raw_toc = []
         if not toc_nodes:
-            toc_nodes, _ = _build_heuristic_toc(pages, block_levels)
-            toc_source = "heuristic"
+            toc_nodes, structured_cnt = _build_heuristic_toc(pages, block_levels)
+            toc_source = "heuristic" if toc_nodes else "pdf_outline"
+            # 对无文字层纯扫描 PDF 不生成人工 `第 1 节 (p.1–15)` 合成切分，保持空目录由后续真实章节驱动
+            if not any(p.text.strip() for p in pages) and structured_cnt == 0:
+                toc_nodes = []
         elif len(raw_toc) <= 2 and page_count >= 15:
             heuristic_nodes, structured_cnt = _build_heuristic_toc(pages, block_levels)
             if structured_cnt >= 3:

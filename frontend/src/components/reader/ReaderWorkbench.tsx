@@ -1,5 +1,7 @@
 import {
   ArrowLeft,
+  Columns2,
+  Languages,
   Maximize2,
   NotebookPen,
   BookMarked,
@@ -24,6 +26,7 @@ import type { SearchHit } from "../../types/bookpack";
 import { useOcrProgress } from "./OcrProgress";
 import type { StudyHandle } from "./StudyTools";
 import { CitationConnector } from "./CitationConnector";
+import { EditionManagerModal } from "./EditionManagerModal";
 import { PdfPane } from "./PdfPane";
 import { QaSidebar } from "./QaSidebar";
 import { ReflowPane } from "./ReflowPane";
@@ -76,6 +79,10 @@ export function ReaderWorkbench() {
     theme,
     toggleTheme,
     manifest,
+    editions,
+    activeEditionId,
+    compareEditionId,
+    interleavedMode,
     panes,
     leftCollapsed,
     rightCollapsed,
@@ -88,7 +95,10 @@ export function ReaderWorkbench() {
     setRightWidth,
     setViewMode,
     setZoom,
+    setCompareEdition,
+    setInterleavedMode,
     jumpToPage,
+    jumpToEditionPage,
     closeBook,
   } = useReaderStore();
 
@@ -167,23 +177,59 @@ export function ReaderWorkbench() {
     captureZoom.current?.();
     setFit(step === 0);
     savePreference(fitKey, step === 0 ? "auto" : "manual");
-    if (step) setZoom("primary", scale + step);
+    setZoom("primary", step ? scale + step : 1.15);
   };
 
   const [pageInput, setPageInput] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
-  useOcrProgress(manifest?.primary_doc.textless_pages?.length ? manifest.book_id : null);
+  const [searchEditionId, setSearchEditionId] = useState<string>("primary");
+  const searchSeqRef = useRef(0);
+  const activeScanDoc =
+    activeEditionId === "primary"
+      ? manifest?.primary_doc
+      : manifest?.editions?.find((e) => e.edition_id === activeEditionId)?.doc;
+  useOcrProgress(
+    activeScanDoc &&
+      activeScanDoc.source_type !== "epub" &&
+      (!activeScanDoc.has_text_layer || !!activeScanDoc.textless_pages?.length)
+      ? manifest?.book_id ?? null
+      : null,
+    activeEditionId
+  );
   const [searchError, setSearchError] = useState("");
   const [searching, setSearching] = useState(false);
+  const [editionModalOpen, setEditionModalOpen] = useState(false);
+
+  useEffect(() => {
+    searchSeqRef.current += 1;
+    setSearchOpen(false);
+    setSearchHits([]);
+    setSearchError("");
+    setSearching(false);
+    setSearchEditionId(activeEditionId);
+  }, [manifest?.book_id, activeEditionId]);
 
   if (!manifest) return null;
 
-  const isEpub = manifest.primary_doc.source_type === "epub";
+  const activeEditionEntry =
+    activeEditionId !== "primary"
+      ? manifest.editions?.find((e) => e.edition_id === activeEditionId)
+      : undefined;
+  const activeDoc = activeEditionEntry?.doc ?? manifest.primary_doc;
+  const isEpub = activeDoc.source_type === "epub";
   const effectiveMode: "pdf" | "reflow" = isEpub ? "reflow" : renderMode;
-  const pageCount = manifest.primary_doc.page_count;
+  const pageCount = activeDoc.page_count;
   const curPage = panes.primary.currentPage;
+
+  const activeSummary = editions.find((e) => e.edition_id === activeEditionId);
+  const activeShort =
+    activeSummary?.short_label ?? (activeDoc.language.toLowerCase().startsWith("en") ? "EN" : "ZH");
+  const compareCandidates = editions.filter(
+    (e) => e.edition_id !== activeEditionId && (activeEditionId === "primary" || e.edition_id === "primary")
+  );
+  const compareSummary = compareCandidates.find((e) => e.edition_id === compareEditionId);
 
   const handlePageSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -197,17 +243,33 @@ export function ReaderWorkbench() {
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!searchQuery.trim()) return;
+    const reqBookId = manifest.book_id;
+    const reqEditionId = activeEditionId;
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     setSearchError("");
     try {
-      const hits = await api.searchBook(manifest.book_id, searchQuery.trim());
+      const hits = await api.searchBook(
+        reqBookId,
+        searchQuery.trim(),
+        reqEditionId !== "primary" ? reqEditionId : undefined
+      );
+      if (
+        searchSeqRef.current !== seq ||
+        useReaderStore.getState().activeBookId !== reqBookId ||
+        useReaderStore.getState().activeEditionId !== reqEditionId
+      ) {
+        return;
+      }
+      setSearchEditionId(reqEditionId);
       setSearchHits(hits);
       if (!hits.length) setSearchError("未命中。未识别的扫描页尚无可检索文字。");
     } catch {
+      if (searchSeqRef.current !== seq) return;
       setSearchHits([]);
       setSearchError("检索失败，请检查逐页文本。");
     } finally {
-      setSearching(false);
+      if (searchSeqRef.current === seq) setSearching(false);
     }
   };
 
@@ -366,7 +428,75 @@ export function ReaderWorkbench() {
 
         {/* 右侧工具 */}
         <div className="flex items-center gap-2">
-          {!isEpub && !!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
+          {effectiveMode === "reflow" && compareCandidates.length > 0 && compareEditionId ? (
+            <>
+              <button
+                type="button"
+                aria-label="整页双语对照"
+                aria-pressed={interleavedMode}
+                title={
+                  interleavedMode
+                    ? "关闭整页对照，恢复平时单语阅读"
+                    : `整页按段展开 ${compareSummary?.short_label ?? ""} 对照`
+                }
+                onClick={() => setInterleavedMode(!interleavedMode)}
+                className="inline-flex items-center gap-1 border px-2 py-1 rounded-sm cursor-pointer"
+                style={{
+                  borderColor: interleavedMode ? "var(--accent-gold)" : "transparent",
+                  backgroundColor: interleavedMode ? "var(--accent-gold-soft)" : undefined,
+                  color: interleavedMode ? "var(--accent-gold)" : "var(--text-secondary)",
+                }}
+              >
+                <Columns2 size={14} />
+                <span className="tool-name">
+                  <span className="tool-extra">整页</span>对照
+                </span>
+              </button>
+              {compareCandidates.length > 1 ? (
+                <select
+                  aria-label="切换对照版本"
+                  value={compareEditionId}
+                  onChange={(e) => setCompareEdition(e.target.value)}
+                  className="border px-1 py-0.5 rounded-[2px] text-[11px] font-index max-w-[66px]"
+                  style={{
+                    borderColor: "var(--border-hairline)",
+                    backgroundColor: "var(--bg-canvas)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {compareCandidates.map((cand) => (
+                    <option key={cand.edition_id} value={cand.edition_id}>
+                      {cand.short_label}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+            </>
+          ) : null}
+          <button
+            type="button"
+            aria-label="多语言版本管理"
+            title="管理或切换多语言平行版本（如英文原版、德文原典）"
+            onClick={() => setEditionModalOpen(true)}
+            className="inline-flex items-center gap-1 border px-2 py-1 rounded-sm cursor-pointer"
+            style={{
+              borderColor: editions.length > 1 ? "var(--border-hairline)" : "transparent",
+              backgroundColor: activeEditionId !== "primary" ? "var(--accent-gold-soft)" : undefined,
+              color: activeEditionId !== "primary" ? "var(--accent-gold)" : "var(--text-secondary)",
+            }}
+          >
+            <Languages size={14} />
+            <span className="tool-name font-index">
+              {editions.length > 1 ? (
+                `${activeShort}·${editions.length}版`
+              ) : (
+                <>
+                  <span className="tool-extra">多语</span>版本
+                </>
+              )}
+            </span>
+          </button>
+          {activeEditionId === "primary" && !isEpub && !!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
             title="本地识别、校订和页批注" onClick={() => {
               if (compact) setShowToc(false);
               setRightCollapsed(false);
@@ -494,9 +624,20 @@ export function ReaderWorkbench() {
                       type="button"
                       onClick={() => {
                         setSearchOpen(false);
-                        jumpToPage(hit.page_num, hit.bbox ?? null, "primary", hit.ocr && hit.phrase ? {
-                          phrase: hit.phrase, ocrRevision: hit.ocr.revision, quality: hit.ocr.quality, search: true,
-                        } : undefined);
+                        const cit =
+                          hit.ocr && hit.phrase
+                            ? {
+                                phrase: hit.phrase,
+                                ocrRevision: hit.ocr.revision,
+                                quality: hit.ocr.quality,
+                                search: true,
+                              }
+                            : undefined;
+                        if (searchEditionId !== activeEditionId) {
+                          void jumpToEditionPage(searchEditionId, hit.page_num, cit);
+                        } else {
+                          jumpToPage(hit.page_num, hit.bbox ?? null, "primary", cit);
+                        }
                       }}
                       className="w-full text-left p-2.5 text-xs hover:bg-[var(--bg-surface)] cursor-pointer space-y-1"
                     >
@@ -515,20 +656,36 @@ export function ReaderWorkbench() {
           ) : null}
           {effectiveMode === "reflow" ? (
             <ReflowPane
-              key={manifest.book_id}
+              key={`${manifest.book_id}:${activeEditionId}`}
               study={study}
               bookId={manifest.book_id}
               slot="primary"
+              editionId={activeEditionId}
               dockLeft={dockReflowLeft}
               onSwitchToPdf={(pg) => {
-                if (isEpub) return;
+                const st = useReaderStore.getState();
+                const curDoc =
+                  st.activeEditionId === "primary"
+                    ? st.manifest?.primary_doc
+                    : st.manifest?.editions?.find((e) => e.edition_id === st.activeEditionId)?.doc;
+                if (curDoc?.source_type === "epub") return;
                 switchRenderMode("pdf");
                 jumpToPage(pg);
               }}
             />
           ) : (
-            <PdfPane study={study} captureZoom={captureZoom} bookId={manifest.book_id} slot="primary" fit={fit}
-              onShowSidebar={() => { setShowToc(false); setFocus(false); }} onScale={setScale} tone={original ? "original" : theme} />
+            <PdfPane
+              key={`${manifest.book_id}:${activeEditionId}`}
+              study={study}
+              captureZoom={captureZoom}
+              bookId={manifest.book_id}
+              slot="primary"
+              editionId={activeEditionId}
+              fit={fit}
+              onShowSidebar={() => { setShowToc(false); setFocus(false); }}
+              onScale={setScale}
+              tone={original ? "original" : theme}
+            />
           )}
         </main>
 
@@ -544,6 +701,12 @@ export function ReaderWorkbench() {
           stacked={stacked}
         />
       </div>
+
+      <EditionManagerModal
+        open={editionModalOpen}
+        bookId={manifest.book_id}
+        onClose={() => setEditionModalOpen(false)}
+      />
     </div>
   );
 }

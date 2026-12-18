@@ -13,19 +13,27 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
+from app.citation_text import fold_text
+from app.ingest.segments import build_segments_document
 from app.pipelines.citation_index import CitationIndex
-from app.pipelines.ocr_book import RULES, description, mark_refs, reading_copy
+from app.pipelines.content_refresh import sync_edition_segments
+from app.pipelines.ocr_book import RULES, description, mark_refs, materialize_ocr_pages, reading_copy
 from app.pipelines.ocr_reading import ocr_citations, ocr_stream, selection_matches, transcript
 from app.pipelines.page_ocr import read_cached, source
 from app.pipelines.page_repair import RepairConflict, check_source
 from app.llm.router import resolve_provider
-from app.pipelines.context_assembler import AssembledContext, assemble_qa_context
+from app.pipelines.context_assembler import (
+    AssembledContext,
+    ParallelContextExcerpt,
+    assemble_qa_context,
+)
 from app.pipelines.reading_modes import mode_label, prompt_text
-from app.pipelines.verifier import verify_qa_citations
-from app.schemas.bookpack import HighlightItem, PagesDocument, StructureMap, StudyNote
-from app.schemas.qa import QaMessage, QaStreamRequest, QaThread, ToolTraceItem
+from app.pipelines.verifier import EditionVerificationContext, verify_qa_citations
+from app.schemas.alignment import SegmentGroupLink
+from app.schemas.bookpack import BookManifest, HighlightItem, PagesDocument, StructureMap, StudyNote
+from app.schemas.qa import QaMessage, QaStreamRequest, QaThread, SelectionContext, ToolTraceItem
 from app.storage.assets_readonly import ReadonlyAssetsGateway
-from app.storage.pack_store import PackStore, utc_now_iso
+from app.storage.pack_store import PackStore, default_short_label, utc_now_iso
 from app.storage.runtime_config import AiRuntimeConfig, RuntimeConfigStore
 
 router = APIRouter(prefix="/api/v1/books", tags=["qa"])
@@ -46,6 +54,7 @@ class CreateHighlightRequest(BaseModel):
     study: StudyNote | None = None
     ocr_revision: str | None = None
     doc_slot: str = "primary"
+    edition_id: str | None = None
     page_num: int
     text: str
     rects: list[list[float]] = []
@@ -90,6 +99,246 @@ def _build_harness_prompts(
         + transcript
     )
     return prompt_text(initial_prompt), prompt_text(turn_prompt)
+
+
+def _get_segments_ro(store: PackStore, book_id: str, edition_id: str, doc_info):
+    seg_doc, _, _ = sync_edition_segments(
+        store, book_id, edition_id, doc_info, persist=False, sync_ocr=True
+    )
+    return seg_doc
+
+
+def _build_parallel_excerpt(
+    store: PackStore,
+    book_id: str,
+    manifest: BookManifest,
+    *,
+    active_edition_id: str,
+    parallel_edition_id: str | None,
+    focus_page: int,
+    selection: SelectionContext | None,
+) -> ParallelContextExcerpt | None:
+    if not manifest.editions:
+        return None
+    target_ed = parallel_edition_id or ("primary" if active_edition_id != "primary" else None)
+    if not target_ed or target_ed == active_edition_id:
+        return None
+    pivot_id = manifest.alignment_pivot_id
+    if pivot_id not in (active_edition_id, target_ed):
+        return None
+
+    try:
+        _, src_res = store.resolve_edition(book_id, active_edition_id)
+        _, dst_res = store.resolve_edition(book_id, target_ed)
+    except (ValueError, FileNotFoundError):
+        return None
+
+    reverse = active_edition_id != pivot_id
+    aligned_entry = src_res.entry if reverse else dst_res.entry
+    if aligned_entry is None:
+        return None
+    alignment = store.get_edition_alignment(book_id, aligned_entry.edition_id)
+    if not alignment.segment_links:
+        return None
+
+    try:
+        src_segs = _get_segments_ro(store, book_id, src_res.edition_id, src_res.doc)
+        dst_segs = _get_segments_ro(store, book_id, dst_res.edition_id, dst_res.doc)
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+
+    src_by_id = {s.segment_id: s for s in src_segs.segments}
+    dst_by_id = {s.segment_id: s for s in dst_segs.segments}
+
+    chosen_src_ids: list[str] = []
+    if selection and selection.segment_id and selection.segment_id in src_by_id:
+        chosen_src_ids.append(selection.segment_id)
+    else:
+        page_segs = [
+            s for s in src_segs.segments
+            if s.kind != "footnote" and any(f.page_num == focus_page for f in s.fragments)
+        ]
+        sel_folded = fold_text(selection.selected_text).lower() if selection and selection.selected_text else ""
+        if sel_folded and len(sel_folded) >= 4:
+            for s in page_segs:
+                if sel_folded[:24] in fold_text(s.text).lower():
+                    chosen_src_ids.append(s.segment_id)
+                    break
+        if not chosen_src_ids:
+            chosen_src_ids = [s.segment_id for s in page_segs[:4]]
+
+    if not chosen_src_ids:
+        return None
+
+    link_by_src: dict[str, SegmentGroupLink] = {}
+    for lnk in alignment.segment_links:
+        keys = lnk.edition_segment_ids if reverse else lnk.pivot_segment_ids
+        for sid in keys:
+            prev = link_by_src.get(sid)
+            if prev is None or (lnk.locked and not prev.locked) or lnk.confidence > prev.confidence:
+                link_by_src[sid] = lnk
+
+    phys_to_printed: dict[int, str] = {}
+    if not reverse:
+        phys_to_printed = {phys: prt for prt, phys in alignment.page_label_map.items()}
+    else:
+        try:
+            dst_pages = store.get_pages(book_id, slot=dst_res.edition_id)
+            for pg in dst_pages.pages:
+                if pg.page_label and pg.page_label != str(pg.page_num):
+                    phys_to_printed[pg.page_num] = pg.page_label
+        except FileNotFoundError:
+            pass
+
+    target_texts: list[str] = []
+    used_targets = []
+    seen_target_ids: set[str] = set()
+    pages_set: set[int] = set()
+    labels_seen: list[str] = []
+    min_conf = 1.0
+    any_low = False
+    any_stale = False
+
+    pivot_segs_rev = src_segs.source_revision if not reverse else dst_segs.source_revision
+    target_segs_rev = dst_segs.source_revision if not reverse else src_segs.source_revision
+    revisions_match = (
+        (not alignment.pivot_revision or alignment.pivot_revision == pivot_segs_rev)
+        and (not alignment.target_revision or alignment.target_revision == target_segs_rev)
+    )
+
+    for sid in chosen_src_ids:
+        lnk = link_by_src.get(sid)
+        if lnk is None or lnk.stale:
+            continue
+        if not lnk.locked:
+            if not revisions_match or lnk.confidence < 0.60:
+                continue
+        dst_ids = lnk.pivot_segment_ids if reverse else lnk.edition_segment_ids
+        matched_any = False
+        for tid in dst_ids:
+            if tid in seen_target_ids:
+                continue
+            tr = dst_by_id.get(tid)
+            if tr is None:
+                continue
+            seen_target_ids.add(tid)
+            used_targets.append(tr)
+            target_texts.append(tr.text)
+            matched_any = True
+            for frag in tr.fragments:
+                pages_set.add(frag.page_num)
+                lbl = phys_to_printed.get(frag.page_num) or frag.page_label or str(frag.page_num)
+                if lbl not in labels_seen:
+                    labels_seen.append(lbl)
+        if matched_any:
+            min_conf = min(min_conf, lnk.confidence)
+            if lnk.confidence < 0.52:
+                any_low = True
+            if lnk.stale:
+                any_stale = True
+
+    if not target_texts:
+        return None
+
+    has_ocr = any(t.text_source != "native" for t in used_targets)
+    ocr_reviewed_only = has_ocr and all(
+        t.text_source == "ocr_reviewed" for t in used_targets if t.text_source != "native"
+    )
+    ocr_low = any(t.ocr_low_confidence for t in used_targets)
+
+    return ParallelContextExcerpt(
+        edition_id=dst_res.edition_id,
+        label=dst_res.label,
+        short_label=dst_res.short_label,
+        language=dst_res.doc.language,
+        text="\n\n".join(target_texts),
+        pages=sorted(pages_set),
+        page_labels=labels_seen,
+        confidence=min_conf,
+        low_confidence=any_low,
+        stale=any_stale,
+        has_ocr=has_ocr,
+        ocr_reviewed_only=ocr_reviewed_only,
+        ocr_low_confidence=ocr_low,
+    )
+
+
+def _build_edition_contexts(
+    store: PackStore,
+    book_id: str,
+    manifest: BookManifest,
+    *,
+    active_edition_id: str,
+    active_pages_doc: PagesDocument,
+) -> dict[str, EditionVerificationContext]:
+    if not manifest.editions and active_edition_id == "primary":
+        return {}
+    _, active_res = store.resolve_edition(book_id, active_edition_id)
+    eff_active_pages, active_ocr_sources = materialize_ocr_pages(
+        store.ocr_root(book_id, active_edition_id),
+        active_res.doc,
+        active_pages_doc,
+        include_low=True,
+    )
+    contexts: dict[str, EditionVerificationContext] = {
+        active_edition_id: EditionVerificationContext(
+            edition_id=active_edition_id,
+            short_label=(
+                default_short_label(manifest.primary_doc.language)
+                if active_edition_id == "primary"
+                else next(
+                    (ed.short_label for ed in manifest.editions if ed.edition_id == active_edition_id),
+                    active_edition_id,
+                )
+            ),
+            pages_doc=eff_active_pages,
+            page_label_map=(
+                store.get_edition_alignment(book_id, active_edition_id).page_label_map
+                if active_edition_id != "primary"
+                else {}
+            ),
+            ocr_sources=active_ocr_sources,
+        )
+    }
+    if active_edition_id != "primary":
+        try:
+            p_pages = store.get_pages(book_id, slot="primary")
+            p_pages_eff, p_ocr_sources = materialize_ocr_pages(
+                store.ocr_root(book_id, "primary"),
+                manifest.primary_doc,
+                p_pages,
+                include_low=True,
+            )
+            contexts["primary"] = EditionVerificationContext(
+                edition_id="primary",
+                short_label=default_short_label(manifest.primary_doc.language),
+                pages_doc=p_pages_eff,
+                ocr_sources=p_ocr_sources,
+            )
+        except (FileNotFoundError, ValueError, OSError):
+            pass
+    for ed in manifest.editions:
+        if ed.edition_id == active_edition_id:
+            continue
+        try:
+            ed_pages = store.get_pages(book_id, slot=ed.edition_id)
+            ed_pages_eff, ed_ocr_sources = materialize_ocr_pages(
+                store.ocr_root(book_id, ed.edition_id),
+                ed.doc,
+                ed_pages,
+                include_low=True,
+            )
+            ed_align = store.get_edition_alignment(book_id, ed.edition_id)
+            contexts[ed.edition_id] = EditionVerificationContext(
+                edition_id=ed.edition_id,
+                short_label=ed.short_label,
+                pages_doc=ed_pages_eff,
+                page_label_map=ed_align.page_label_map,
+                ocr_sources=ed_ocr_sources,
+            )
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+    return contexts
 
 
 @router.get("/{book_id}/threads", response_model=list[QaThread])
@@ -178,39 +427,58 @@ async def stream_qa(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     focus = req.selection.page_num if req.selection and req.selection.selected_text.strip() else req.page_num
-    doc = manifest.primary_doc
+    active_ed = (
+        req.selection.edition_id
+        if req.selection and req.selection.edition_id
+        else req.active_edition_id
+    ) or "primary"
+    try:
+        _, active_res = store.resolve_edition(book_id, active_ed)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    doc = active_res.doc
+    active_ed = active_res.edition_id
     if not 1 <= focus <= doc.page_count:
         raise HTTPException(422, "页码越界")
     scan = not doc.has_text_layer or focus in doc.textless_pages
     sources = {}
     scope = req.ocr_revision
-    if scan:
-        if not req.ocr_revision:
-            raise HTTPException(409, "本页没有可用的原文文本层，请在「本页 OCR」中识别并对照原图。")
-        if req.mode != "fast":
-            raise HTTPException(409, "OCR 伴读仅支持本页快速问答。")
+    ocr_root = store.ocr_root(book_id, active_ed)
+    if scan and not req.include_ocr:
         try:
-            await asyncio.to_thread(check_source, manifest)
+            await asyncio.to_thread(check_source, manifest, edition_id=active_ed)
         except (RepairConflict, OSError) as exc:
             raise HTTPException(409, "请先恢复导入时的 PDF 原件。") from exc
-        record = read_cached(store.pack_dir(book_id), doc.sha256, focus)
-        if not record or record.revision != req.ocr_revision:
+        record = read_cached(ocr_root, doc.sha256, focus)
+        if not req.ocr_revision:
+            if active_ed == "primary":
+                raise HTTPException(409, "本页没有可用的原文文本层，请在「本页 OCR」中识别并对照原图。")
+            if not record or record.quality == "low":
+                raise HTTPException(409, "该对照版本此页暂无可用文字层（或为低置信 OCR），请先识别或核对原图。")
+            scope = record.revision
+        elif not record or record.revision != req.ocr_revision:
             raise HTTPException(409, "本页识别结果已变化或不可用，请重新打开本书并核对。")
+        if req.mode != "fast":
+            raise HTTPException(409, "OCR 伴读仅支持本页快速问答。")
         if req.reviewed_only and not record.corrected:
             raise HTTPException(409, "本页尚未人工校订，请先核对原图。")
         if record.quality == "low":
             raise HTTPException(409, "本页 OCR 置信度低，请先对照原图人工校订。")
         sources[focus] = source(record)
         pages_doc = transcript(record, doc.page_count)
-        if req.selection and (req.selection.doc_slot != "primary" or
-                              req.selection.ocr_revision != record.revision or
-                              not selection_matches(pages_doc, req.selection.selected_text)):
+        if req.selection and (
+            (active_ed == "primary" and req.selection.doc_slot != "primary")
+            or (req.ocr_revision and req.selection.ocr_revision != record.revision)
+            or not selection_matches(pages_doc, req.selection.selected_text)
+        ):
             raise HTTPException(409, "选段与本页识别结果不一致，请重新划选。")
-    elif req.ocr_revision or (req.selection and req.selection.ocr_revision):
+    elif not req.include_ocr and (req.ocr_revision or (req.selection and req.selection.ocr_revision)):
         raise HTTPException(409, "本页使用原生文本，请重新划选。")
     if not scan or req.include_ocr:
         try:
-            pages_doc = store.get_pages(book_id, slot="primary")
+            pages_doc = store.get_pages(book_id, slot=active_ed)
         except (OSError, ValueError) as exc:
             raise HTTPException(409, "逐页文本不可用，请先修复") from exc
 
@@ -218,17 +486,27 @@ async def stream_qa(
         if req.mode != "fast":
             raise HTTPException(409, "包含 OCR 的问答使用快速伴读。")
         try:
-            await asyncio.to_thread(check_source, manifest)
+            await asyncio.to_thread(check_source, manifest, edition_id=active_ed)
             pages_doc, sources = await asyncio.to_thread(
-                reading_copy, store.pack_dir(book_id), doc, pages_doc, reviewed_only=req.reviewed_only
+                reading_copy, ocr_root, doc, pages_doc, reviewed_only=req.reviewed_only
             )
         except (RepairConflict, OSError) as exc:
             raise HTTPException(409, "请先恢复导入时的 PDF 原件。") from exc
         if not sources and req.reviewed_only:
             raise HTTPException(409, "本书还没有可用的人工校订页。")
-        if not sources or (scan and (focus not in sources or sources[focus].revision != scope)):
+        if not sources or (
+            scan
+            and (
+                focus not in sources
+                or (req.ocr_revision is not None and sources[focus].revision != req.ocr_revision)
+            )
+        ):
             raise HTTPException(409, "本书 OCR 结果不可用或已变化，请刷新后再试。")
-        signature = [(n, m.revision) for n, m in sorted(sources.items())]
+        signature = {
+            "edition": active_ed,
+            "sha": doc.sha256,
+            "pages": [(n, m.revision) for n, m in sorted(sources.items())],
+        }
         scope = "book:" + hashlib.sha256(json.dumps(signature).encode()).hexdigest()
 
     threads = store.get_threads(book_id)
@@ -256,6 +534,30 @@ async def stream_qa(
     structure_map = StructureMap(book_id=book_id) if isolated else store.get_structure_map(book_id)
     chapter_briefs = [] if isolated else store.get_chapter_briefs(book_id)
     glossary = [] if isolated else store.get_glossary(book_id)
+    parallel_excerpt = (
+        None
+        if (isolated or req.include_ocr)
+        else _build_parallel_excerpt(
+            store,
+            book_id,
+            manifest,
+            active_edition_id=active_ed,
+            parallel_edition_id=req.parallel_edition_id,
+            focus_page=focus,
+            selection=req.selection,
+        )
+    )
+    edition_contexts = (
+        {}
+        if (isolated or req.include_ocr)
+        else _build_edition_contexts(
+            store,
+            book_id,
+            manifest,
+            active_edition_id=active_ed,
+            active_pages_doc=pages_doc,
+        )
+    )
 
     assembled = assemble_qa_context(
         book_title=manifest.title,
@@ -270,6 +572,8 @@ async def stream_qa(
         reading_mode=req.reading_mode,
         assets=None if sources else ReadonlyAssetsGateway(settings),
         ocr_revision=scope, book_ocr=req.include_ocr,
+        active_edition_id=active_ed,
+        parallel_excerpt=parallel_excerpt,
     )
     label_source = "【OCR 转写】"
     if sources:
@@ -371,6 +675,10 @@ async def stream_qa(
                 # Prelude evidence is already in the sanitized context; its raw
                 # glossary may contain private term-bank metadata.
                 add_dirs = [pack_dir / "primary"] if cfg.allow_bookpack_tools else []
+                if cfg.allow_bookpack_tools and active_ed != "primary":
+                    ed_dir = store.edition_dir(book_id, active_ed)
+                    if ed_dir.exists():
+                        add_dirs.append(ed_dir)
                 initial_prompt, turn_prompt = _build_harness_prompts(
                     book_title=manifest.title,
                     pages_doc=pages_doc,
@@ -499,20 +807,51 @@ async def stream_qa(
 
         body = "".join(chunks).strip() or prefix.strip() or "待核实，当前没有收到可用的回答。"
         raw_answer = f"{label}\n\n{body}"
-        allowed_pages = (
+        allowed_scope = (
             None
             if (use_native_harness and cfg.allow_bookpack_tools)
-            else assembled.allowed_pages
+            else assembled.allowed_edition_pages
         )
         if scan and not req.include_ocr:
             verified_answer, citations = ocr_citations(raw_answer, pages_doc, focus)
+            if active_ed != "primary":
+                for ref in citations:
+                    if not ref.edition_id:
+                        ref.edition_id = active_ed
+                        ref.edition_short_label = active_res.short_label
+            allowed_pages_legacy: list[int] | None = sorted(assembled.allowed_pages)
+            citation_ed_pages = (
+                {active_ed: allowed_pages_legacy} if active_ed != "primary" else None
+            )
         else:
             verified_answer, citations = verify_qa_citations(
-                raw_answer, pages_doc, allowed_pages=allowed_pages
+                raw_answer,
+                pages_doc,
+                allowed_pages=allowed_scope,
+                edition_contexts=edition_contexts or None,
+                primary_edition_id=active_ed,
             )
+            if allowed_scope is None:
+                allowed_pages_legacy = None
+                citation_ed_pages = None
+            else:
+                allowed_pages_legacy = sorted(
+                    {pg for ed, pg in allowed_scope if ed == active_ed}
+                )
+                grouped: dict[str, list[int]] = {}
+                for ed, pg in sorted(allowed_scope):
+                    grouped.setdefault(ed, []).append(pg)
+                citation_ed_pages = (
+                    grouped if (active_ed != "primary" or len(grouped) > 1 or edition_contexts) else None
+                )
 
         if sources:
-            mark_refs(citations, assembled.manifest.ocr_sources)
+            mark_refs(citations, assembled.manifest.ocr_sources, active_edition_id=active_ed)
+        if active_ed != "primary":
+            for ref in citations:
+                if (ref.edition_id is None or ref.edition_id == active_ed) and not ref.edition_short_label:
+                    ref.edition_id = active_ed
+                    ref.edition_short_label = active_res.short_label
         now = utc_now_iso()
         user_msg = QaMessage(
             ocr_revision=scope,
@@ -530,7 +869,8 @@ async def stream_qa(
             created_at=now,
             context_manifest=assembled.manifest,
             citations=citations,
-            citation_pages=sorted(allowed_pages) if allowed_pages is not None else None,
+            citation_pages=allowed_pages_legacy,
+            citation_edition_pages=citation_ed_pages,
             provider=llm.provider_name,
             model=llm.model,
             effort=effective_effort,
@@ -584,11 +924,29 @@ def add_highlight(
         store.get_manifest(book_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    resolved_edition_id: str | None = None
+    doc_slot = req.doc_slot if req.doc_slot in ("primary", "companion") else "primary"
+    req_ed = (req.edition_id or "").strip()
+    if req_ed and req_ed != "primary":
+        try:
+            _, resolved_ed = store.resolve_edition(book_id, req_ed)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        resolved_edition_id = resolved_ed.edition_id
+        if resolved_edition_id == "companion":
+            doc_slot = "companion"
+    elif doc_slot == "companion":
+        resolved_edition_id = "companion"
+
     item = HighlightItem(
         study=req.study,
         ocr_revision=req.ocr_revision,
         highlight_id=f"hl-{uuid.uuid4().hex[:10]}",
-        doc_slot=req.doc_slot if req.doc_slot in ("primary", "companion") else "primary",  # type: ignore[arg-type]
+        doc_slot=doc_slot,  # type: ignore[arg-type]
+        edition_id=resolved_edition_id,
         page_num=req.page_num,
         text=req.text.strip(),
         rects=req.rects,

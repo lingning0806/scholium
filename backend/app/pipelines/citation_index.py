@@ -7,14 +7,14 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from app.pipelines.ocr_book import mark_prelude, mark_refs, reading_copy
+from app.pipelines.ocr_book import mark_prelude, mark_refs, materialize_ocr_pages, reading_copy
 from app.pipelines.ocr_reading import ocr_citations, transcript
 from app.pipelines.page_ocr import read_cached
-from app.pipelines.verifier import reverify_entry, verify_qa_citations
+from app.pipelines.verifier import EditionVerificationContext, reverify_entry, verify_qa_citations
 from app.schemas.bookpack import EvidenceTier, PagesDocument
 from app.schemas.prelude import PreludeBundle
 from app.schemas.qa import CitationRef, QaMessage, QaThread
-from app.storage.pack_store import PackStore, atomic_write_json
+from app.storage.pack_store import PackStore, atomic_write_json, default_short_label, is_placeholder
 
 VERSION = 2
 
@@ -47,22 +47,143 @@ def _scope(message: QaMessage) -> set[int]:
     return allowed
 
 
-def _answer_refs(message: QaMessage, pages: PagesDocument) -> list[CitationRef]:
-    allowed = _scope(message)
-    _, refs = verify_qa_citations(message.content, pages, allowed)
+def _answer_refs(
+    message: QaMessage,
+    pages: PagesDocument,
+    store: PackStore | None = None,
+    book_id: str | None = None,
+) -> list[CitationRef]:
+    ctx = message.context_manifest
+    active_ed = (ctx.active_edition_id if ctx and ctx.active_edition_id else None) or "primary"
+    has_edition_meta = bool(
+        message.citation_edition_pages
+        or active_ed != "primary"
+        or (ctx and ctx.parallel_edition_id)
+        or any(c.edition_id for c in message.citations)
+    )
+    edition_contexts: dict[str, EditionVerificationContext] | None = None
+    active_pages = pages
+    allowed: set[int] | set[tuple[str, int]] = _scope(message)
+
+    if has_edition_meta and store is not None and book_id is not None:
+        try:
+            manifest = store.get_manifest(book_id)
+            edition_contexts = {}
+            p_pages_eff, p_ocr_sources = materialize_ocr_pages(
+                store.ocr_root(book_id, "primary"),
+                manifest.primary_doc,
+                pages,
+                include_low=True,
+            )
+            edition_contexts["primary"] = EditionVerificationContext(
+                edition_id="primary",
+                short_label=default_short_label(manifest.primary_doc.language),
+                pages_doc=p_pages_eff,
+                ocr_sources=p_ocr_sources,
+            )
+            for ed in manifest.editions:
+                try:
+                    ed_pages = store.get_pages(book_id, slot=ed.edition_id)
+                    ed_pages_eff, ed_ocr_sources = materialize_ocr_pages(
+                        store.ocr_root(book_id, ed.edition_id),
+                        ed.doc,
+                        ed_pages,
+                        include_low=True,
+                    )
+                    ed_align = store.get_edition_alignment(book_id, ed.edition_id)
+                    edition_contexts[ed.edition_id] = EditionVerificationContext(
+                        edition_id=ed.edition_id,
+                        short_label=ed.short_label,
+                        pages_doc=ed_pages_eff,
+                        page_label_map=ed_align.page_label_map,
+                        ocr_sources=ed_ocr_sources,
+                    )
+                except (OSError, ValueError):
+                    continue
+            if active_ed != "primary" and active_ed in edition_contexts:
+                active_pages = edition_contexts[active_ed].pages_doc
+            if message.citation_edition_pages is not None:
+                allowed = {
+                    (ed_id, pg)
+                    for ed_id, pg_list in message.citation_edition_pages.items()
+                    for pg in pg_list
+                }
+            else:
+                legacy_scope = {(active_ed, pg) for pg in _scope(message)}
+                for c in message.citations:
+                    if c.verified:
+                        ed_id = c.edition_id or active_ed
+                        legacy_scope.add((ed_id, c.page_num))
+                        if c.segments:
+                            legacy_scope.add((ed_id, c.page_num + 1))
+                allowed = legacy_scope
+        except (OSError, ValueError):
+            edition_contexts = None
+
+    _, refs = verify_qa_citations(
+        message.content,
+        active_pages,
+        allowed,
+        edition_contexts=edition_contexts,
+        primary_edition_id=active_ed,
+    )
     # A previous client may have saved a footer citation without an inline
     # anchor. A snippet alone is not evidence of a direct quotation.
-    anchored = {(c.page_num, c.requested_quote) for c in refs}
-    inline_pages = {c.page_num for c in refs}
+    anchored = {(c.edition_id or active_ed, c.page_num, c.requested_quote) for c in refs}
+    inline_pages = {(c.edition_id or active_ed, c.page_num) for c in refs}
     for old in message.citations:
+        old_ed = old.edition_id or active_ed
         quote = old.requested_quote or old.phrase
-        if (old.page_num, quote) in anchored or (not quote and old.page_num in inline_pages):
+        if (old_ed, old.page_num, quote) in anchored or (not quote and (old_ed, old.page_num) in inline_pages):
             continue
-        anchored.add((old.page_num, quote))
-        anchor = f"[[p:{old.page_num}]]"
-        _, extra = verify_qa_citations(f"「{quote}」{anchor}" if quote else anchor, pages, allowed)
+        anchored.add((old_ed, old.page_num, quote))
+        if old.edition_short_label:
+            lbl = old.printed_page_label or str(old.page_num)
+            anchor = f"[[ed:{old.edition_short_label}:{lbl}]]"
+        else:
+            anchor = f"[[p:{old.page_num}]]"
+        _, extra = verify_qa_citations(
+            f"「{quote}」{anchor}" if quote else anchor,
+            active_pages,
+            allowed,
+            edition_contexts=edition_contexts,
+            primary_edition_id=active_ed,
+        )
         refs.extend(extra)
     return refs
+
+
+def _infer_active_edition(msg: QaMessage) -> str:
+    ctx = msg.context_manifest
+    if ctx and ctx.active_edition_id:
+        return ctx.active_edition_id
+    if msg.citation_edition_pages:
+        non_primary = [k for k in msg.citation_edition_pages if k and k != "primary"]
+        if len(non_primary) == 1 and "primary" not in msg.citation_edition_pages:
+            return non_primary[0]
+    cited_eds = {c.edition_id for c in msg.citations if c.edition_id}
+    if len(cited_eds) == 1:
+        only = next(iter(cited_eds))
+        if only:
+            return only
+    return "primary"
+
+
+def _uses_edition_cache_bypass(msg: QaMessage, active_ed: str) -> bool:
+    ctx = msg.context_manifest
+    if active_ed != "primary":
+        return True
+    if ctx and ctx.parallel_edition_id:
+        return True
+    if msg.citation_edition_pages and any(k != "primary" for k in msg.citation_edition_pages):
+        return True
+    if "[[ed:" in msg.content:
+        return True
+    return any(
+        r.tier in (EvidenceTier.OCR, EvidenceTier.REVIEWED)
+        or (r.edition_id is not None and r.edition_id != "primary")
+        for r in msg.citations
+    )
 
 
 class CitationIndex:
@@ -83,6 +204,8 @@ class CitationIndex:
         path = self.root / "workspace" / f"{kind}_locations.json"
         if not self.force:
             try:
+                if not path.is_file() or is_placeholder(path.stat()):
+                    return _Cache(version=VERSION, source=self.source)
                 cache = _Cache.model_validate_json(path.read_bytes())
                 if cache.version == VERSION and cache.source == self.source:
                     return cache
@@ -163,41 +286,87 @@ class CitationIndex:
         current = {}
         # OCR sidecars change independently of pages.json. Read once per page
         # per request, outside the disposable native-text location cache.
-        scans: dict[int, tuple[str, PagesDocument] | None] = {}
-        doc = None
+        scans: dict[tuple[str, int], tuple[str, PagesDocument, str] | None] = {}
+        manifest_obj = None
         for thread in threads:
             for msg in thread.messages:
                 if msg.role != "assistant":
                     continue
                 ctx = msg.context_manifest
+                active_ed = _infer_active_edition(msg)
                 if ctx and ctx.book_ocr:
-                    if doc is None:
-                        doc = self.store.get_manifest(self.book_id).primary_doc
-                    pages, _ = reading_copy(self.root, doc, self.pages, ctx.ocr_sources)
-                    _, msg.citations = verify_qa_citations(msg.content, pages, _scope(msg))
-                    mark_refs(msg.citations, ctx.ocr_sources)
+                    try:
+                        _, resolved = self.store.resolve_edition(self.book_id, active_ed)
+                        ed_pages = (
+                            self.pages
+                            if active_ed == "primary"
+                            else self.store.get_pages(self.book_id, slot=resolved.edition_id)
+                        )
+                        ed_ocr_root = self.store.ocr_root(self.book_id, resolved.edition_id)
+                        pages, _ = reading_copy(ed_ocr_root, resolved.doc, ed_pages, ctx.ocr_sources)
+                        _, msg.citations = verify_qa_citations(
+                            msg.content,
+                            pages,
+                            _scope(msg),
+                            primary_edition_id=resolved.edition_id,
+                        )
+                        mark_refs(msg.citations, ctx.ocr_sources, active_edition_id=resolved.edition_id)
+                        if resolved.edition_id != "primary":
+                            for ref in msg.citations:
+                                if not ref.edition_id:
+                                    ref.edition_id = resolved.edition_id
+                                if ref.edition_id == resolved.edition_id and not ref.edition_short_label:
+                                    ref.edition_short_label = resolved.short_label
+                    except (OSError, ValueError):
+                        msg.citations = [
+                            ref.model_copy(update={
+                                "verified": False,
+                                "phrase": None,
+                                "bbox": None,
+                                "segments": None,
+                                "snippet": "",
+                                "tier": EvidenceTier.MODEL_INFERENCE,
+                            })
+                            for ref in msg.citations
+                        ]
                     continue
                 if ctx and ctx.ocr_revision:
                     page = ctx.focus_page
-                    if page not in scans:
-                        if doc is None:
-                            doc = self.store.get_manifest(self.book_id).primary_doc
-                        record = read_cached(self.root, doc.sha256, page)
-                        scans[page] = (record.revision, transcript(record, doc.page_count)) if record else None
-                    scan = scans[page]
+                    scan_key = (active_ed, page)
+                    if scan_key not in scans:
+                        try:
+                            _, resolved = self.store.resolve_edition(self.book_id, active_ed)
+                            ocr_root = self.store.ocr_root(self.book_id, resolved.edition_id)
+                            record = read_cached(ocr_root, resolved.doc.sha256, page)
+                            scans[scan_key] = (
+                                (record.revision, transcript(record, resolved.doc.page_count), resolved.short_label)
+                                if record
+                                else None
+                            )
+                        except (OSError, ValueError):
+                            scans[scan_key] = None
+                    scan = scans[scan_key]
                     if scan and scan[0] == ctx.ocr_revision:
                         _, msg.citations = ocr_citations(msg.content, scan[1], page)
-                        mark_refs(msg.citations, ctx.ocr_sources)
+                        mark_refs(msg.citations, ctx.ocr_sources, active_edition_id=active_ed)
+                        if active_ed != "primary":
+                            for ref in msg.citations:
+                                if not ref.edition_id:
+                                    ref.edition_id = active_ed
+                                if ref.edition_id == active_ed and not ref.edition_short_label:
+                                    ref.edition_short_label = scan[2]
                     else:
                         msg.citations = [ref.model_copy(update={
                             "verified": False, "phrase": None, "bbox": None, "snippet": "",
                         }) for ref in msg.citations]
                     continue
+                bypass_cache = _uses_edition_cache_bypass(msg, active_ed)
                 key = sha256(msg.model_dump_json().encode()).hexdigest()
-                refs = cache.answers.get(key)
+                refs = None if bypass_cache else cache.answers.get(key)
                 if refs is None:
-                    refs = _answer_refs(msg, self.pages)
-                current[key] = refs
+                    refs = _answer_refs(msg, self.pages, store=self.store, book_id=self.book_id)
+                if not bypass_cache:
+                    current[key] = refs
                 msg.citations = refs
         if current != cache.answers or self.force:
             cache.answers = current

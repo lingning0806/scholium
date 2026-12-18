@@ -61,7 +61,7 @@ type InlineNotePopoverProps =
 
 export function InlineNotePopover(props: InlineNotePopoverProps) {
   const { bookId, anchor, pageLabel, onClose, onDirtyChange } = props;
-  const { refreshHighlights } = useReaderStore();
+  const { activeEditionId, refreshHighlights } = useReaderStore();
 
   const isCreate = props.mode === "create";
   const inspectHl = props.mode === "inspect" ? props.highlight : null;
@@ -165,6 +165,9 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
       const resolvedKind: StudyNote["kind"] = kind ?? (cleaned ? "解释" : "摘录");
       await api.addHighlight(bookId, {
         doc_slot: props.selection.doc_slot,
+        edition_id:
+          props.selection.edition_id ??
+          (activeEditionId !== "primary" ? activeEditionId : undefined),
         page_num: props.selection.page_num,
         text: props.selection.selected_text,
         rects: props.selection.rects,

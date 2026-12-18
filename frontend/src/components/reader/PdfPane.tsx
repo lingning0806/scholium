@@ -18,7 +18,7 @@ import { usePageOcr } from "./usePageOcr";
 import { citationRects } from "./citationRects";
 import { api } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
-import type { DocSlot, HighlightItem, SelectionContext } from "../../types/bookpack";
+import { highlightEditionId, type DocSlot, type HighlightItem, type SelectionContext } from "../../types/bookpack";
 
 GlobalWorkerOptions.workerSrc = pdfWorker;
 
@@ -51,6 +51,7 @@ interface HighlightToastState {
 
 interface PdfPageCanvasProps {
   scanBook: string | null;
+  editionId: string;
   pdfDoc: PDFDocumentProxy;
   pageNum: number;
   zoom: number;
@@ -76,6 +77,7 @@ const AUTO_PAPER_WIDTH = 800;
 const noHighlights: HighlightItem[] = [];
 const PdfPageCanvas = memo(function PdfPageCanvas({
   scanBook,
+  editionId,
   pdfDoc,
   pageNum,
   zoom: manualZoom,
@@ -94,7 +96,7 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
   onTextSelected,
   onInspectHighlight,
 }: PdfPageCanvasProps) {
-  const { record } = usePageOcr(isVisibleWindow ? scanBook : null, pageNum);
+  const { record } = usePageOcr(isVisibleWindow ? scanBook : null, pageNum, editionId);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
@@ -274,6 +276,7 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
       },
       selection: {
         doc_slot: "primary",
+        edition_id: editionId !== "primary" ? editionId : undefined,
         page_num: pageNum,
         selected_text: txt,
         ocr_revision: scanBook ? record?.revision : undefined,
@@ -439,6 +442,7 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
 export function PdfPane({
   bookId,
   slot = "primary",
+  editionId = "primary",
   fit, tone, onScale, captureZoom, onShowSidebar, study,
 }: {
   study: { current: StudyHandle | null };
@@ -449,6 +453,7 @@ export function PdfPane({
   onScale: (zoom: number) => void;
   bookId: string;
   slot?: DocSlot;
+  editionId?: string;
 }) {
   const {
     manifest,
@@ -467,7 +472,13 @@ export function PdfPane({
   } = useReaderStore();
 
   const paneState = panes[slot] ?? panes.primary;
-  const pageCount = manifest?.primary_doc.page_count ?? 1;
+  const activeDoc =
+    editionId !== "primary"
+      ? manifest?.editions?.find((e) => e.edition_id === editionId)?.doc
+      : slot === "primary"
+        ? manifest?.primary_doc
+        : manifest?.companion_doc;
+  const pageCount = activeDoc?.page_count ?? 1;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
@@ -589,8 +600,8 @@ export function PdfPane({
     setLoadError(null);
     // A large scan can occupy hundreds of MiB before decoding. Let PDF.js
     // request the ranges it needs instead of streaming the entire file.
-    const ranged = pageCount >= 100 && !!manifest?.primary_doc.textless_pages?.length;
-    const url = api.pdfUrl(bookId, slot);
+    const ranged = pageCount >= 100 && !!activeDoc?.textless_pages?.length;
+    const url = api.pdfUrl(bookId, slot, editionId !== "primary" ? editionId : undefined);
     const pdfjsBase = new URL("pdfjs/", document.baseURI).href;
     const pdfjsAssets = {
       wasmUrl: `${pdfjsBase}wasm/`,
@@ -602,7 +613,7 @@ export function PdfPane({
     const controller = new AbortController();
     let task: ReturnType<typeof getDocument> | undefined;
     async function load() {
-      const size = manifest?.primary_doc.file_size_bytes ?? 0;
+      const size = activeDoc?.file_size_bytes ?? 0;
       // A quick return to the shelf can cancel PDF.js's network reader twice
       // while it waits for headers. Own the cancellable fetch for small books.
       if (!ranged && slot === "primary" && size > 0 && size <= 16 * 1024 * 1024) {
@@ -647,7 +658,7 @@ export function PdfPane({
         if (error?.name !== "AbortError") console.warn("PDF cleanup failed", error);
       });
     };
-  }, [bookId, slot, pageCount, manifest?.primary_doc.textless_pages?.length, manifest?.primary_doc.file_size_bytes]);
+  }, [bookId, slot, editionId, pageCount, activeDoc?.textless_pages?.length, activeDoc?.file_size_bytes]);
 
   const jump = pendingJump?.docSlot === slot ? pendingJump : null;
   const openingJump = useRef(jump);
@@ -758,20 +769,25 @@ export function PdfPane({
     [pageCount]
   );
 
-  const scanned = useMemo(() => new Set(manifest?.primary_doc.textless_pages), [manifest]);
+  const scanned = useMemo(() => new Set(activeDoc?.textless_pages), [activeDoc]);
   const highlightsByPage = useMemo(() => {
     const map: Record<number, HighlightItem[]> = {};
+    const targetEdition = editionId !== "primary" ? editionId : slot;
     for (const h of highlights) {
-      if (h.doc_slot === slot) {
+      if (highlightEditionId(h) === targetEdition) {
         (map[h.page_num] ??= []).push(h);
       }
     }
     return map;
-  }, [highlights, slot]);
+  }, [highlights, slot, editionId]);
 
   const handleAskSelection = () => {
     if (!popover) return;
-    setActiveSelection({ ...popover.selection, doc_slot: slot });
+    setActiveSelection({
+      ...popover.selection,
+      doc_slot: slot,
+      edition_id: editionId !== "primary" ? editionId : undefined,
+    });
     onShowSidebar?.();
     setRightCollapsed(false);
     setActiveRightTab("qa");
@@ -784,6 +800,7 @@ export function PdfPane({
     const savedAnchor = popover.anchorRect;
     const created = await api.addHighlight(bookId, {
       doc_slot: slot,
+      edition_id: editionId !== "primary" ? editionId : undefined,
       page_num: popover.selection.page_num,
       text: popover.selection.selected_text,
       ocr_revision: popover.selection.ocr_revision,
@@ -806,7 +823,10 @@ export function PdfPane({
     setHighlightToast(null);
     setInlineNote({
       mode: "create",
-      selection: popover.selection,
+      selection: {
+        ...popover.selection,
+        edition_id: editionId !== "primary" ? editionId : undefined,
+      },
       anchor: anchorNotePopover(new DOMRect(r.left, r.top, r.width, r.height)),
     });
     setPopover(null);
@@ -815,7 +835,10 @@ export function PdfPane({
 
   const studySelection = (section:"选段翻译"|"记录想法") => {
     if (!popover) return;
-    study.current?.(section, popover.selection);
+    study.current?.(section, {
+      ...popover.selection,
+      edition_id: editionId !== "primary" ? editionId : undefined,
+    });
     setPopover(null);
     window.getSelection()?.removeAllRanges();
   };
@@ -943,7 +966,12 @@ export function PdfPane({
           <PdfPageCanvas
             key={pg}
             pdfDoc={pdfDoc}
-            scanBook={slot === "primary" && (manifest?.primary_doc.has_text_layer === false || scanned.has(pg)) ? bookId : null}
+            editionId={editionId}
+            scanBook={
+              slot === "primary" && (activeDoc?.has_text_layer === false || scanned.has(pg))
+                ? bookId
+                : null
+            }
             pageNum={pg}
             zoom={paneState.zoom}
             isVisibleWindow={Math.abs(pg - visibleAnchor) <= (scanned.has(pg) ? 1 : 2) || (!!phrase && start === pg) || (!!segments && start + 1 === pg)}

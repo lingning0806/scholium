@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from rank_bm25 import BM25Okapi
@@ -43,11 +43,29 @@ def _truncate_to_tokens(text: str, max_tokens: int) -> str:
 
 
 @dataclass
+class ParallelContextExcerpt:
+    edition_id: str
+    label: str
+    short_label: str
+    language: str
+    text: str
+    pages: list[int] = field(default_factory=list)
+    page_labels: list[str] = field(default_factory=list)
+    confidence: float = 1.0
+    low_confidence: bool = False
+    stale: bool = False
+    has_ocr: bool = False
+    ocr_reviewed_only: bool = False
+    ocr_low_confidence: bool = False
+
+
+@dataclass
 class AssembledContext:
     system_prompt: str
     messages: list[dict[str, str]]
     manifest: ContextManifest
     allowed_pages: set[int]
+    allowed_edition_pages: set[tuple[str, int]] = field(default_factory=set)
 
 
 def assemble_qa_context(
@@ -65,6 +83,8 @@ def assemble_qa_context(
     reading_mode: ReadingChoice = "auto",
     ocr_revision: str | None = None,
     book_ocr: bool = False,
+    active_edition_id: str = "primary",
+    parallel_excerpt: ParallelContextExcerpt | None = None,
 ) -> AssembledContext:
     """按 L0–L5 硬预算拼装全书语境，绝不灌入万字导读全文。"""
     # Never replay OCR selections into native turns, other pages or new scans.
@@ -108,6 +128,7 @@ def assemble_qa_context(
             layers.append(f"L5 本页同版对话 {len(history_msgs)} 条")
         manifest = ContextManifest(
             ocr_revision=ocr_revision, budget_tokens=budget_tokens, focus_page=safe_page_num,
+            active_edition_id=active_edition_id,
             estimated_input_tokens=estimate_tokens(system_prompt) + sum(
                 estimate_tokens(m["content"]) for m in messages
             ),
@@ -115,7 +136,13 @@ def assemble_qa_context(
             has_selection=bool(selected_text), history_turns=len(history_msgs) // 2,
             layers_summary=layers,
         )
-        return AssembledContext(system_prompt, messages, manifest, allowed_pages)
+        return AssembledContext(
+            system_prompt,
+            messages,
+            manifest,
+            allowed_pages,
+            {(active_edition_id, pg) for pg in allowed_pages},
+        )
 
     # === L0 焦点层（≤ 950 tokens）：划选句 + 所在页上下段（含跨页衔接） ===
     l0_parts: list[str] = []
@@ -243,11 +270,12 @@ def assemble_qa_context(
             )
             l35_counts.append("原典 1 条")
 
-    l35_text = _truncate_to_tokens("\n\n".join(l35_parts), 850) if l35_parts else ""
+    l35_budget = 650 if parallel_excerpt is not None else 850
+    l35_text = _truncate_to_tokens("\n\n".join(l35_parts), l35_budget) if l35_parts else ""
     if l35_counts:
         layers_summary.append(f"L3.5 本地工具书实查（{' · '.join(l35_counts)}）")
 
-    # === L4 跨章 BM25 召回（≤ 1,500 tokens） ===
+    # === L4 跨章 BM25 召回（默认 ≤ 1,500 tokens；有并行版本时收紧至 ≤ 1,000 tokens） ===
     query_for_bm25 = f"{question} {selection.selected_text if selection else ''}".strip()
     recalled_items = _bm25_recall_other_pages(
         pages_doc=pages_doc,
@@ -261,9 +289,59 @@ def assemble_qa_context(
         recalled_pages.append(pg)
         allowed_pages.add(pg)
         l4_parts.append(f"[PAGE {pg}] 跨章关联段落：\n{blk_txt}")
-    l4_text = _truncate_to_tokens("\n\n".join(l4_parts), 1500) if l4_parts else ""
+    l4_budget = 1000 if parallel_excerpt is not None else 1500
+    l4_text = _truncate_to_tokens("\n\n".join(l4_parts), l4_budget) if l4_parts else ""
     if recalled_pages:
         layers_summary.append(f"L4 跨章 BM25 召回（p.{', p.'.join(map(str, recalled_pages))}）")
+
+    allowed_edition_pages: set[tuple[str, int]] = {
+        (active_edition_id, pg) for pg in allowed_pages
+    }
+    l05_text = ""
+    parallel_low_conf = False
+    parallel_rules = ""
+    if parallel_excerpt is not None and parallel_excerpt.text.strip():
+        parallel_low_conf = bool(parallel_excerpt.low_confidence or parallel_excerpt.stale)
+        for p_pg in parallel_excerpt.pages:
+            if p_pg >= 1:
+                allowed_edition_pages.add((parallel_excerpt.edition_id, p_pg))
+        header_pages = ", ".join(parallel_excerpt.page_labels or [str(p) for p in parallel_excerpt.pages])
+        ocr_line = ""
+        if parallel_excerpt.has_ocr:
+            if parallel_excerpt.ocr_reviewed_only:
+                ocr_line = "【人工校订】以下对应段落来自人工校订后的 OCR 转写。\n"
+            else:
+                ocr_line = (
+                    "【OCR 转写】以下对应段落来自机器 OCR 转写（未与原图逐字核对），"
+                    "不得标为原书实证；关键字形、否定、数字或术语须提示回看该版本原图。\n"
+                )
+        warn_line = (
+            "【低置信度对齐提示】以下对应段落自动对齐置信度较低或已过期，仅作参考线索，不可当作严格对应原文断言。\n"
+            if parallel_low_conf
+            else ""
+        )
+        raw_l05 = (
+            f"{ocr_line}{warn_line}[{parallel_excerpt.short_label} p.{header_pages or '?'}] "
+            f"{parallel_excerpt.label}（{parallel_excerpt.language}）：\n{parallel_excerpt.text.strip()}"
+        )
+        l05_text = _truncate_to_tokens(raw_l05, 1200)
+        ocr_rule_suffix = (
+            "该并行版本此段为 OCR 转写来源，引用时须以【人工校订】或【OCR 转写】标注并提示核对原图，不得标为原书实证。"
+            if parallel_excerpt.has_ocr
+            else ""
+        )
+        parallel_rules = (
+            f"\n- 引用并行对照版本（{parallel_excerpt.label}）原文时，请用「原文短语」[{parallel_excerpt.short_label} p.N] 标注该版本页码，"
+            "切勿与当前主读版本 [[p:N]] 混用。"
+            + ocr_rule_suffix
+        )
+        layers_summary.append(
+            f"L0.5 并行版本对照（{parallel_excerpt.short_label}"
+            + (f" p.{header_pages}" if header_pages else "")
+            + (" · 人工校订" if parallel_excerpt.ocr_reviewed_only else (" · OCR 转写" if parallel_excerpt.has_ocr else ""))
+            + (" · 低置信/参考" if parallel_low_conf else "")
+            + "）"
+        )
 
     history_msgs = _recent_messages(history)
     if history_msgs:
@@ -276,7 +354,8 @@ def assemble_qa_context(
     system_prompt = (
         f"你是《{book_title}》的中文学术伴读助手。\n"
         "下列导读与术语仅作线索，页码及直接引语以给出的正文为准。"
-        "跨页原文仅标起始页，须同时读到下一页。\n"
+        "跨页原文仅标起始页，须同时读到下一页。"
+        f"{parallel_rules}\n"
         f"=== L1 全书压缩骨架 ===\n{l1_text}\n\n"
         + (f"=== L2 当前章微导读 ===\n{l2_text}\n\n" if l2_text else "")
         + (f"=== L3 命中本书术语 ===\n{l3_text}\n\n" if l3_text else "")
@@ -286,6 +365,7 @@ def assemble_qa_context(
 
     user_turn = (
         f"=== L0 焦点阅读语境 ===\n{l0_text}\n\n"
+        + (f"=== L0.5 并行版本对照原文（{parallel_excerpt.label} · {parallel_excerpt.short_label}）===\n{l05_text}\n\n" if l05_text and parallel_excerpt is not None else "")
         + (f"划选原文：{_truncate_to_tokens(selected_text, 500)}\n" if selected_text else "")
         + f"{turn_focus(mode)}\n用户问题：{question.strip()}"
     )
@@ -301,6 +381,10 @@ def assemble_qa_context(
         budget_tokens=budget_tokens,
         estimated_input_tokens=est_total,
         focus_page=safe_page_num,
+        active_edition_id=active_edition_id,
+        parallel_edition_id=parallel_excerpt.edition_id if l05_text and parallel_excerpt else None,
+        parallel_edition_label=parallel_excerpt.label if l05_text and parallel_excerpt else None,
+        parallel_low_confidence=parallel_low_conf,
         reading_mode=mode,
         previous_reading_mode=previous,
         mode_source=source,
@@ -317,6 +401,7 @@ def assemble_qa_context(
         messages=all_messages,
         manifest=manifest,
         allowed_pages=allowed_pages,
+        allowed_edition_pages=allowed_edition_pages,
     )
 
 

@@ -61,6 +61,7 @@ export function PassageTranslation({ selection, blocked, value, onResult, config
     try {
       const result=await api.translate(activeBookId,{ ...actual, text:selection.selected_text,
         page_num:selection.page_num, ocr_revision:selection.ocr_revision, target,
+        edition_id:selection.edition_id, segment_id:selection.segment_id,
         terms:picked.map(({original,preferred})=>({original,preferred})) });
       // Discard a late reply if the reader saved this note or selected another passage.
       if (!live.current) return;

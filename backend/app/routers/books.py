@@ -34,6 +34,8 @@ from app.ingest.segments import (
     compute_source_revision,
     index_segments_by_page_block,
 )
+from app.ingest.toc_filter import effective_toc, flatten_toc_nodes
+from app.pipelines.content_refresh import expected_segments_revision
 from app.pipelines.ocr_book import transcript
 from app.pipelines.page_ocr import read_cached
 from app.schemas.bookpack import (
@@ -563,32 +565,27 @@ def get_reflow_pages(
     safe_start = max(1, min(start, total))
     safe_end = min(total, max(safe_start, min(end, safe_start + 29)))
 
-    flat_toc: list = []
-    stack = list(reversed(toc.nodes))
-    while stack:
-        node = stack.pop()
-        flat_toc.append(node)
-        if node.children:
-            stack.extend(reversed(node.children))
+    eff_toc, _ = effective_toc(toc, total)
+    flat_toc = flatten_toc_nodes(eff_toc.nodes)
     toc_by_id = {n.node_id: n.title for n in flat_toc}
     titles_by_page: dict[int, set[str]] = {}
     for node in flat_toc:
         titles_by_page.setdefault(node.start_page, set()).add(node.title)
 
     pack_dir = store.pack_dir(book_id)
+    ocr_root = store.ocr_root(book_id, target_slot)
     is_epub = bool(doc_info and doc_info.source_type == "epub")
     epub_notes = store.get_notes(book_id, slot=target_slot) if is_epub else {}
     scanned = set(doc_info.textless_pages) if doc_info else set()
     has_text_layer = doc_info.has_text_layer if doc_info else True
     source_sha256 = doc_info.sha256 if doc_info else ""
-    is_primary_slot = target_slot == "primary"
 
     def resolve_page(page_num: int) -> tuple[PageData, str, str | None]:
         raw = pages_doc.pages[page_num - 1]
         if raw.page_num != page_num:
             raise HTTPException(409, "逐页文本页序异常")
-        if not is_epub and is_primary_slot and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
-            rec = read_cached(pack_dir, doc_info.sha256, page_num)
+        if not is_epub and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
+            rec = read_cached(ocr_root, doc_info.sha256, page_num)
             if rec is not None:
                 meta = source(rec)
                 tr_page = transcript(rec, total).pages[0]
@@ -602,16 +599,23 @@ def get_reflow_pages(
         return raw, "native", None
 
     prev_mid = False
+    prev_role = "body"
     if not is_epub and safe_start > 1:
         prev_raw, prev_src, prev_rev = resolve_page(safe_start - 1)
-        _, prev_mid = build_reflow_page(
+        prev_rp, prev_mid = build_reflow_page(
             prev_raw,
             toc_titles_on_page=titles_by_page.get(safe_start - 1),
             source=prev_src,
             ocr_revision=prev_rev,
         )
+        prev_role = next((b.kind for b in reversed(prev_rp.blocks) if b.kind != "footnote"), "body")
 
     seg_doc = store.get_segments(book_id, target_slot)
+    expected_rev = (
+        expected_segments_revision(store, book_id, target_slot, doc_info, eff_toc)
+        if (seg_doc is not None and doc_info is not None)
+        else None
+    )
     by_reflow, by_source = (
         index_segments_by_page_block(seg_doc) if seg_doc is not None else ({}, {})
     )
@@ -619,7 +623,7 @@ def get_reflow_pages(
     out: list[ReflowPage] = []
     for pnum in range(safe_start, safe_end + 1):
         pg, src, rev = resolve_page(pnum)
-        ch_title = toc_by_id.get(pg.chapter_node_id or "")
+        ch_title = toc_by_id.get(pg.chapter_node_id or "") if flat_toc else None
         if not ch_title:
             matching = [n for n in flat_toc if n.start_page <= pnum <= n.end_page]
             if matching:
@@ -632,16 +636,17 @@ def get_reflow_pages(
                 chapter_title=ch_title,
                 toc_titles_on_page=titles_by_page.get(pnum),
                 prev_ended_mid_sentence=prev_mid,
+                prev_ended_role=prev_role,
                 source=src,
                 ocr_revision=rev,
             )
+            prev_role = next((b.kind for b in reversed(reflowed.blocks) if b.kind != "footnote"), "body")
         if seg_doc is not None:
             revision_ok = True
             if doc_info is not None:
-                expected_base = compute_source_revision(doc_info)
                 if seg_doc.source_sha256 and seg_doc.source_sha256 != doc_info.sha256:
                     revision_ok = False
-                elif rev is not None and seg_doc.source_revision == expected_base:
+                elif expected_rev is not None and seg_doc.source_revision != expected_rev:
                     revision_ok = False
             if revision_ok:
                 for blk in reflowed.blocks:
@@ -656,7 +661,7 @@ def get_reflow_pages(
             page_num=pnum,
             reflow_blocks=reflowed.blocks,
             pages_doc=pages_doc,
-            toc=toc,
+            toc=eff_toc,
             stored_epub_notes=epub_notes.get(pnum),
             all_epub_notes=epub_notes or None,
         )
@@ -696,11 +701,11 @@ def search_book(
     terms = [t for t in q_lower.split() if t]
     hits: list[SearchHit] = []
 
-    root = store.pack_dir(book_id)
+    root = store.ocr_root(book_id, target_slot)
     scanned = set(doc.textless_pages)
     needle = fold_text(query).lower()
     for page in pages_doc.pages:
-        if target_slot == "primary" and needle and (not doc.has_text_layer or page.page_num in scanned):
+        if doc.source_type != "epub" and needle and (not doc.has_text_layer or page.page_num in scanned):
             hit = match_page(root, doc.sha256, page.page_num, needle)
             if hit:
                 record, snippet, box = hit

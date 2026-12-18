@@ -247,6 +247,42 @@ function run(argv) {
 """
 
 
+_VISION_BATCH = r"""
+ObjC.import("Vision");
+function run(argv) {
+    const out = [];
+    for (let k = 0; k < argv.length; k++) {
+        try {
+            const req = $.VNRecognizeTextRequest.alloc.init;
+            req.recognitionLevel = 0;
+            if (req.respondsToSelector("setAutomaticallyDetectsLanguage:")) req.automaticallyDetectsLanguage = true;
+            const handler = $.VNImageRequestHandler.alloc.initWithURLOptions($.NSURL.fileURLWithPath(argv[k]), $({}));
+            if (!handler.performRequestsError($([req]), Ref())) {
+                out.push({ok: false, error: "Vision failed"});
+                continue;
+            }
+            const rows = [];
+            for (let i = 0; i < req.results.count; i++) {
+                const obs = req.results.objectAtIndex(i);
+                const t = obs.topCandidates(1).firstObject;
+                const r = obs.boundingBox;
+                rows.push({
+                    text: ObjC.unwrap(t.string),
+                    confidence: t.confidence,
+                    bbox: [r.origin.x, 1-r.origin.y-r.size.height, r.origin.x+r.size.width, 1-r.origin.y]
+                        .map(n => Math.max(0, Math.min(1, n)))
+                });
+            }
+            out.push({ok: true, rows: rows});
+        } catch (err) {
+            out.push({ok: false, error: String(err)});
+        }
+    }
+    return JSON.stringify(out);
+}
+"""
+
+
 def recognize(pdf: Path, page_num: int, engine: Engine, language: str, configured: str) -> list[OcrLine]:
     if language not in engines(configured).get(engine, []):
         raise OcrError("当前设备没有对应的识别引擎或语言包，请刷新检测。")
@@ -263,3 +299,106 @@ def recognize(pdf: Path, page_num: int, engine: Engine, language: str, configure
     # Pipe binary data so Windows paths and non-ASCII filenames never enter the CLI.
     output = _run([str(binary), "stdin", "stdout", "-l", language, "tsv"], data=png)
     return parse_tsv(output, width, height)
+
+
+_DEFAULT_RECOGNIZE = recognize
+
+
+def recognize_batch_vision(
+    pdf: Path,
+    page_nums: list[int],
+    *,
+    batch_size: int = 8,
+) -> dict[int, list[OcrLine] | OcrError]:
+    """Recognize multiple pages in a single macOS Vision osascript invocation."""
+    if not page_nums:
+        return {}
+    if "auto" not in engines("").get("vision", []):
+        return {
+            p: OcrError("当前设备不支持 macOS Vision 识别，请改用 Tesseract。")
+            for p in page_nums
+        }
+    results: dict[int, list[OcrLine] | OcrError] = {}
+    step = max(1, batch_size)
+    for idx in range(0, len(page_nums), step):
+        chunk = page_nums[idx : idx + step]
+        with TemporaryDirectory(prefix="scholium-ocr-batch-") as folder:
+            paths: list[str] = []
+            valid_pages: list[int] = []
+            for pnum in chunk:
+                try:
+                    png, _, _ = raster(pdf, pnum)
+                    p = Path(folder) / f"page_{pnum}.png"
+                    p.write_bytes(png)
+                    paths.append(str(p))
+                    valid_pages.append(pnum)
+                except Exception:
+                    results[pnum] = OcrError("无法渲染该扫描页，请核对原件。")
+            if not valid_pages:
+                continue
+            try:
+                raw = _run(
+                    ["/usr/bin/osascript", "-l", "JavaScript", "-e", _VISION_BATCH, *paths],
+                    timeout=max(75, 25 * len(valid_pages)),
+                )
+                payload = json.loads(raw)
+                if not isinstance(payload, list) or len(payload) != len(valid_pages):
+                    raise OcrError("批量识别输出格式异常。")
+                for pnum, item in zip(valid_pages, payload):
+                    if not isinstance(item, dict) or not item.get("ok"):
+                        results[pnum] = OcrError("本页识别失败，请重试或换用 Tesseract。")
+                        continue
+                    try:
+                        lines = [
+                            OcrLine.model_validate(row)
+                            for row in (item.get("rows") or [])
+                            if isinstance(row, dict) and str(row.get("text", "")).strip()
+                        ]
+                    except (ValueError, TypeError, KeyError):
+                        results[pnum] = OcrError("本页识别结果格式异常，请重试或换用 Tesseract。")
+                        continue
+                    if not lines:
+                        results[pnum] = OcrError("本页未识别到文字，请核对原图和识别语言。")
+                    else:
+                        results[pnum] = lines
+            except OcrError as exc:
+                for pnum in valid_pages:
+                    results[pnum] = exc
+            except (ValueError, TypeError, KeyError):
+                for pnum in valid_pages:
+                    results[pnum] = OcrError("批量识别结果解析失败，请重试。")
+    return results
+
+
+def cached_page_numbers(root: Path, sha: str, page_count: int) -> list[int]:
+    """Return sorted 1-based page numbers having valid cached OCR matching source sha."""
+    pages_dir = root / "ocr" / "pages"
+    if not sha or page_count <= 0 or not pages_dir.is_dir():
+        return []
+    out: list[int] = []
+    try:
+        for path in pages_dir.iterdir():
+            if path.suffix != ".json" or not path.stem.isdecimal():
+                continue
+            pnum = int(path.stem)
+            if not 1 <= pnum <= page_count:
+                continue
+            try:
+                st = path.stat()
+                if getattr(st, "st_flags", 0) & 0x40000000:
+                    continue
+                payload = json.loads(path.read_bytes())
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("source_sha256") != sha or payload.get("page_num") != pnum:
+                    continue
+                lines = payload.get("lines")
+                if not isinstance(lines, list) or not lines:
+                    continue
+                out.append(pnum)
+            except (OSError, ValueError, TypeError):
+                continue
+    except OSError:
+        return []
+    out.sort()
+    return out

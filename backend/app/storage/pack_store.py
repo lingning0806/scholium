@@ -354,6 +354,14 @@ class PackStore:
         validate_edition_id(edition_id)
         return pdir / "editions" / edition_id
 
+    def ocr_root(self, book_id: str, edition_id: str = "primary") -> Path:
+        if edition_id == "primary":
+            return self.pack_dir(book_id)
+        if edition_id == "companion":
+            return self.edition_dir(book_id, "companion")
+        validate_edition_id(edition_id)
+        return self.edition_dir(book_id, edition_id)
+
     def resolve_edition(
         self,
         book_id: str,
@@ -505,6 +513,8 @@ class PackStore:
         path = self.edition_dir(book_id, edition_id) / "alignment.json"
         if not path.is_file():
             return AlignmentFile(target_edition_id=edition_id)
+        if is_placeholder(path.stat()):
+            raise FileNotFoundError("对齐索引尚未下载到本机")
         return AlignmentFile.model_validate_json(path.read_text(encoding="utf-8"))
 
     def delete_edition_dir(self, book_id: str, edition_id: str) -> None:
