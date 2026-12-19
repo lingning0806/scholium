@@ -1,11 +1,11 @@
-# Scholium（星注）
+# Konstellation · Scholium（星丛 · 星注）
 
 > Local-first academic PDF reading, parallel multi-edition alignment, local OCR, and glossary auditing workbench.  
 > 本地优先（Local-first）的学术文献精读、多版本对照、本地 OCR 与术语核查工作台。
 
 **状态：`v0.1.0-alpha`（公开预览 / 轻量内测版）** · **协议：[MIT](LICENSE)**
 
-Scholium（星注）面向人文社科与哲学文献深度阅读场景，在不改动原始 PDF 的前提下，将原图精读、连续重排阅读、多语言/多版本段落对照、本地 OCR 与校订、零 AI 术语一致性体检，以及可核验页码的 AI 伴读集中到一个本机运行的工作台。
+星丛 · 星注（Konstellation · Scholium）面向人文社科与哲学文献深度阅读场景，在不改动原始 PDF 的前提下，将原图精读、连续重排阅读、多语言/多版本段落对照、本地 OCR 与校订、零 AI 术语一致性体检，以及可核验页码的 AI 伴读集中到一个本机运行的工作台。
 
 ---
 
