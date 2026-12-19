@@ -22,6 +22,11 @@ on:
         required: false
         default: ""
         type: string
+      installer_version:
+        description: "Version string embedded in the NSIS installer filename and metadata"
+        required: false
+        default: "v0.1.0-alpha"
+        type: string
 
 permissions:
   contents: read
@@ -29,7 +34,7 @@ permissions:
 jobs:
   windows-smoke:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -68,7 +73,7 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-          cache-dependency-path: frontend/pnpm-lock.yaml
+          cache-dependency-path: frontend/pnpm-lock.json
 
       - name: Set up uv
         if: ${{ inputs.release_tag == '' }}
@@ -92,6 +97,96 @@ jobs:
         if: ${{ inputs.release_tag == '' }}
         shell: pwsh
         run: python windows/smoke_test.py --zip C:\scholium-build\Scholium-win-x64.zip
+
+      - name: Build Windows NSIS installer
+        if: ${{ inputs.release_tag == '' }}
+        shell: pwsh
+        env:
+          INPUT_VER: ${{ inputs.installer_version }}
+        run: |
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha" }
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) {
+            throw "makensis not found"
+          }
+          $outExe = "C:\scholium-build\Scholium-$ver-Setup-win-x64.exe"
+          Write-Host "Using makensis: $makensis"
+          & $makensis "/DSOURCE_DIR=C:\scholium-build\Scholium-win-x64" "/DOUT_FILE=$outExe" "/DAPP_VERSION=$ver" "windows\installer.nsi"
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path $outExe)) {
+            throw "Installer output missing: $outExe"
+          }
+          $hash = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLower()
+          $name = Split-Path -Leaf $outExe
+          "$hash  $name" | Out-File -FilePath "C:\scholium-build\SHA256SUMS.txt" -Encoding ascii -NoNewline
+          $sizeMb = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
+          Write-Host "Built installer: $outExe ($sizeMb MiB) sha256=$hash"
+
+      - name: Silent install, smoke test, and silent uninstall
+        if: ${{ inputs.release_tag == '' }}
+        shell: pwsh
+        env:
+          INPUT_VER: ${{ inputs.installer_version }}
+        run: |
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha" }
+          $installer = "C:\scholium-build\Scholium-$ver-Setup-win-x64.exe"
+          $installDir = "C:\scholium-installed"
+          $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Scholium.lnk"
+
+          $instProc = Start-Process -FilePath $installer -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
+          if ($instProc.ExitCode -ne 0) {
+            throw "Installer exited with code $($instProc.ExitCode)"
+          }
+          foreach ($req in @("Scholium.cmd", "python\python.exe", "Uninstall.exe", "dist\index.html")) {
+            $full = Join-Path $installDir $req
+            if (-not (Test-Path $full)) {
+              throw "Missing installed file: $full"
+            }
+          }
+          if (-not (Test-Path $desktopLnk)) {
+            throw "Missing desktop shortcut: $desktopLnk"
+          }
+          Write-Host "Silent install verified at $installDir and shortcut $desktopLnk"
+
+          python windows/smoke_test.py --dir $installDir
+
+          $uninstProc = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru
+          if ($uninstProc.ExitCode -ne 0) {
+            throw "Uninstaller exited with code $($uninstProc.ExitCode)"
+          }
+          $deadline = (Get-Date).AddSeconds(20)
+          while ((Get-Date) -lt $deadline) {
+            if (-not (Test-Path (Join-Path $installDir "Scholium.cmd")) -and -not (Test-Path $desktopLnk)) {
+              break
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path (Join-Path $installDir "Scholium.cmd")) {
+            throw "Uninstall failed: Scholium.cmd still present"
+          }
+          if (Test-Path $desktopLnk) {
+            throw "Uninstall failed: desktop shortcut still present"
+          }
+          Write-Host "Silent uninstall verified"
+
+      - name: Upload installer artifact
+        if: ${{ inputs.release_tag == '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scholium-win-installer
+          path: |
+            C:\scholium-build\Scholium-*-Setup-win-x64.exe
+            C:\scholium-build\SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Build and run offline trial self-check
         if: ${{ inputs.release_tag == '' }}
