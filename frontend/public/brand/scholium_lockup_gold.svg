@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1640 340" width="1640" height="340">
+  <g transform="translate(24, 20) scale(0.30)">
+    <defs>
+      <radialGradient id="ag-bg" cx="35%" cy="28%" r="78%">
+        <stop offset="0%" stop-color="#142B52"/>
+        <stop offset="65%" stop-color="#0A1B36"/>
+        <stop offset="100%" stop-color="#071326"/>
+      </radialGradient>
+      <linearGradient id="ag-gold" x1="15%" y1="10%" x2="85%" y2="90%">
+        <stop offset="0%" stop-color="#F5DF9B"/>
+        <stop offset="55%" stop-color="#D8B86A"/>
+        <stop offset="100%" stop-color="#B89242"/>
+      </linearGradient>
+      <linearGradient id="ag-vermilion" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#EA907D"/>
+        <stop offset="100%" stop-color="#C9614E"/>
+      </linearGradient>
+    </defs>
+    <rect x="64" y="64" width="872" height="872" rx="192" fill="url(#ag-bg)"/>
+    <rect x="132" y="132" width="736" height="736" rx="126" fill="none" stroke="url(#ag-gold)" stroke-width="10" opacity="0.34"/>
+    <rect x="218" y="238" width="96" height="14" rx="7" fill="url(#ag-gold)" opacity="0.48"/>
+    <line x1="606" y1="224" x2="606" y2="776" stroke="#D8B86A" stroke-width="7" opacity="0.24" stroke-linecap="round"/>
+    <rect x="218" y="314" width="332" height="30" rx="15" fill="#E8DEC8" opacity="0.90"/>
+    <rect x="218" y="382" width="276" height="30" rx="15" fill="#E8DEC8" opacity="0.90"/>
+    <rect x="218" y="454" width="240" height="44" rx="10" fill="#D97C69" opacity="0.28"/>
+    <rect x="234" y="465" width="208" height="22" rx="11" fill="url(#ag-vermilion)"/>
+    <rect x="218" y="544" width="320" height="30" rx="15" fill="#E8DEC8" opacity="0.72"/>
+    <rect x="218" y="612" width="288" height="30" rx="15" fill="#E8DEC8" opacity="0.56"/>
+    <rect x="218" y="680" width="196" height="30" rx="15" fill="#E8DEC8" opacity="0.40"/>
+    <path d="M 458 476 L 568 476 Q 606 476 606 438 L 606 396 Q 606 358 644 358 L 656 358"
+          fill="none" stroke="url(#ag-vermilion)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="458" cy="476" r="14" fill="#0A1B36" stroke="#EA907D" stroke-width="10"/>
+    <path d="M 730,248 L 744,334 L 778,310 L 754,344 L 840,358 L 754,372 L 778,406 L 744,382 L 730,468 L 716,382 L 682,406 L 706,372 L 620,358 L 706,344 L 682,310 L 716,334 Z"
+          fill="url(#ag-gold)" transform="translate(730 358) scale(0.84) translate(-730 -358)"/>
+    <rect x="652" y="512" width="150" height="18" rx="9" fill="#D8B86A" opacity="0.82"/>
+    <rect x="652" y="556" width="122" height="18" rx="9" fill="#D8B86A" opacity="0.62"/>
+    <rect x="652" y="600" width="136" height="18" rx="9" fill="#D8B86A" opacity="0.44"/>
+    <circle cx="664" cy="656" r="10" fill="#D97C69" opacity="0.9"/>
+    <rect x="688" y="647" width="84" height="18" rx="9" fill="#D8B86A" opacity="0.45"/>
+  </g>
+  <line x1="364" y1="86" x2="364" y2="254" stroke="#D8B86A" stroke-width="2" opacity="0.55"/>
+  <text x="412" y="162"
+        fill="#D8B86A"
+        font-family="'Didot', 'Baskerville', 'Georgia', 'Times New Roman', serif"
+        font-size="60"
+        font-weight="600"
+        letter-spacing="5.5">KONSTELLATION · SCHOLIUM</text>
+  <text x="416" y="232"
+        fill="#E8D5A3"
+        font-family="'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', 'STSong', 'SimSun', serif"
+        font-size="31"
+        font-weight="500"
+        letter-spacing="9">星丛 · 星注  ·  学术精读工作台</text>
+</svg>

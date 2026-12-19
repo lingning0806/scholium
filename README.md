@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/scholium_lockup_gold.svg" />
+    <img src="docs/brand/scholium_lockup_paper.svg" alt="Konstellation · Scholium（星丛 · 星注）" width="680" />
+  </picture>
+</p>
+
 # Konstellation · Scholium（星丛 · 星注）
 
 > Local-first academic PDF reading, parallel multi-edition alignment, local OCR, and glossary auditing workbench.  

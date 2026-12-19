@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+  <defs>
+    <radialGradient id="afav-bg" cx="35%" cy="28%" r="78%">
+      <stop offset="0%" stop-color="#1A3A70"/>
+      <stop offset="66%" stop-color="#0D2245"/>
+      <stop offset="100%" stop-color="#08152B"/>
+    </radialGradient>
+    <linearGradient id="afav-gold" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FFF0B8"/>
+      <stop offset="55%" stop-color="#F0D07B"/>
+      <stop offset="100%" stop-color="#D4AE52"/>
+    </linearGradient>
+    <linearGradient id="afav-vermilion" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F29B89"/>
+      <stop offset="100%" stop-color="#CC5D49"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 简化加粗圆角底座（适配 16px / 32px 标签页锐利辨识） -->
+  <rect x="36" y="36" width="928" height="928" rx="210" fill="url(#afav-bg)"/>
+
+  <!-- 3 条加粗暖米正文段落线 + 朱砂高亮锚点块 -->
+  <rect x="164" y="254" width="332" height="58" rx="29" fill="#F0E6CE" opacity="0.95"/>
+  <rect x="164" y="454" width="276" height="68" rx="34" fill="url(#afav-vermilion)"/>
+  <rect x="164" y="662" width="310" height="58" rx="29" fill="#E8DEC8" opacity="0.78"/>
+
+  <!-- 加粗朱砂折线引注（核心识别符号） -->
+  <path d="M 418 488 L 548 488 Q 588 488 588 448 L 588 378 Q 588 338 628 338 L 664 338"
+        fill="none" stroke="url(#afav-vermilion)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 放大醒目的鎏金八角星芒 -->
+  <path d="M 738,154 L 762,302 L 826,250 L 774,314 L 922,338 L 774,362 L 826,426 L 762,374 L 738,522 L 714,374 L 650,426 L 702,362 L 554,338 L 702,314 L 650,250 L 714,302 Z"
+        fill="url(#afav-gold)" transform="translate(738 338) scale(0.88) translate(-738 -338)"/>
+
+  <!-- 右下方 1 条极简旁注短杠 -->
+  <rect x="646" y="662" width="184" height="50" rx="25" fill="#F0D07B" opacity="0.88"/>
+</svg>

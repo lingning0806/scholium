@@ -312,13 +312,20 @@ export function LibraryView() {
         className="border-b px-6 py-4 flex items-center justify-between"
         style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
       >
-        <div className="flex items-baseline gap-3">
-          <span className="font-editorial text-2xl tracking-wide font-semibold">
-            Scholium
-          </span>
-          <span className="hidden sm:inline text-sm" style={{ color: "var(--text-secondary)" }}>
-            星注
-          </span>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img
+            src="/brand/scholium_logo_badge.svg"
+            alt="Konstellation · Scholium"
+            className="w-8 h-8 shrink-0 rounded-[7px]"
+          />
+          <div className="flex items-baseline gap-2.5 min-w-0">
+            <span className="font-editorial text-2xl tracking-wide font-semibold leading-none">
+              Scholium
+            </span>
+            <span className="hidden sm:inline text-sm whitespace-nowrap" style={{ color: "var(--text-secondary)" }}>
+              星丛 · 星注
+            </span>
+          </div>
         </div>
         <div className="flex items-center gap-3">
           <button type="button" aria-expanded={manage} aria-controls="library-management"
