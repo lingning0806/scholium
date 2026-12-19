@@ -1,0 +1,101 @@
+name: Windows Smoke Test
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "windows/**"
+      - ".github/workflows/windows-smoke.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "windows/**"
+      - ".github/workflows/windows-smoke.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag (e.g. v0.1.0-alpha) to smoke test its prebuilt win-x64.zip instead of building from source"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download and smoke test Release Windows zip
+        if: ${{ inputs.release_tag != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\scholium-release" | Out-Null
+          gh release download $env:RELEASE_TAG --pattern "*-win-x64.zip" --dir "C:\scholium-release"
+          $zip = Get-ChildItem -Path "C:\scholium-release" -Filter "*-win-x64.zip" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $zip) {
+            throw "No *-win-x64.zip asset found in release $env:RELEASE_TAG"
+          }
+          Write-Host "Testing release archive: $zip"
+          python windows/smoke_test.py --zip $zip
+
+      - name: Set up pnpm
+        if: ${{ inputs.release_tag == '' }}
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Set up Node.js 22
+        if: ${{ inputs.release_tag == '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Set up uv
+        if: ${{ inputs.release_tag == '' }}
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build frontend
+        if: ${{ inputs.release_tag == '' }}
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Build Windows portable package
+        if: ${{ inputs.release_tag == '' }}
+        shell: pwsh
+        run: |
+          python windows/build.py --out C:\scholium-build\Scholium-win-x64 --cache C:\scholium-cache --dist frontend/dist
+          Compress-Archive -Path C:\scholium-build\Scholium-win-x64 -DestinationPath C:\scholium-build\Scholium-win-x64.zip -Force
+
+      - name: Smoke test packaged Windows zip
+        if: ${{ inputs.release_tag == '' }}
+        shell: pwsh
+        run: python windows/smoke_test.py --zip C:\scholium-build\Scholium-win-x64.zip
+
+      - name: Build and run offline trial self-check
+        if: ${{ inputs.release_tag == '' }}
+        shell: pwsh
+        run: |
+          python windows/build.py --trial --out C:\scholium-build\Scholium-trial --cache C:\scholium-cache --dist frontend/dist
+          & C:\scholium-build\Scholium-trial\python\python.exe -I -B -X utf8 C:\scholium-build\Scholium-trial\check.py
