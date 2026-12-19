@@ -867,3 +867,20 @@ export interface TranslationCheckResult {
   decision?: "accepted" | "kept" | "custom" | null;
   reviewer_note?: string;
 }
+
+export interface UpdateCheckResult {
+  status: "ok" | "disabled" | "error";
+  current_version: string;
+  has_update: boolean;
+  latest_version?: string | null;
+  release_name?: string | null;
+  is_prerelease: boolean;
+  published_at?: string | null;
+  summary?: string | null;
+  release_url: string;
+  download_url?: string | null;
+  download_label?: string | null;
+  checked_at?: number | null;
+  cached: boolean;
+  message?: string | null;
+}

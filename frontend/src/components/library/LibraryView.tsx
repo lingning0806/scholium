@@ -1,13 +1,17 @@
-import { BookOpen, Download, FilePlus2, Moon, Sun, Trash2, ChevronDown, MoreHorizontal, Settings2 } from "lucide-react";
+import { BookOpen, Download, FilePlus2, Moon, Sun, Trash2, ChevronDown, MoreHorizontal, Settings2, ArrowUpCircle, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { api, localFileImport, offlineTrial } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
-import type { AssetMountStatus, LibraryBookItem } from "../../types/bookpack";
+import type { AssetMountStatus, LibraryBookItem, UpdateCheckResult } from "../../types/bookpack";
 import { discardNoteDrafts } from "../reader/PageNotes";
 import { FolderImport, fileSize } from "./FolderImport";
 import { LibraryHealth } from "./LibraryHealth";
 import { EditorialCheckbox, EditorialSelect } from "../common/EditorialControls";
+
+const UPDATE_AUTO_CHECK_KEY = "scholium:update:lastAutoCheck";
+const UPDATE_DISMISSED_KEY = "scholium:update:dismissedVersion";
+const UPDATE_AUTO_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 const STATUS_LABELS: Record<LibraryBookItem["prelude_status"], string> = {
   idle: "待生成导读",
@@ -80,6 +84,16 @@ export function LibraryView() {
   const [assets, setAssets] = useState<AssetMountStatus[]>([]);
   const [unavailable, setUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [manualUpdateHint, setManualUpdateHint] = useState<string>("");
+  const [dismissedVersion, setDismissedVersion] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(UPDATE_DISMISSED_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
   const picker = useRef<HTMLInputElement>(null);
   const submit = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
@@ -115,6 +129,84 @@ export function LibraryView() {
   useEffect(() => {
     void loadData();
   }, []);
+
+  useEffect(() => {
+    if (offlineTrial) return;
+    let shouldCheck = true;
+    try {
+      const last = Number(window.localStorage.getItem(UPDATE_AUTO_CHECK_KEY) || "0");
+      if (last > 0 && Date.now() - last < UPDATE_AUTO_CHECK_INTERVAL_MS) {
+        shouldCheck = false;
+      }
+    } catch {
+      // ignore storage failures
+    }
+    if (!shouldCheck) return;
+    let live = true;
+    api.checkUpdate(false).then(result => {
+      if (!live) return;
+      try {
+        window.localStorage.setItem(UPDATE_AUTO_CHECK_KEY, String(Date.now()));
+      } catch {
+        // ignore storage failures
+      }
+      if (result.status === "ok") setUpdateInfo(result);
+    }).catch(() => {
+      // silent failure when offline or unreachable
+    });
+    return () => { live = false; };
+  }, []);
+
+  const handleManualUpdateCheck = async () => {
+    if (checkingUpdate || offlineTrial) return;
+    setCheckingUpdate(true);
+    setManualUpdateHint("");
+    try {
+      const result = await api.checkUpdate(true);
+      setUpdateInfo(result);
+      try {
+        window.localStorage.setItem(UPDATE_AUTO_CHECK_KEY, String(Date.now()));
+      } catch {
+        // ignore storage failures
+      }
+      if (result.status === "ok" && result.has_update && result.latest_version) {
+        try {
+          window.localStorage.removeItem(UPDATE_DISMISSED_KEY);
+        } catch {
+          // ignore storage failures
+        }
+        setDismissedVersion("");
+        setManualUpdateHint(`发现新版本 v${result.latest_version}，可点击上方提示条下载更新。`);
+      } else if (result.status === "ok") {
+        setManualUpdateHint(result.message || "已是最新版本。");
+      } else {
+        setManualUpdateHint(result.message || "暂时无法连接 GitHub 检查更新，请稍后再试。");
+      }
+    } catch {
+      setManualUpdateHint("暂时无法连接 GitHub 检查更新，请稍后再试。");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const dismissUpdateBanner = () => {
+    const version = updateInfo?.latest_version;
+    if (!version) return;
+    setDismissedVersion(version);
+    try {
+      window.localStorage.setItem(UPDATE_DISMISSED_KEY, version);
+    } catch {
+      // ignore storage failures
+    }
+  };
+
+  const showUpdateBanner = Boolean(
+    !offlineTrial &&
+    updateInfo?.status === "ok" &&
+    updateInfo.has_update &&
+    updateInfo.latest_version &&
+    updateInfo.latest_version !== dismissedVersion
+  );
 
   const [assetError, setAssetError] = useState(false);
   useEffect(() => {
@@ -357,6 +449,79 @@ export function LibraryView() {
         {offlineTrial && <p className="mb-4 text-xs text-[var(--text-secondary)]">
           <strong className="text-[var(--accent-gold)]">离线试读</strong>　临时书架仅供样本使用。AI 为模拟演示，请勿导入私人资料。
         </p>}
+        {showUpdateBanner && updateInfo && (
+          <div
+            role="status"
+            aria-label="发现新版本"
+            className="mb-4 rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+            style={{
+              borderColor: "color-mix(in srgb, var(--accent-gold) 45%, var(--border-subtle))",
+              backgroundColor: "var(--bg-elevated)",
+              boxShadow: "var(--shadow-card)",
+            }}
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <ArrowUpCircle size={15} className="shrink-0" style={{ color: "var(--accent-gold)" }} />
+                <span className="font-semibold text-[var(--text-primary)]">
+                  发现新版本 v{updateInfo.latest_version}
+                </span>
+                {updateInfo.is_prerelease && (
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: "var(--bg-surface)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    预览版
+                  </span>
+                )}
+                <span className="text-[var(--text-secondary)]">
+                  覆盖安装不会丢失本地书库与笔记
+                </span>
+              </div>
+              {updateInfo.summary && (
+                <p
+                  className="truncate text-[var(--text-secondary)]"
+                  title={updateInfo.summary}
+                >
+                  {updateInfo.summary}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <a
+                href={updateInfo.download_url || updateInfo.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-opacity hover:opacity-90"
+                style={{
+                  backgroundColor: "var(--accent-gold)",
+                  color: "var(--bg-elevated)",
+                }}
+              >
+                <Download size={13} />
+                {updateInfo.download_label || "下载更新"}
+              </a>
+              <a
+                href={updateInfo.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                更新说明
+              </a>
+              <button
+                type="button"
+                onClick={dismissUpdateBanner}
+                className="cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                暂不提示
+              </button>
+            </div>
+          </div>
+        )}
         {progressError && <p role="alert" className="mb-4 text-sm text-[var(--accent-vermilion)]">{progressError}</p>}
         <div id="library-management">
           {manage && <>
@@ -417,6 +582,57 @@ export function LibraryView() {
             ))}
           </div>
           </details>}
+          {manage && <div className="my-4 p-4 border border-[var(--border-hairline)] text-xs flex flex-wrap items-center justify-between gap-3"
+            style={{ backgroundColor: "var(--bg-elevated)" }}>
+            <div className="space-y-1 min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">版本与更新</span>
+                <span className="font-index text-[var(--text-secondary)]">
+                  当前 v{updateInfo?.current_version ?? "0.1.0-alpha.2"}
+                </span>
+              </div>
+              {offlineTrial ? (
+                <p className="text-[var(--text-secondary)]">离线试读模式已禁用联网检查。</p>
+              ) : manualUpdateHint ? (
+                <p role="status" className="text-[var(--text-secondary)]">
+                  {manualUpdateHint}
+                  {updateInfo?.release_url && (
+                    <>
+                      {" "}
+                      <a
+                        href={updateInfo.release_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline hover:text-[var(--text-primary)]"
+                      >
+                        发布页
+                      </a>
+                    </>
+                  )}
+                </p>
+              ) : (
+                <p className="text-[var(--text-secondary)]">
+                  覆盖安装新版不会影响本地书库、批注与 AI 配置。
+                </p>
+              )}
+            </div>
+            {!offlineTrial && (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => void handleManualUpdateCheck()}
+                className="inline-flex items-center gap-1.5 border rounded-md px-3 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-surface)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <RefreshCw size={13} className={checkingUpdate ? "animate-spin" : ""} />
+                {checkingUpdate ? "检查中…" : "检查更新"}
+              </button>
+            )}
+          </div>}
         </div>
         {loading ? <p className="py-8 text-sm text-center">正在读取书库…</p> :
           !unavailable && !empty && <div className="flex items-center justify-between mb-5">

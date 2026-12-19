@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
+from app.update_check import APP_VERSION, check_for_updates
 from app.llm.router import MODEL_PRESETS, ModelPreset, resolve_provider
 from app.storage.assets_readonly import AssetMountStatus, ReadonlyAssetsGateway
 from app.storage.runtime_config import (
@@ -41,6 +42,7 @@ def health(settings: Settings = Depends(get_settings)) -> dict:
     return {
         "status": "ok",
         "service": "scholium-backend",
+        "version": APP_VERSION,
         "data_dir": str(settings.resolved_data_dir()),
         "defaults": {
             "prelude": {
@@ -53,6 +55,15 @@ def health(settings: Settings = Depends(get_settings)) -> dict:
             },
         },
     }
+
+
+@router.get("/system/update-check")
+async def update_check(
+    force: bool = Query(default=False),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    result = await check_for_updates(settings, force=force)
+    return result.model_dump()
 
 
 @router.get("/system/models")
@@ -177,6 +188,7 @@ def api_schema() -> dict:
         "readonly_guarantee": "原始 PDF 文件严格只读，一切提取、导读、问答、高亮均落盘至 ~/.local/share/scholium/bookpacks/",
         "endpoints": [
             {"method": "GET", "path": "/api/v1/system/health", "desc": "健康检查与默认模型路由"},
+            {"method": "GET", "path": "/api/v1/system/update-check", "desc": "检查 GitHub Releases 新版本（支持 force 强制刷新）"},
             {"method": "GET", "path": "/api/v1/system/assets-status", "desc": "本地只读哲学库/术语库/FTS5 状态"},
             {"method": "GET", "path": "/api/v1/books", "desc": "列出书架中全部已导入伴生包"},
             {"method": "POST", "path": "/api/v1/books/import-file", "desc": "选择或拖入 PDF，在本机保存独立副本并建书包"},

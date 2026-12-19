@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     )
     host: str = Field(default="127.0.0.1", validation_alias="SCHOLIUM_HOST")
     port: int = Field(default=8420, validation_alias="SCHOLIUM_PORT")
+    update_check_enabled: bool = Field(
+        default=True, validation_alias="SCHOLIUM_UPDATE_CHECK_ENABLED"
+    )
+    update_repo: str = Field(
+        default="lingning0806/scholium", validation_alias="SCHOLIUM_UPDATE_REPO"
+    )
 
     # LLM 默认路由（支持全局 SCHOLIUM_LLM_PROVIDER 强制覆盖，便于测试/离线模式）
     llm_provider_override: str | None = Field(

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
+from app.update_check import APP_VERSION
 from app.storage.pack_store import PackStore
 from app.pipelines import ocr_refine
 from app.pipelines.ocr_jobs import OcrJobs
@@ -49,7 +50,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         lifespan=lifespan,
         title="Scholium（星注）API",
-        version="0.1.0",
+        version=APP_VERSION,
         description="本地优先的学术文献交互导读与伴读工作台后端",
     )
 

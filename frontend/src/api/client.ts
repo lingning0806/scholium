@@ -43,6 +43,7 @@ import type {
   TocDocument,
   ToolTraceItem,
   TranslationCheckResult,
+  UpdateCheckResult,
 } from "../types/bookpack";
 
 const API_BASE = "/api/v1";
@@ -75,6 +76,8 @@ export const offlineTrial = !!document.querySelector('meta[name="scholium-trial"
 export const localFileImport = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 
 export const api = {
+  checkUpdate: (force = false) =>
+    apiJson<UpdateCheckResult>(`/system/update-check${force ? "?force=true" : ""}`),
   libraryHealth: () => apiJson<HealthRun>("/library/health"),
   healthHistory: (offset: number) =>
     apiJson<HealthDashboard>(`/library/health/history?offset=${offset}`),

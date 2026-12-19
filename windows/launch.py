@@ -58,6 +58,7 @@ async def main(args):
         for role in ("LLM", "PRELUDE", "QA", "MARGINALIA"):
             os.environ["SCHOLIUM_" + role + "_PROVIDER"] = "mock"
             os.environ["SCHOLIUM_" + role + "_MODEL"] = "mock-scholar"
+        os.environ["SCHOLIUM_UPDATE_CHECK_ENABLED"] = "false"
         print("离线验收版 · 临时书库 · 请勿输入密钥或导入私人材料。", flush=True)
     elif args.check:
         raise SystemExit("自测仅可用于离线验收包")
