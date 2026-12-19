@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -23,6 +24,37 @@ StreamEventType = Literal[
 ]
 
 
+class JsonOutputTruncatedError(RuntimeError):
+    """模型输出在 JSON 闭合前被截断（如触发 finish_reason=length 或 EOF）。"""
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
+
+
+def _is_json_truncation_error(exc: Exception, finish_reason: str | None) -> bool:
+    if finish_reason == "length":
+        return True
+    if isinstance(exc, (ValidationError, json.JSONDecodeError)):
+        msg = str(exc)
+        return any(
+            token in msg
+            for token in ("json_invalid", "EOF while parsing", "Unterminated string", "Expecting value")
+        )
+    return False
+
+
+def _merge_usage(base: LLMUsage, extra: LLMUsage) -> LLMUsage:
+    return LLMUsage(
+        input_tokens=base.input_tokens + extra.input_tokens,
+        output_tokens=base.output_tokens + extra.output_tokens,
+        total_tokens=base.total_tokens + extra.total_tokens,
+        thinking_tokens=base.thinking_tokens + extra.thinking_tokens,
+        cache_read_tokens=base.cache_read_tokens + extra.cache_read_tokens,
+        finish_reason=extra.finish_reason or base.finish_reason,
+    )
+
+
 @dataclass
 class LLMUsage:
     input_tokens: int = 0
@@ -30,6 +62,7 @@ class LLMUsage:
     total_tokens: int = 0
     thinking_tokens: int = 0
     cache_read_tokens: int = 0
+    finish_reason: str | None = None
 
 
 @dataclass
@@ -132,13 +165,21 @@ class LLMProvider(ABC):
         system_prompt: str,
         user_prompt: str,
         temperature: float = 0.2,
+        max_tokens: int | None = None,
     ) -> tuple[str, LLMUsage]:
         chunks: list[str] = []
         usage = LLMUsage()
+        stream_kwargs: dict[str, Any] = {"temperature": temperature}
+        if max_tokens is not None:
+            sig = inspect.signature(self.stream_chat)
+            if "max_tokens" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                stream_kwargs["max_tokens"] = max_tokens
         async for chunk in self.stream_chat(
             system_prompt,
             [{"role": "user", "content": user_prompt}],
-            temperature=temperature,
+            **stream_kwargs,
         ):
             if chunk.delta:
                 chunks.append(chunk.delta)
@@ -152,6 +193,8 @@ class LLMProvider(ABC):
         user_prompt: str,
         schema_cls: type[T],
         temperature: float = 0.1,
+        max_tokens: int | None = None,
+        retry_on_truncation: bool = True,
     ) -> tuple[T, LLMUsage]:
         schema_json = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
         guarded_system = (
@@ -159,8 +202,32 @@ class LLMProvider(ABC):
             "【输出格式要求】必须且仅输出严格合法的 JSON，不要输出任何额外说明或 Markdown 围栏，"
             f"JSON Schema：\n{schema_json}"
         )
-        raw, usage = await self.complete_text(
-            guarded_system, user_prompt, temperature=temperature
-        )
-        cleaned = extract_json_payload(raw)
-        return schema_cls.model_validate_json(cleaned), usage
+        attempts = 2 if retry_on_truncation else 1
+        total_usage = LLMUsage()
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            prompt = user_prompt
+            if attempt > 0:
+                prompt = (
+                    f"{user_prompt}\n\n"
+                    "【长度纠偏重试】上次输出因超过单次长度上限在 JSON 闭合前被截断。"
+                    "请精简各字段篇幅与数组条目数（保留最核心结论与关键证据），确保返回完整合法的闭合 JSON。"
+                )
+            raw, usage = await self.complete_text(
+                guarded_system, prompt, temperature=temperature, max_tokens=max_tokens
+            )
+            total_usage = _merge_usage(total_usage, usage) if attempt > 0 else usage
+            cleaned = extract_json_payload(raw)
+            try:
+                return schema_cls.model_validate_json(cleaned), total_usage
+            except Exception as exc:
+                last_exc = exc
+                if not _is_json_truncation_error(exc, usage.finish_reason):
+                    raise
+                if attempt + 1 >= attempts:
+                    raise JsonOutputTruncatedError(
+                        "模型输出超出单次长度上限，JSON 在闭合前被截断。系统已尝试精简重试仍超限，建议切换输出上限更大的模型或缩小单次勾选章节范围后重试。",
+                        detail=str(exc),
+                    ) from exc
+        assert last_exc is not None
+        raise last_exc

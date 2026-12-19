@@ -16,7 +16,7 @@ from app.ingest.chunker import (
     estimate_tokens,
     format_pages_with_markers,
 )
-from app.llm.base import LLMProvider, LLMUsage
+from app.llm.base import JsonOutputTruncatedError, LLMProvider, LLMUsage
 from app.llm.router import resolve_provider
 from app.pipelines.reading_modes import guide_instruction, prompt_text, source_rules
 from app.pipelines.verifier import (
@@ -89,6 +89,77 @@ class ReduceGlobalOutput(BaseModel):
     context_memo_md: str
     glossary: list[GlossaryEntry] = Field(default_factory=list)
     citations: list[CitationEntry] = Field(default_factory=list)
+
+
+class ReduceNarrativeOutput(BaseModel):
+    book_summary: str
+    reading_map_md: str
+    context_memo_md: str
+
+
+class ReduceIndexOutput(BaseModel):
+    glossary: list[GlossaryEntry] = Field(default_factory=list)
+    citations: list[CitationEntry] = Field(default_factory=list)
+
+
+async def _reduce_global(
+    llm: LLMProvider,
+    reduce_sys: str,
+    reduce_user: str,
+    base_context: str,
+    partial: bool,
+    emit: Callable[[str, str, float, int, int], Awaitable[None]],
+    total_batches: int,
+) -> tuple[ReduceGlobalOutput, LLMUsage]:
+    try:
+        return await llm.complete_json(reduce_sys, prompt_text(reduce_user), ReduceGlobalOutput)
+    except JsonOutputTruncatedError:
+        await emit(
+            "reduce",
+            "单次综合输出较长，自动切换为分步生成通读脉络与术语引文索引…",
+            0.78,
+            total_batches,
+            total_batches,
+        )
+        constraint = (
+            "仅基于已选且已覆盖的章节综合，严禁推测或补全未覆盖章节的内容。"
+            if partial
+            else ""
+        )
+        narrative_user = (
+            f"{base_context}\n\n"
+            "请输出 ReduceNarrativeOutput JSON（本步仅生成总纲与两篇导读，勿输出术语表与引文索引）：\n"
+            "1) `book_summary`：220字以内的全书总纲；\n"
+            "2) `reading_map_md`：《通读脉络.md》完整 Markdown（用 ## 分节、每段约 120-200 字并用空行分段，含论证弧线、逐章功能、跨章呼应，附 `[[p:N]]`）；\n"
+            "3) `context_memo_md`：《语境与研究备忘.md》完整 Markdown（用 ## 分节、每段约 120-200 字并用空行分段，仅就有据可查的背景与争议说明它们如何影响读法）。"
+            + constraint
+        )
+        if partial:
+            narrative_user = narrative_user.replace("全书", "已覆盖章节")
+        narrative, u_nar = await llm.complete_json(
+            reduce_sys, prompt_text(narrative_user), ReduceNarrativeOutput
+        )
+
+        index_user = (
+            f"{base_context}\n\n"
+            "请输出 ReduceIndexOutput JSON（本步仅生成术语表与引文索引，勿重复生成导读正文）：\n"
+            "1) `glossary`：核心术语表（12-24条，每条释义精炼在 40-80 字以内，含 first_page 与 book_specific_sense，优先采用上方本地术语主库译名）；\n"
+            "2) `citations`：高频原典引文索引（最多 24 条，按重要度排序）。"
+            + constraint
+        )
+        index, u_idx = await llm.complete_json(
+            reduce_sys, prompt_text(index_user), ReduceIndexOutput
+        )
+        return (
+            ReduceGlobalOutput(
+                book_summary=narrative.book_summary,
+                reading_map_md=narrative.reading_map_md,
+                context_memo_md=narrative.context_memo_md,
+                glossary=index.glossary,
+                citations=index.citations,
+            ),
+            _add_usage(u_nar, u_idx),
+        )
 
 
 @dataclass
@@ -602,23 +673,29 @@ async def _run_monograph_pipeline(
         "你是一位顶尖哲学/人文学科学术主编。请基于全书逐章微导读、关键页原文与本地馆藏工具书实查，进行跨章综合，生成全书导读仪表盘数据。\n"
         + _evidence_rules(local_ref_packet) + guide_instruction("reduce") + (RULES if with_ocr else "")
     )
-    reduce_user = (
+    base_context = (
         f"书名：《{title}》（共 {pages_doc.page_count} 页）\n\n"
         + (f"{local_ref_packet}\n\n" if local_ref_packet else "")
         + f"各章微导读汇总：\n{briefs_digest[:85000]}\n\n"
-        f"开篇及章节关键页原文抽样：\n{intro_sample}\n\n{later}\n\n"
+        f"开篇及章节关键页原文抽样：\n{intro_sample}\n\n{later}"
+    )
+    reduce_user = (
+        f"{base_context}\n\n"
         f"请输出 ReduceGlobalOutput JSON：\n"
         f"1) `book_summary`：250字以内的全书总纲；\n"
         f"2) `reading_map_md`：《通读脉络.md》完整 Markdown（用 ## 分节、每段约 120-240 字并用空行分段，含全书论证弧线、逐章功能、跨章呼应，附 `[[p:N]]`）；\n"
         f"3) `context_memo_md`：《语境与研究备忘.md》完整 Markdown（用 ## 分节、每段约 120-240 字并用空行分段，仅就有据可查的学术背景和阐释争议说明它们如何影响当前读法）；\n"
-        f"4) `glossary`：全书核心术语表（12-30条，含 first_page 与 book_specific_sense，优先采用上方本地术语主库译名）；\n"
-        f"5) `citations`：全书高频原典引文索引。"
+        f"4) `glossary`：全书核心术语表（12-24条，每条释义精炼在 40-80 字以内，含 first_page 与 book_specific_sense，优先采用上方本地术语主库译名）；\n"
+        f"5) `citations`：全书高频原典引文索引（最多 24 条，按重要度排序）。"
     )
     if partial:
         constraint = "仅基于已选且已覆盖的章节综合《通读脉络》《语境备忘》《术语表》，严禁推测或补全未覆盖章节的内容。"
         reduce_sys = reduce_sys.replace("全书", "已覆盖章节") + constraint
+        base_context = base_context.replace("全书", "已覆盖章节")
         reduce_user = reduce_user.replace("全书", "已覆盖章节") + constraint
-    reduced, u_red = await llm.complete_json(reduce_sys, prompt_text(reduce_user), ReduceGlobalOutput)
+    reduced, u_red = await _reduce_global(
+        llm, reduce_sys, reduce_user, base_context, partial, emit, total_batches
+    )
     usage = _add_usage(usage, u_red)
 
     return (

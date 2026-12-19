@@ -30,24 +30,34 @@ class OpenAICompatProvider(LLMProvider):
         system_prompt: str,
         messages: list[dict[str, str]],
         temperature: float = 0.2,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[StreamChunk]:
         if not self.api_key:
             raise RuntimeError(
                 f"{self.provider_name} 缺少 API Key，请在 .env 中配置后重试。"
             )
 
-        payload = {
+        effective_max_tokens = max_tokens
+        if effective_max_tokens is None and (
+            self.provider_name == "deepseek" or "deepseek-chat" in self.model.lower()
+        ):
+            effective_max_tokens = 8192
+
+        payload: dict[str, object] = {
             "model": self.model,
             "temperature": temperature,
             "stream": True,
             "messages": [{"role": "system", "content": system_prompt}, *messages],
         }
+        if effective_max_tokens is not None:
+            payload["max_tokens"] = effective_max_tokens
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
 
         usage = LLMUsage()
+        finish_reason: str | None = None
         received = False
         async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=False) as client:
             async with client.stream(
@@ -82,15 +92,20 @@ class OpenAICompatProvider(LLMProvider):
                             input_tokens=int(u.get("prompt_tokens") or 0),
                             output_tokens=int(u.get("completion_tokens") or 0),
                             total_tokens=int(u.get("total_tokens") or 0),
+                            finish_reason=finish_reason,
                         )
                     choices = evt.get("choices") or []
                     if choices:
+                        reason = choices[0].get("finish_reason")
+                        if reason:
+                            finish_reason = str(reason)
                         delta_obj = choices[0].get("delta") or {}
                         content = delta_obj.get("content") or ""
                         if content:
                             received = True
                             yield StreamChunk(delta=content, done=False)
 
+        usage.finish_reason = finish_reason
         if self.provider_name == "gemini" and not received:
             raise RuntimeError("Gemini API 未返回可用文本。")
         yield StreamChunk(delta="", done=True, usage=usage)
