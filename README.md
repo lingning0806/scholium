@@ -10,7 +10,7 @@
 > Local-first academic PDF reading, parallel multi-edition alignment, local OCR, and glossary auditing workbench.  
 > 本地优先（Local-first）的学术文献精读、多版本对照、本地 OCR 与术语核查工作台。
 
-**状态：`v0.1.0-alpha`（公开预览 / 轻量内测版）** · **协议：[MIT](LICENSE)**
+**状态：`v0.1.0-alpha.2`（公开预览 / 轻量内测版）** · **下载：[GitHub Releases](https://github.com/lingning0806/scholium/releases)** · **协议：[MIT](LICENSE)**
 
 星丛 · 星注（Konstellation · Scholium）面向人文社科与哲学文献深度阅读场景，在不改动原始 PDF 的前提下，将原图精读、连续重排阅读、多语言/多版本段落对照、本地 OCR 与校订、零 AI 术语一致性体检，以及可核验页码的 AI 伴读集中到一个本机运行的工作台。
 
@@ -48,10 +48,24 @@
 6. **Harness 风格双栏模型选择器与多接口接入**
    - 左侧按 **CLI Harness**（`claude_cli`、`codex_cli`）与 **云端/本地接口**（`gemini`、`deepseek`、`openai_compat`、`ollama`、离线 `mock`）分组，右侧按需展开推理强度选项，并全局同步「语境问答」与「核查译文」。
    - **可跳过 AI 纯离线阅读**：未配置密钥时仍可完整使用阅读、批注、检索、离线词典与零 AI 术语体检；前置导读与问答的所有原书引文均经核验并标注来源类型，点击 `[[p:N]]` 即可跳回原页高亮。
+7. **大部头专著导读稳健性与应用内更新提醒**
+   - 针对 500+ 页专著自动放宽 DeepSeek 输出上限，并具备 JSON 截断自动重试与分步降级兜底，降低长书全局汇总失败概率。
+   - 书库页支持每 24 小时静默检查 GitHub Releases 新版本（并在「书库管理 → 版本与更新」提供手动检查），零遥测，离线试读模式不发任何外网请求。
 
 ---
 
-## 快速启动（macOS / Linux）
+## 下载与安装（Windows 开箱即用）
+
+前往 [GitHub Releases](https://github.com/lingning0806/scholium/releases) 或直接查看 [`v0.1.0-alpha.2`](https://github.com/lingning0806/scholium/releases/tag/v0.1.0-alpha.2) 下载对应安装包：
+
+- **一键安装包（推荐）**：`Scholium-v0.1.0-alpha.2-Setup-win-x64.exe` — NSIS 图形化安装向导，自动创建桌面与开始菜单快捷方式；后续升级直接运行新版安装器覆盖即可，本地书包与 AI 配置不受影响。当前安装包尚未做商业代码签名，若 Windows Defender SmartScreen 弹出提示，请点击「更多信息 → 仍要运行」。
+- **免安装便携版**：`Scholium-v0.1.0-alpha.2-win-x64.zip` — **请务必先完整解压到本地短路径（如 `C:\Scholium`），切勿在压缩包内直接双击运行**；解压后双击 `Scholium.cmd` 即可启动。
+
+> 启动后可在书架右上角「书库管理 → 版本与更新」随时手动检查新版本。
+
+---
+
+## 源码运行（macOS / Linux / Windows 开发环境）
 
 ### 前置依赖
 - Python **3.12+** 与 [`uv`](https://docs.astral.sh/uv/)
@@ -86,17 +100,17 @@ cd scholium
 - **Ollama 本地模型**：启动本机 Ollama（默认 `http://127.0.0.1:11434/v1`）后直接选择本地模型。
 - **Claude Code / Codex CLI**：本机已登录对应 CLI 后，可在双栏模型选择器中直接切换并调节推理强度。
 
-### Windows 使用
+### Windows 开发与验收说明
 
 - 开发环境可直接运行根目录的 `start.cmd`。
 - 打包免安装目录与离线验收说明请查阅 [windows/ACCEPTANCE.md](windows/ACCEPTANCE.md) 与 [详细使用指南](docs/DETAILED_GUIDE.md#windows-本地启动与验收)。
 
 ---
 
-## 已知边界（v0.1.0-alpha）
+## 已知边界（v0.1.0-alpha.2）
 
 - **纯扫描 PDF 目录自动识别仍属实验性能力（Experimental）**：核心解析、页码偏移估计与对齐投影已通过单元与集成测试，尚未在 500 页以上复杂真实扫描专著上完成全量长测；欢迎反馈版式边界样例。
-- **本地开发与轻量内测阶段**：目前优先面向熟悉命令行或本地环境的测试者，暂不提供一键安装器（`.dmg` / `.exe` 安装向导）。
+- **打包与平台支持**：Windows 现已提供 `.exe` 一键安装向导与 `.zip` 免安装便携版（尚未做商业代码签名，首次运行可能出现 SmartScreen 提示）；macOS / Linux 当前仍通过源码脚本启动，暂未提供 `.dmg` / AppImage。
 - **无自动整本翻译 / 听书 / 云同步**：数据完全留在本地设备，跨设备迁移请通过「导出书包备份」与个人词库 JSON 手动完成。
 - **外部文献库挂载为可选能力**：未配置 `SCHOLIUM_LIBRARY_DATA_DIR` / `SCHOLIUM_TERM_BANK_DIR` / `SCHOLIUM_FTS_DB_PATH` 时，核心功能不受影响。
 
@@ -112,7 +126,7 @@ cd scholium
 
 ## 反馈与参与
 
-当前处于 `v0.1.0-alpha` 轻量内测阶段。欢迎通过 GitHub Issues 提交复现步骤、OCR / 目录识别边界样例或体验建议；提交时请勿附带受版权保护的整本书 PDF 或个人 API Key。
+当前处于 `v0.1.0-alpha.2` 轻量内测阶段。欢迎通过 GitHub Issues 提交复现步骤、OCR / 目录识别边界样例或体验建议；提交时请勿附带受版权保护的整本书 PDF 或个人 API Key。
 
 ## License
 
