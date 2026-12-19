@@ -27,6 +27,23 @@ _TOC_LINE_TAIL_PAGE_RE = re.compile(
 )
 _PURE_NUM_RE = re.compile(r"^\d{1,4}$")
 _ROMAN_NUM_RE = re.compile(r"^[ivxlcdmIVXLCDM]+$")
+_PART_HEADING_RE = re.compile(
+    r"^(?:part|book|teil|buch)\s+(?:[ivxlcdm|!1]+|\d+)(?=\s|$)|^第\s*[一二三四五六七八九十\d]+\s*[编部卷]",
+    re.IGNORECASE,
+)
+_ARABIC_CHAPTER_RE = re.compile(r"^\d{1,3}\s+\S")
+_TOP_LEVEL_MATTER_RE = re.compile(
+    r"^(?:note\s+on\s+sources|preface|foreword|introduction|conclusion|acknowledg(?:e)?ments|"
+    r"notes|endnotes|bibliography|references|index|appendix|glossary|"
+    r"前言|序言|导论|引言|结语|结论|致谢|注释|参考文献|索引|附录)\b",
+    re.IGNORECASE,
+)
+_LIKELY_MISREAD_PAGE_TAIL_RE = re.compile(r",\s*[A-Za-z0-9|!]{1,6}\s*$")
+_STANDALONE_TOC_START_RE = re.compile(
+    r"^(?:part|book|chapter|teil|buch|note\s+on\s+sources|preface|foreword|introduction|"
+    r"conclusion|notes|endnotes|bibliography|references|index|appendix|\d{1,3}\s+\S|第\s*[一二三四五六七八九十\d]+\s*[章篇节编部卷])",
+    re.IGNORECASE,
+)
 _TOC_LINE_TAIL_ROMAN_RE = re.compile(
     r"^(.+?)(?:([\s.\-·…•_＿]{2,})|\s+)([ivxlcdmIVXLCDM]{1,7})\s*$"
 )
@@ -163,6 +180,7 @@ def _parse_toc_entries_with_kind(
     rows = _merge_horizontal_toc_bands(record)
     has_header = False
     entries: list[tuple[str, int, float, Literal["arabic", "roman"]]] = []
+    pending: tuple[str, float, float] | None = None
 
     for text, x0, y0 in rows:
         clean = re.sub(r"\s+", " ", text).strip()
@@ -170,6 +188,7 @@ def _parse_toc_entries_with_kind(
             continue
         if _TOC_HEADER_RE.match(clean):
             has_header = True
+            pending = None
             continue
         # Ignore isolated page numbers or running headers in footer/header strips
         if (_PURE_NUM_RE.match(clean) or _parse_roman_numeral(clean) is not None) and (
@@ -178,35 +197,65 @@ def _parse_toc_entries_with_kind(
             continue
         m = _TOC_LINE_TAIL_PAGE_RE.match(clean)
         if m:
-            title = re.sub(r"[\s.\-·…•_＿]+$", "", m.group(1)).strip()
+            title = re.sub(r"[\s.\-·…•_＿,，:：]+$", "", m.group(1)).strip()
             printed_page = int(m.group(2))
-            if not title or len(title) < 2 or len(title) > 95:
+            entry_x0 = x0
+            if (
+                pending is not None
+                and (y0 - pending[2]) <= 0.048
+                and not _STANDALONE_TOC_START_RE.match(title)
+            ):
+                title = f"{pending[0]} {title}".strip()
+                entry_x0 = pending[1]
+            pending = None
+            if not title or len(title) < 2 or len(title) > 120:
                 continue
             if _PURE_NUM_RE.match(title) or _LEADER_ONLY_RE.match(title) or _ROMAN_NUM_RE.match(title):
                 continue
             if printed_page <= 0 or printed_page > 2500:
                 continue
-            entries.append((title, printed_page, x0, "arabic"))
+            entries.append((title, printed_page, entry_x0, "arabic"))
             continue
 
         rm = _TOC_LINE_TAIL_ROMAN_RE.match(clean)
         if rm:
             has_leader = rm.group(2) is not None
-            title = re.sub(r"[\s.\-·…•_＿]+$", "", rm.group(1)).strip()
+            title = re.sub(r"[\s.\-·…•_＿,，:：]+$", "", rm.group(1)).strip()
             roman_raw = rm.group(3)
             roman_val = _parse_roman_numeral(roman_raw)
-            if roman_val is None:
+            if roman_val is not None:
+                entry_x0 = x0
+                if (
+                    pending is not None
+                    and (y0 - pending[2]) <= 0.048
+                    and not _STANDALONE_TOC_START_RE.match(title)
+                ):
+                    title = f"{pending[0]} {title}".strip()
+                    entry_x0 = pending[1]
+                pending = None
+                if not title or len(title) < 2 or len(title) > (120 if has_leader else 70):
+                    continue
+                if _PURE_NUM_RE.match(title) or _LEADER_ONLY_RE.match(title) or _ROMAN_NUM_RE.match(title):
+                    continue
+                if not has_leader and _SENTENCE_END_RE.search(title):
+                    continue
+                # Single-space trailing capital "I" without leaders is often pronoun / Part I ambiguity
+                if not has_leader and roman_raw == "I" and re.search(r"[A-Za-z]$", title):
+                    continue
+                entries.append((title, roman_val, entry_x0, "roman"))
                 continue
-            if not title or len(title) < 2 or len(title) > (95 if has_leader else 70):
-                continue
-            if _PURE_NUM_RE.match(title) or _LEADER_ONLY_RE.match(title) or _ROMAN_NUM_RE.match(title):
-                continue
-            if not has_leader and _SENTENCE_END_RE.search(title):
-                continue
-            # Single-space trailing capital "I" without leaders is often pronoun / Part I ambiguity
-            if not has_leader and roman_raw == "I" and re.search(r"[A-Za-z]$", title):
-                continue
-            entries.append((title, roman_val, x0, "roman"))
+
+        # Potential wrapped line prefix (skip lines ending with punctuation or misread ", SIS" tails)
+        if (
+            2 <= len(clean) <= 85
+            and not _SENTENCE_END_RE.search(clean)
+            and not _LIKELY_MISREAD_PAGE_TAIL_RE.search(clean)
+            and not _PURE_NUM_RE.match(clean)
+            and not _LEADER_ONLY_RE.match(clean)
+        ):
+            pending = (clean, x0, y0)
+        else:
+            pending = None
 
     is_toc = (has_header and len(entries) >= 2) or len(entries) >= 4
     return is_toc, entries
@@ -234,16 +283,26 @@ def _assign_indent_levels(entries: list[tuple[str, int, float]]) -> list[tuple[i
         if not buckets or (x - buckets[-1]) > 0.035:
             buckets.append(x)
 
+    has_part_level = any(_PART_HEADING_RE.match(title) for title, _, _ in entries)
     base_x = buckets[0]
     out: list[tuple[int, str, int]] = []
     for title, printed_pg, x0 in entries:
-        nearest_idx = min(range(len(buckets)), key=lambda i: abs(buckets[i] - x0))
-        indent_lvl = min(3, 1 + nearest_idx)
-        explicit = _detect_heading_level(title)
-        if explicit is not None:
-            lvl = max(explicit, indent_lvl) if (x0 - base_x) > 0.035 else explicit
+        if has_part_level:
+            if _PART_HEADING_RE.match(title) or _TOP_LEVEL_MATTER_RE.match(title):
+                lvl = 1
+            elif _ARABIC_CHAPTER_RE.match(title):
+                lvl = 2
+            else:
+                nearest_idx = min(range(len(buckets)), key=lambda i: abs(buckets[i] - x0))
+                lvl = max(2, min(3, 1 + nearest_idx))
         else:
-            lvl = indent_lvl
+            nearest_idx = min(range(len(buckets)), key=lambda i: abs(buckets[i] - x0))
+            indent_lvl = min(3, 1 + nearest_idx)
+            explicit = _detect_heading_level(title)
+            if explicit is not None:
+                lvl = max(explicit, indent_lvl) if (x0 - base_x) > 0.035 else explicit
+            else:
+                lvl = indent_lvl
         out.append((lvl, title[:80], printed_pg))
     return out
 

@@ -379,3 +379,47 @@ def test_roman_numeral_regex_and_dual_offset_toc_pages(tmp_path: Path, monkeypat
     assert by_title["Introduction"] == 10
     assert by_title["Chapter 1 Foundations"] == 12
     assert by_title["Chapter 2 Method"] == 16
+
+
+def test_toc_strips_commas_merges_wrapped_lines_and_handles_part_hierarchy(tmp_path: Path, monkeypatch) -> None:
+    from app.pipelines.ocr_toc import extract_toc_from_ocr_pages
+
+    store, book_id, eid = _setup_scan_book(tmp_path, monkeypatch, with_primary_toc=False)
+    manifest = store.get_manifest(book_id)
+    ed_sha = manifest.editions[0].doc.sha256
+    ocr_root = store.ocr_root(book_id, eid)
+
+    _save_ocr_page(
+        ocr_root,
+        ed_sha,
+        5,
+        [
+            ("Contents", (0.16, 0.08, 0.32, 0.11)),
+            ("Preface to the Revised Edition, xiii", (0.16, 0.16, 0.53, 0.18)),
+            ("Part | The Nature of Idealism, 1", (0.16, 0.22, 0.65, 0.24)),
+            ("1 An Introduction to the Problem, 3", (0.13, 0.25, 0.54, 0.27)),
+            ("8 The Schematism of the Understanding and the Power", (0.16, 0.29, 0.78, 0.31)),
+            ("of Judgment, 202", (0.19, 0.315, 0.39, 0.335)),
+            ("Notes, 449", (0.19, 0.37, 0.32, 0.39)),
+            ("Bibliography, SIS", (0.19, 0.40, 0.38, 0.42)),
+            ("Index, 529", (0.19, 0.43, 0.31, 0.45)),
+        ],
+    )
+    toc, _ = extract_toc_from_ocr_pages(ocr_root, ed_sha, 600, doc_slot=eid)
+    # Top-level order: Preface, Part | (children: 1, 8), Notes, Index
+    assert [n.title for n in toc.nodes] == [
+        "Preface to the Revised Edition",
+        "Part | The Nature of Idealism",
+        "Notes",
+        "Index",
+    ]
+    assert all(not n.title.endswith(",") for n in toc.nodes)
+    part_node = toc.nodes[1]
+    assert part_node.level == 1
+    assert [c.title for c in part_node.children] == [
+        "1 An Introduction to the Problem",
+        "8 The Schematism of the Understanding and the Power of Judgment",
+    ]
+    assert all(c.level == 2 for c in part_node.children)
+    # Bibliography, SIS must not be merged into Index
+    assert toc.nodes[-1].title == "Index"

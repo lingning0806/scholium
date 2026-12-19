@@ -443,3 +443,71 @@ def test_edge_decorated_page_numbers_filtered_without_affecting_body():
     assert "这是正文第一段，包含第 12 页的交叉引用说明。" in joined
     assert "第 12 页" in joined  # body-region text is preserved
 
+
+def test_long_running_header_filtered_in_top_margin():
+    p = PageData(
+        page_num=50,
+        page_label="50",
+        width_pt=450,
+        height_pt=650,
+        text="",
+        blocks=[
+            PageBlock(
+                block_id="h0",
+                text="Transcendental Realism, Transcendental Idealism",
+                bbox=[0.424, 0.057, 0.879, 0.070],
+            ),
+            PageBlock(block_id="h1", text="33", bbox=[0.907, 0.057, 0.934, 0.068]),
+            PageBlock(
+                block_id="b1",
+                text="be discerned in virtually all of his pre-critical writings.",
+                bbox=[0.048, 0.108, 0.881, 0.132],
+            ),
+        ],
+    )
+    ref, _ = build_reflow_page(p, source="ocr_machine")
+    joined = "\n".join(b.text for b in ref.blocks)
+    assert "Transcendental Realism, Transcendental Idealism" not in joined
+    assert "be discerned in virtually all of his pre-critical writings." in joined
+
+
+def test_numbered_bilingual_section_heading_with_parentheses():
+    p = PageData(
+        page_num=154,
+        page_label="154",
+        width_pt=450,
+        height_pt=650,
+        text="",
+        blocks=[
+            PageBlock(
+                block_id="p0",
+                text="的必然性所给出的实质论证具有更为核心的意义。而当下亟需论证的关键问题在于：纯粹知性概念如何使经验对象的认识得以现实可能。",
+                bbox=[0.12, 0.25, 0.88, 0.28],
+            ),
+            PageBlock(
+                block_id="h1",
+                text="9.1.2 论一般先验判断力 (A132/B171 – A136/B175) 9.1.2 Von der transzendentalen",
+                bbox=[0.12, 0.34, 0.88, 0.365],
+            ),
+            PageBlock(
+                block_id="h2",
+                text="Urteilskraft überhaupt (A132/B171 – A136/B175)",
+                bbox=[0.12, 0.372, 0.65, 0.397],
+            ),
+            PageBlock(
+                block_id="p1",
+                text="第二卷乃是“一套针对判断力（Urteilskraft）的法规（Kanon）……它教导判断力将知性概念运用于现象之上”（A131/B170）。",
+                bbox=[0.12, 0.44, 0.88, 0.47],
+            ),
+        ],
+    )
+    ref, _ = build_reflow_page(p, source="native")
+    headings = [b for b in ref.blocks if b.kind == "heading"]
+    paras = [b for b in ref.blocks if b.kind == "paragraph"]
+    assert len(headings) == 1
+    assert "9.1.2 论一般先验判断力" in headings[0].text
+    assert "Urteilskraft überhaupt" in headings[0].text
+    assert len(paras) == 2
+    assert paras[0].text.startswith("的必然性所给出的实质论证")
+    assert paras[1].text.startswith("第二卷乃是")
+

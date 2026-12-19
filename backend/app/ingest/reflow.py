@@ -72,6 +72,7 @@ _CHAPTER_RE = re.compile(
     r"|§|[一二三四五六七八九十]+[、.]|[IVXLCDM]+[.、\s]|\d+(?:\.\d+)*[、.\s])",
     re.IGNORECASE,
 )
+_NUMBERED_SECTION_RE = re.compile(r"^\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\s+\S")
 _EXPLICIT_HEADER_PREFIX_RE = re.compile(
     r"^(?:第\s*[一二三四五六七八九十百零〇\d]+\s*[章篇节编部卷]"
     r"|(?:Chapter|Part|Book|Kapitel|Teil)\s+(?:One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|[IVXLCDM]+|\d+)\b"
@@ -395,10 +396,10 @@ def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, 
             and _norm_title(ln.text) not in titles
             and (
                 _is_roman_ocr_page_num(ln.text)
-                or (ln is raw[0] and len(ln.text) <= 45 and ln.height <= body_h * 1.1)
+                or (ln is raw[0] and len(ln.text) <= 65 and ln.height <= body_h * 1.1)
                 or (
                     ln.y1 <= 0.065
-                    and len(ln.text) <= 45
+                    and len(ln.text) <= 65
                     and not _ends_sentence(ln.text)
                     and ln.height <= body_h * 1.08
                 )
@@ -604,6 +605,15 @@ def _classify(
             and bool(_EXPLICIT_HEADER_PREFIX_RE.match(ln.text))
         )
 
+        numbered_section_line = (
+            bool(_NUMBERED_SECTION_RE.match(ln.text))
+            and len(ln.text) <= 140
+            and ln.height >= body_h * 0.90
+            and not _ends_sentence(ln.text)
+            and not re.search(r"[。！？；]", ln.text)
+            and (has_whitespace or ln.sublines <= 2)
+        )
+
         standalone_header = (
             allow_large_heading
             and not prose
@@ -618,6 +628,7 @@ def _classify(
             _toc_hit(ln.text, titles)
             or large
             or chapter_line
+            or numbered_section_line
             or standalone_header
             or (ln.kind == "heading" and not prose)
         )
@@ -645,7 +656,8 @@ def _expand_multiline_headings(
         heading_group[i] = group_counter
         # Only expand explicit/sparse/TOC headings, never regular prose lines.
         seed = kept[i]
-        if len(seed.text) > 72 or _ends_sentence(seed.text):
+        max_seed_len = 120 if _NUMBERED_SECTION_RE.match(seed.text) else 72
+        if len(seed.text) > max_seed_len or _ends_sentence(seed.text):
             i += 1
             continue
         j = i + 1
@@ -677,8 +689,10 @@ def _expand_multiline_headings(
             if not aligned:
                 break
             next_gap = (kept[j + 1].y0 - cur.y1) if j + 1 < n else 0.15
-            prev_is_strong_seed = bool(_EXPLICIT_HEADER_PREFIX_RE.match(seed.text)) or (
-                prev is not seed
+            prev_is_strong_seed = (
+                bool(_EXPLICIT_HEADER_PREFIX_RE.match(seed.text))
+                or bool(_NUMBERED_SECTION_RE.match(seed.text))
+                or (prev is not seed)
             )
             distinct_below = (
                 (j + 1 >= n and len(cur.text) <= 40 and cur.width <= 0.45)
@@ -918,9 +932,10 @@ def build_reflow_page(
     ends_mid_sentence = False
     for idx, (role, grp) in enumerate(groups):
         text = _join_block_lines([ln.text for ln in grp])
+        max_heading_len = 160 if _NUMBERED_SECTION_RE.match(text) else 90
         if (
             role == "heading"
-            and (len(text) > 90 or sum(ln.sublines for ln in grp) > 3)
+            and (len(text) > max_heading_len or sum(ln.sublines for ln in grp) > 3)
             and not _toc_hit(text, titles)
         ):
             role = "body"

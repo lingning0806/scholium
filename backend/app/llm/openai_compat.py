@@ -39,8 +39,7 @@ class OpenAICompatProvider(LLMProvider):
 
         effective_max_tokens = max_tokens
         if effective_max_tokens is None and (
-            self.provider_name == "deepseek"
-            or any(k in self.model.lower() for k in ("deepseek-chat", "deepseek-reasoner"))
+            self.provider_name == "deepseek" or "deepseek" in self.model.lower()
         ):
             effective_max_tokens = 8192
 
