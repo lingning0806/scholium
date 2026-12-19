@@ -25,7 +25,7 @@ on:
       installer_version:
         description: "Version string embedded in the NSIS installer filename and metadata"
         required: false
-        default: "v0.1.0-alpha"
+        default: "v0.1.0-alpha.2"
         type: string
 
 permissions:
@@ -89,9 +89,13 @@ jobs:
       - name: Build Windows portable package
         if: ${{ inputs.release_tag == '' }}
         shell: pwsh
+        env:
+          INPUT_VER: ${{ inputs.installer_version }}
         run: |
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.2" }
           python windows/build.py --out C:\scholium-build\Scholium-win-x64 --cache C:\scholium-cache --dist frontend/dist
           Compress-Archive -Path C:\scholium-build\Scholium-win-x64 -DestinationPath C:\scholium-build\Scholium-win-x64.zip -Force
+          Copy-Item -Path C:\scholium-build\Scholium-win-x64.zip -Destination "C:\scholium-build\Scholium-$ver-win-x64.zip" -Force
 
       - name: Smoke test packaged Windows zip
         if: ${{ inputs.release_tag == '' }}
@@ -104,7 +108,7 @@ jobs:
         env:
           INPUT_VER: ${{ inputs.installer_version }}
         run: |
-          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha" }
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.2" }
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
           if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
@@ -127,9 +131,14 @@ jobs:
           }
           $hash = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLower()
           $name = Split-Path -Leaf $outExe
-          "$hash  $name" | Out-File -FilePath "C:\scholium-build\SHA256SUMS.txt" -Encoding ascii -NoNewline
+          $zipPath = "C:\scholium-build\Scholium-$ver-win-x64.zip"
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          $zipName = Split-Path -Leaf $zipPath
+          "$hash  $name`n$zipHash  $zipName`n" | Out-File -FilePath "C:\scholium-build\SHA256SUMS.txt" -Encoding ascii -NoNewline
           $sizeMb = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
+          $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
           Write-Host "Built installer: $outExe ($sizeMb MiB) sha256=$hash"
+          Write-Host "Built portable zip: $zipPath ($zipMb MiB) sha256=$zipHash"
 
       - name: Silent install, smoke test, and silent uninstall
         if: ${{ inputs.release_tag == '' }}
@@ -137,7 +146,7 @@ jobs:
         env:
           INPUT_VER: ${{ inputs.installer_version }}
         run: |
-          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha" }
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.2" }
           $installer = "C:\scholium-build\Scholium-$ver-Setup-win-x64.exe"
           $installDir = "C:\scholium-installed"
           $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Scholium.lnk"
@@ -185,6 +194,7 @@ jobs:
           name: scholium-win-installer
           path: |
             C:\scholium-build\Scholium-*-Setup-win-x64.exe
+            C:\scholium-build\Scholium-*-win-x64.zip
             C:\scholium-build\SHA256SUMS.txt
           if-no-files-found: error
 
