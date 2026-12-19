@@ -309,8 +309,12 @@ export function LibraryView() {
         }}/>
       {/* 顶栏 */}
       <header
-        className="border-b px-6 py-4 flex items-center justify-between"
-        style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
+        className="border-b px-6 py-3.5 flex items-center justify-between"
+        style={{
+          borderColor: "var(--border-subtle)",
+          backgroundColor: "var(--bg-elevated)",
+          boxShadow: "var(--shadow-card)",
+        }}
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <img
@@ -336,9 +340,9 @@ export function LibraryView() {
           <button
             type="button"
             onClick={toggleTheme}
-            className="inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs rounded-[2px] cursor-pointer"
+            className="inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
             style={{
-              borderColor: "var(--border-hairline)",
+              borderColor: "var(--border-subtle)",
               backgroundColor: "var(--bg-surface)",
               color: "var(--text-primary)",
             }}
@@ -421,22 +425,24 @@ export function LibraryView() {
             </h1>
             <button type="button" aria-expanded={showImport} aria-controls="import-panel" disabled={importing}
               onClick={() => setShowImport(!showImport)}
-              className="inline-flex gap-2 items-center rounded-sm px-3 py-2 text-sm cursor-pointer bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
+              className="inline-flex gap-2 items-center rounded-md px-3.5 py-2 text-sm font-medium cursor-pointer bg-[var(--border-heavy)] text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
+              style={{ boxShadow: "var(--shadow-card)" }}>
               <FilePlus2 size={15}/>{showImport ? "收起导入" : "导入 PDF"}
             </button>
           </div>}
         {(empty || showImport) && <section ref={panel} id="import-panel" aria-label="导入本地书籍"
-          className={empty ? "mx-auto max-w-[720px] pt-[5vh] [@media(max-height:580px)]:pt-0" : "mb-6 px-4 py-4 border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"}>
+          className={empty ? "mx-auto max-w-[720px] pt-[5vh] [@media(max-height:580px)]:pt-0" : "mb-6 px-5 py-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]"}
+          style={empty ? undefined : { boxShadow: "var(--shadow-card)" }}>
           {empty && <div className="mb-6">
             <p className="text-sm text-[var(--accent-gold)] mb-2">书架尚空</p>
             <h1 className="font-editorial text-3xl font-semibold">打开第一本书</h1>
             <p className="text-sm text-[var(--text-secondary)] mt-3">打开 PDF 或 EPUB 就能阅读和记笔记，无需配置 AI。原件只读，笔记保存在独立书包。</p>
           </div>}
           <form onSubmit={handleImport}>
-            {localFileImport && <div className="mb-3 flex flex-wrap items-center gap-3 rounded-sm border border-dashed border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-4">
+            {localFileImport && <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 px-5 py-5">
               <button type="button" disabled={!canPick} onClick={() => picker.current?.click()}
                 aria-keyshortcuts="Control+O Meta+O" title="支持 PDF 或 EPUB · Ctrl+O / ⌘O"
-                className="inline-flex items-center gap-2 cursor-pointer text-sm px-3 py-2 rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
+                className="inline-flex items-center gap-2 cursor-pointer text-sm font-medium px-3.5 py-2 rounded-md bg-[var(--border-heavy)] text-[var(--bg-canvas)] transition-opacity hover:opacity-90">
                 <FilePlus2 size={15}/>{file ? "重新选择" : "选择 PDF"}
               </button>
               <FolderImport disabled={!canPick} onImported={() => { setShowImport(true); refreshBooks(); }}/>
@@ -500,7 +506,7 @@ export function LibraryView() {
             <div className="flex items-center flex-wrap gap-x-4 gap-y-2">
               <h2 className="font-editorial text-lg font-semibold">第一次用星注？</h2>
               <button type="button" disabled={!canPick} onClick={() => void trySample()}
-                className="inline-flex gap-1.5 items-center cursor-pointer text-sm rounded-sm px-3 py-2 bg-[var(--accent-gold)] text-[var(--bg-elevated)] hover:underline">
+                className="inline-flex gap-1.5 items-center cursor-pointer text-sm font-medium rounded-md px-3.5 py-2 bg-[var(--accent-gold)] text-[var(--bg-elevated)] transition-opacity hover:opacity-90">
                 <BookOpen size={15}/>试读《两只钟》
               </button>
               <span className="text-xs text-[var(--text-secondary)]">加入书架 · 无需联网</span>
@@ -514,18 +520,22 @@ export function LibraryView() {
           {errorMsg.startsWith("文件不存在") ? "找不到 PDF。请确认文件已下载到本机，再重新复制路径。" : errorMsg}
         </p>}
         {unavailable && <button className="text-sm cursor-pointer underline" onClick={loadData}>重新加载书架</button>}
-        {!loading && !unavailable && !empty && <section aria-label="书目" className="border-y border-[var(--border-hairline)]">
-              <div className="divide-y divide-[var(--border-hairline)]">
-                {books.map((book) => (
+        {!loading && !unavailable && !empty && <section aria-label="书目" className="space-y-3">
+              <div className="flex flex-col gap-3">
+                {books.map((book) => {
+                  const spine = book.prelude_status === "ready" ? "gold" : !book.has_text_layer ? "slate" : "default";
+                  return (
                   <div
                     key={book.book_id}
                     id={"library-book-" + book.book_id}
                     tabIndex={-1}
                     data-located={located === book.book_id || undefined}
-                    className="py-5 px-2 flex flex-wrap items-center justify-between gap-4 hover:bg-[var(--bg-elevated)] transition-colors"
-                    style={{ borderColor: "var(--border-hairline)",
+                    data-spine={spine}
+                    className="library-book-card py-4 pl-5 pr-4 flex flex-wrap items-center justify-between gap-4"
+                    style={{
                       outline: located === book.book_id ? "2px solid var(--accent-gold)" : undefined,
-                      outlineOffset: "-2px" }}
+                      outlineOffset: "-2px",
+                    }}
                   >
                     {manage && <input type="checkbox" aria-label={`选择《${book.title}》`} disabled={managing}
                       checked={ids.includes(book.book_id)} onChange={e => setSelected(e.target.checked ?
@@ -553,16 +563,16 @@ export function LibraryView() {
                           {book.title}
                         </button>
                         <span
-                          className="font-index text-[11px] border px-1.5 py-0.5 rounded-[2px]"
+                          className="font-index text-[11px] px-2 py-0.5 rounded-full"
                           style={{
-                            borderColor: "var(--border-hairline)",
+                            backgroundColor: "var(--bg-track)",
                             color: "var(--text-secondary)",
                           }}
                         >
                           {book.source_type === "epub" ? "EPUB" : book.has_text_layer ? (book.language === "und" ? "PDF" : book.language.toUpperCase()) : "扫描件"} · {book.page_count} 页
                         </span>
                         <span
-                          className="font-index text-[11px] px-1.5 py-0.5 rounded-[2px]"
+                          className="font-index text-[11px] px-2 py-0.5 rounded-full"
                           style={{
                             backgroundColor:
                               book.prelude_status === "ready"
@@ -601,10 +611,11 @@ export function LibraryView() {
                       {(book.has_text_layer || book.prelude_status === "ready") && <button
                         type="button"
                         onClick={() => void openFromShelf(book.book_id, "prelude")}
-                        className="border px-3 py-1.5 text-xs rounded-[2px] cursor-pointer"
+                        className="border px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                         style={{
-                          borderColor: "var(--border-hairline)",
-                          backgroundColor: "var(--bg-canvas)",
+                          borderColor: "var(--border-subtle)",
+                          backgroundColor: "var(--bg-surface)",
+                          color: "var(--text-primary)",
                         }}
                       >
                         导读台
@@ -612,7 +623,7 @@ export function LibraryView() {
                       <button
                         type="button"
                         onClick={() => void openFromShelf(book.book_id, "reader")}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded-[2px] cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md cursor-pointer transition-opacity hover:opacity-90"
                         style={{
                           backgroundColor: "var(--accent-gold)",
                           color: "var(--bg-elevated)",
@@ -625,7 +636,7 @@ export function LibraryView() {
                         aria-expanded={details === book.book_id} onClick={() => setDetails(details === book.book_id ? "" : book.book_id)}
                         className="cursor-pointer p-2 text-[var(--text-secondary)]"><MoreHorizontal size={16}/></button>
                     </div>
-                    {details === book.book_id && <div className="basis-full min-w-0 flex flex-wrap items-center gap-4 text-xs text-[var(--text-secondary)]">
+                    {details === book.book_id && <div className="basis-full min-w-0 flex flex-wrap items-center gap-4 text-xs text-[var(--text-secondary)] pt-3 mt-1 border-t border-[var(--border-subtle)]">
                       <span className="flex-1 min-w-0 break-all">{book.local_copy ? "书库副本（移除书包时保留）" : "原件路径"} · {book.source_abs_path}</span>
                       <PackBackup bookId={book.book_id}/>
                       <button type="button" onClick={() => handleDelete(book)} className="inline-flex gap-1 items-center cursor-pointer text-[var(--accent-vermilion)]">
@@ -633,7 +644,8 @@ export function LibraryView() {
                       </button>
                     </div>}
                   </div>
-                ))}
+                  );
+                })}
               </div>
         </section>}
       </main>

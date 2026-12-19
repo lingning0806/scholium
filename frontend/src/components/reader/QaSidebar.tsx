@@ -1117,8 +1117,8 @@ export function QaSidebar() {
                 onClick={() => void handleNewThread()}
                 disabled={streaming}
                 title="新建对话"
-                className="border p-1 rounded-[2px] cursor-pointer shrink-0"
-                style={{ borderColor: "var(--border-hairline)" }}
+                className="border p-1.5 rounded-md cursor-pointer shrink-0 transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-subtle)" }}
               >
                 <Plus size={13} />
               </button>
@@ -1140,9 +1140,9 @@ export function QaSidebar() {
               type="button"
               disabled={!aiConfig || savingConn || streaming || testingConn}
               onClick={openDrawer}
-              className="flex items-center gap-1 border px-1.5 py-0.5 rounded-[2px] cursor-pointer shrink-0 font-index text-[10.5px] whitespace-nowrap"
+              className="flex items-center gap-1 border px-2 py-1 rounded-md cursor-pointer shrink-0 font-index text-[10.5px] whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                borderColor: connOpen ? "var(--accent-gold)" : "var(--border-hairline)",
+                borderColor: connOpen ? "var(--accent-gold)" : "var(--border-subtle)",
                 backgroundColor: connOpen ? "var(--accent-gold-soft)" : "var(--bg-canvas)",
                 color: "var(--text-primary)",
               }}
@@ -1156,8 +1156,8 @@ export function QaSidebar() {
                   onClick={() => void handleDeleteThread(activeThread.thread_id)}
                   disabled={streaming}
                   title="删除当前对话"
-                  className="border p-1 rounded-[2px] cursor-pointer shrink-0"
-                  style={{ borderColor: "var(--border-hairline)", color: "var(--text-muted)" }}
+                  className="border p-1 rounded-md cursor-pointer shrink-0 transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
                 >
                   <Trash2 size={12} />
                 </button>
@@ -1166,9 +1166,9 @@ export function QaSidebar() {
             {effectiveSessionId ? (
               <div className="flex items-center gap-1 shrink-0">
                 <span
-                  className="font-index text-[10px] px-1.5 py-0.5 border rounded-[2px]"
+                  className="font-index text-[10px] px-2 py-0.5 border rounded-full"
                   style={{
-                    borderColor: "var(--border-hairline)",
+                    borderColor: "var(--border-subtle)",
                     color: "var(--text-secondary)",
                     backgroundColor: "var(--bg-surface)",
                   }}
@@ -1181,8 +1181,8 @@ export function QaSidebar() {
                   onClick={() => void handleResetNativeSession()}
                   disabled={streaming}
                   title="重置原生 --resume 会话"
-                  className="border p-1 rounded-[2px] cursor-pointer disabled:opacity-40"
-                  style={{ borderColor: "var(--border-hairline)", color: "var(--text-muted)" }}
+                  className="border p-1 rounded-md cursor-pointer disabled:opacity-40 transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
                 >
                   <RotateCcw size={11} />
                 </button>
@@ -1201,10 +1201,7 @@ export function QaSidebar() {
             </label>}
             {!needOcr && !ocrRevision && !includeOcr && <>
             <div className="flex items-center justify-between gap-2 text-[11px] min-w-0">
-              <div
-                className="inline-flex border rounded-[2px] overflow-hidden shrink-0"
-                style={{ borderColor: "var(--border-hairline)" }}
-              >
+              <div className="editorial-segment shrink-0">
                 <button
                   type="button"
                   disabled={streaming || savingConn || connOpen}
@@ -1364,16 +1361,16 @@ export function QaSidebar() {
           {/* 底部输入与原生 Harness 模型/推理强度直切区 */}
           <form
             onSubmit={handleSend}
-            className="qa-composer border-t px-2.5 py-2 space-y-1.5 shrink-0 min-w-0 max-h-[68%] overflow-auto"
-            style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
+            className="qa-composer border-t px-3 py-2.5 space-y-2 shrink-0 min-w-0 max-h-[68%] overflow-auto"
+            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
           >
             <div className="qa-selectors text-xs">
               <label className="flex shrink-0 items-center gap-1">
                 <span className="sr-only">阅读方式</span>
                 <select aria-label="阅读方式" title="阅读方式 · 自动根据问题选择，也可手动切换" value={readingChoice} disabled={streaming}
                   onChange={e => { setReadingChoice(e.target.value as ReadingChoice); setErrorMsg(null); }}
-                  className="border rounded-sm px-1 py-1 cursor-pointer"
-                  style={{ background: "var(--bg-canvas)", borderColor: "var(--border-hairline)" }}>
+                  className="border rounded-lg px-2 py-1 cursor-pointer transition-colors"
+                  style={{ background: "var(--bg-elevated)", borderColor: "var(--border-subtle)", boxShadow: "var(--shadow-card)" }}>
                   {Object.entries(readingNames).map(([value, label]) =>
                     <option key={value} value={value}>{value === "auto" ? "自动模式" : label}</option>)}
                 </select>
@@ -1445,7 +1442,7 @@ export function QaSidebar() {
 
             {activeSelection ? (
               <div
-                className="border px-2 py-1 text-xs flex items-center justify-between gap-2 rounded-[2px] min-w-0"
+                className="border px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 rounded-lg min-w-0"
                 style={{
                   borderColor: "var(--accent-gold)",
                   backgroundColor: "var(--accent-gold-soft)",
@@ -1474,7 +1471,7 @@ export function QaSidebar() {
             ) : null}
 
             {errorMsg && (
-              <div role="alert" className="flex gap-2 items-start rounded-sm border px-2 py-1.5 text-xs"
+              <div role="alert" className="flex gap-2 items-start rounded-lg border px-2.5 py-1.5 text-xs"
                 style={{ color: "var(--accent-vermilion)", background: "var(--accent-vermilion-soft)" }}>
                 <span className="break-words min-w-0 flex-1 max-h-16 overflow-auto">{errorMsg}</span>
                 {!offlineTrial && <button type="button" onClick={openDrawer} className="cursor-pointer underline">检查连接</button>}
@@ -1506,11 +1503,12 @@ export function QaSidebar() {
                 }}
                 placeholder={`针对第 ${activeSelection?.page_num ?? panes.primary.currentPage} 页提问…`}
                 title="Enter 发送，Shift+Enter 换行"
-                className="qa-input flex-1 min-w-0 border px-2.5 py-1.5 rounded-[2px] resize-none outline-none"
+                className="qa-input flex-1 min-w-0 border px-3 py-2 rounded-lg resize-none outline-none transition-colors focus:border-[var(--accent-gold)]"
                 style={{
-                  borderColor: "var(--border-hairline)",
-                  backgroundColor: "var(--bg-canvas)",
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
                   color: "var(--text-primary)",
+                  boxShadow: "var(--shadow-card)",
                 }}
               />
               {streaming ? (
@@ -1518,7 +1516,7 @@ export function QaSidebar() {
                   type="button"
                   onClick={() => abortRef.current?.abort()}
                   title="停止生成"
-                  className="border px-3 py-2 rounded-[2px] cursor-pointer shrink-0"
+                  className="border px-3 py-2 rounded-lg cursor-pointer shrink-0 transition-colors hover:bg-[var(--accent-vermilion-soft)]"
                   style={{
                     borderColor: "var(--accent-vermilion)",
                     color: "var(--accent-vermilion)",
@@ -1532,10 +1530,11 @@ export function QaSidebar() {
                   type="submit"
                   aria-label={confirmation ? "确认发送" : "发送提问"}
                   disabled={needOcr || !question.trim() || savingConn || !aiConfig}
-                  className="px-3 py-2 rounded-[2px] cursor-pointer disabled:opacity-40 shrink-0"
+                  className="px-3 py-2 rounded-lg cursor-pointer disabled:opacity-40 shrink-0 transition-opacity hover:opacity-90"
                   style={{
                     backgroundColor: "var(--border-heavy)",
                     color: "var(--bg-canvas)",
+                    boxShadow: "var(--shadow-card)",
                   }}
                 >
                   {confirmation ? <span className="text-xs">确认</span> : <Send size={14} />}

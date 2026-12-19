@@ -37,7 +37,7 @@ function ReadingTool({ label, short, icon: Icon, title, onClick }: {
 }) {
   const [before, after] = label.split(short);
   return <button type="button" aria-label={label} title={title ?? label} onClick={onClick}
-    className="inline-flex items-center gap-1 border px-2 py-1 rounded-sm cursor-pointer">
+    className="inline-flex items-center gap-1 border border-transparent px-2 py-1 rounded-md cursor-pointer transition-colors text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
     <Icon size={14}/>
     <span className="tool-name"><span className="tool-extra">{before}</span>{short}<span className="tool-extra">{after}</span></span>
   </button>;
@@ -285,37 +285,33 @@ export function ReaderWorkbench() {
         <button type="button" className="cursor-pointer shrink-0 py-1 hover:underline"
           onClick={() => setFocus(false)}>退出沉浸 · Esc</button>
       </header> : <header
-        className="reader-bar border-b px-3 py-2 flex items-center justify-between gap-2 shrink-0 text-xs"
-        style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
+        className="reader-bar border-b px-3.5 py-2 flex items-center justify-between gap-2 shrink-0 text-xs"
+        style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
       >
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={closeBook}
-            className="inline-flex items-center gap-1 border px-2 py-1 rounded-[2px] cursor-pointer"
-            style={{ borderColor: "var(--border-hairline)" }}
+            className="inline-flex items-center gap-1 border border-transparent px-2 py-1 rounded-md cursor-pointer transition-colors text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <ArrowLeft size={12} />
             书架
           </button>
 
-          <div
-            className="inline-flex border rounded-[2px] overflow-hidden"
-            style={{ borderColor: "var(--border-hairline)" }}
-          >
+          <div className="editorial-segment">
             <button
               type="button"
               title="导读台"
+              data-active="false"
               onClick={() => setViewMode("prelude")}
-              className="px-2 py-1 cursor-pointer"
-              style={{ backgroundColor: "var(--bg-canvas)" }}
+              className="px-2.5 py-1 cursor-pointer"
             >
               导读台
             </button>
             <button
               type="button"
-              className="px-2 py-1 font-medium"
-              style={{ backgroundColor: "var(--border-heavy)", color: "var(--bg-canvas)" }}
+              data-active="true"
+              className="px-2.5 py-1"
             >
               精读台
             </button>
@@ -328,8 +324,7 @@ export function ReaderWorkbench() {
               setLeftCollapsed(!hideLeft);
             }}
             title="折叠/展开左栏" aria-label="目录" aria-expanded={!hideLeft}
-            className="border p-1 rounded-[2px] cursor-pointer"
-            style={{ borderColor: "var(--border-hairline)" }}
+            className="border border-transparent p-1.5 rounded-md cursor-pointer transition-colors text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <PanelLeft size={14} />
           </button>
@@ -348,9 +343,9 @@ export function ReaderWorkbench() {
               onChange={(e) => setPageInput(e.target.value)}
               aria-label="跳转页码"
               placeholder={String(curPage)}
-              className="w-11 border px-1.5 py-0.5 text-center font-index rounded-[2px]"
+              className="w-11 border px-1.5 py-0.5 text-center font-index rounded-md transition-colors focus:border-[var(--accent-gold)] focus:outline-none"
               style={{
-                borderColor: "var(--border-hairline)",
+                borderColor: "var(--border-subtle)",
                 backgroundColor: "var(--bg-canvas)",
               }}
             />
@@ -363,34 +358,25 @@ export function ReaderWorkbench() {
             <div
               role="group"
               aria-label="阅读视图"
-              className="inline-flex items-center border rounded-[2px] overflow-hidden"
-              style={{ borderColor: "var(--border-hairline)" }}
+              className="editorial-segment"
             >
               <button
                 type="button"
                 aria-pressed={effectiveMode === "pdf"}
+                data-active={effectiveMode === "pdf" ? "true" : "false"}
                 onClick={() => switchRenderMode("pdf")}
                 title="按原版 PDF 页面渲染"
-                className="px-2 py-0.5 cursor-pointer"
-                style={{
-                  backgroundColor: effectiveMode === "pdf" ? "var(--border-heavy)" : "var(--bg-canvas)",
-                  color: effectiveMode === "pdf" ? "var(--bg-canvas)" : "var(--text-secondary)",
-                  fontWeight: effectiveMode === "pdf" ? 600 : 400,
-                }}
+                className="px-2.5 py-0.5 cursor-pointer"
               >
                 原版
               </button>
               <button
                 type="button"
                 aria-pressed={effectiveMode === "reflow"}
+                data-active={effectiveMode === "reflow" ? "true" : "false"}
                 onClick={() => switchRenderMode("reflow")}
                 title="按电子书式流式排版自动折行，支持 Aa 调节字体与版心"
-                className="px-2 py-0.5 cursor-pointer"
-                style={{
-                  backgroundColor: effectiveMode === "reflow" ? "var(--border-heavy)" : "var(--bg-canvas)",
-                  color: effectiveMode === "reflow" ? "var(--bg-canvas)" : "var(--text-secondary)",
-                  fontWeight: effectiveMode === "reflow" ? 600 : 400,
-                }}
+                className="px-2.5 py-0.5 cursor-pointer"
               >
                 重排
               </button>
@@ -399,8 +385,8 @@ export function ReaderWorkbench() {
 
           {effectiveMode === "pdf" && (
             <div
-              className="inline-flex items-center border rounded-[2px]"
-              style={{ borderColor: "var(--border-hairline)" }}
+              className="inline-flex items-center border rounded-md bg-[var(--bg-canvas)]"
+              style={{ borderColor: "var(--border-subtle)" }}
             >
               <button
                 type="button"
@@ -427,7 +413,7 @@ export function ReaderWorkbench() {
         </div>
 
         {/* 右侧工具 */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {effectiveMode === "reflow" && compareCandidates.length > 0 && compareEditionId ? (
             <>
               <button
@@ -440,7 +426,7 @@ export function ReaderWorkbench() {
                     : `整页按段展开 ${compareSummary?.short_label ?? ""} 对照`
                 }
                 onClick={() => setInterleavedMode(!interleavedMode)}
-                className="inline-flex items-center gap-1 border px-2 py-1 rounded-sm cursor-pointer"
+                className="inline-flex items-center gap-1 border px-2 py-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                 style={{
                   borderColor: interleavedMode ? "var(--accent-gold)" : "transparent",
                   backgroundColor: interleavedMode ? "var(--accent-gold-soft)" : undefined,
@@ -457,9 +443,9 @@ export function ReaderWorkbench() {
                   aria-label="切换对照版本"
                   value={compareEditionId}
                   onChange={(e) => setCompareEdition(e.target.value)}
-                  className="border px-1 py-0.5 rounded-[2px] text-[11px] font-index max-w-[66px]"
+                  className="border px-1.5 py-0.5 rounded-md text-[11px] font-index max-w-[66px]"
                   style={{
-                    borderColor: "var(--border-hairline)",
+                    borderColor: "var(--border-subtle)",
                     backgroundColor: "var(--bg-canvas)",
                     color: "var(--text-primary)",
                   }}
@@ -478,9 +464,9 @@ export function ReaderWorkbench() {
             aria-label="多语言版本管理"
             title="管理或切换多语言平行版本（如英文原版、德文原典）"
             onClick={() => setEditionModalOpen(true)}
-            className="inline-flex items-center gap-1 border px-2 py-1 rounded-sm cursor-pointer"
+            className="inline-flex items-center gap-1 border px-2 py-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
             style={{
-              borderColor: editions.length > 1 ? "var(--border-hairline)" : "transparent",
+              borderColor: editions.length > 1 ? "var(--border-subtle)" : "transparent",
               backgroundColor: activeEditionId !== "primary" ? "var(--accent-gold-soft)" : undefined,
               color: activeEditionId !== "primary" ? "var(--accent-gold)" : "var(--text-secondary)",
             }}
@@ -496,6 +482,7 @@ export function ReaderWorkbench() {
               )}
             </span>
           </button>
+          <span className="reader-bar-sep" aria-hidden="true" />
           {activeEditionId === "primary" && !isEpub && !!manifest.primary_doc.textless_pages?.length && <ReadingTool label="识别与笔记" short="识别" icon={ScanText}
             title="本地识别、校订和页批注" onClick={() => {
               if (compact) setShowToc(false);
@@ -506,11 +493,11 @@ export function ReaderWorkbench() {
           <ReadingTool label="全书笔记" short="笔记" icon={NotebookPen} onClick={()=>study.current?.("全书笔记")}/>
           <ReadingTool label="全书检索" short="检索" icon={Search} title="搜索全书正文关键词"
             onClick={() => setSearchOpen(v => !v)}/>
+          <span className="reader-bar-sep" aria-hidden="true" />
 
           {effectiveMode === "pdf" && (
             <button type="button" aria-label="PDF 自适应底色" aria-pressed={!original}
-              className="border px-2 py-1 rounded-sm cursor-pointer"
-              style={{ borderColor: "var(--border-hairline)" }}
+              className="border border-transparent px-2 py-1 rounded-md cursor-pointer transition-colors text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               title={original ? "切换为跟随阅读主题" : "查看原始颜色，适合核对插图与照片"}
               onClick={() => {
                 savePreference("scholium.pdf.tone", original ? "auto" : "original");
@@ -520,7 +507,8 @@ export function ReaderWorkbench() {
             </button>
           )}
           <button type="button" aria-label="沉浸阅读" title="沉浸阅读 (F8)，全屏可按 F11"
-            aria-keyshortcuts="F8" onClick={() => setFocus(true)} className="border p-1 rounded-sm cursor-pointer">
+            aria-keyshortcuts="F8" onClick={() => setFocus(true)}
+            className="border border-transparent p-1.5 rounded-md cursor-pointer transition-colors text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
             <Maximize2 size={13}/>
           </button>
           <ReadingSettings
@@ -532,8 +520,7 @@ export function ReaderWorkbench() {
             type="button"
             aria-label="切换日夜主题"
             onClick={toggleTheme}
-            className="border p-1 rounded-[2px] cursor-pointer"
-            style={{ borderColor: "var(--border-hairline)" }}
+            className="border border-transparent p-1.5 rounded-md cursor-pointer transition-colors text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {theme === "paper" ? <Moon size={13} /> : <Sun size={13} />}
           </button>
@@ -545,8 +532,7 @@ export function ReaderWorkbench() {
               else setRightCollapsed(!rightCollapsed);
             }}
             title="折叠/展开右栏" aria-label="伴读与笔记" aria-expanded={!hideRight}
-            className="border p-1 rounded-[2px] cursor-pointer"
-            style={{ borderColor: "var(--border-hairline)" }}
+            className="border border-transparent p-1.5 rounded-md cursor-pointer transition-colors text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <PanelRight size={14} />
           </button>

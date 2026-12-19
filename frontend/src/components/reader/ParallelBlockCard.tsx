@@ -435,9 +435,9 @@ export function ParallelBlockCard({
               onClick={() => onOpenSourcePage(targetEditionId, firstFragPage)}
               title={`查看 ${targetShortLabel} 第 ${firstFragPage} 页原版`}
               data-parallel-open-source={sourceSegmentId}
-              className="px-1.5 py-0.5 rounded-[2px] border font-semibold cursor-pointer hover:underline"
+              className="px-2 py-0.5 rounded-md border font-semibold cursor-pointer hover:underline transition-colors"
               style={{
-                borderColor: "var(--border-hairline)",
+                borderColor: "var(--border-subtle)",
                 backgroundColor: "var(--bg-elevated)",
                 color: "var(--accent-gold)",
               }}
@@ -447,9 +447,9 @@ export function ParallelBlockCard({
             </button>
           ) : (
             <span
-              className="px-1.5 py-0.5 rounded-[2px] border font-semibold"
+              className="px-2 py-0.5 rounded-md border font-semibold"
               style={{
-                borderColor: "var(--border-hairline)",
+                borderColor: "var(--border-subtle)",
                 backgroundColor: "var(--bg-elevated)",
                 color: "var(--accent-gold)",
               }}
@@ -532,9 +532,9 @@ export function ParallelBlockCard({
               type="button"
               data-term-audit-toggle={sourceSegmentId}
               onClick={() => setTermPanelOpen((v) => !v)}
-              className="inline-flex items-center gap-1 border px-1.5 py-0.5 rounded-[2px] cursor-pointer"
+              className="inline-flex items-center gap-1 border px-2 py-0.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                borderColor: "var(--border-hairline)",
+                borderColor: "var(--border-subtle)",
                 backgroundColor: termPanelOpen ? "var(--accent-gold-soft)" : "var(--bg-elevated)",
                 color:
                   termAuditError || (termAudit && termAudit.mismatch_count > 0)
@@ -566,9 +566,9 @@ export function ParallelBlockCard({
                 void handleRunTranslationCheck(false);
               }
             }}
-            className="inline-flex items-center gap-1 border px-1.5 py-0.5 rounded-[2px] cursor-pointer disabled:opacity-40"
+            className="inline-flex items-center gap-1 border px-2 py-0.5 rounded-md cursor-pointer disabled:opacity-40 transition-colors hover:bg-[var(--bg-hover)]"
             style={{
-              borderColor: "var(--border-hairline)",
+              borderColor: "var(--border-subtle)",
               backgroundColor:
                 checkPanelOpen || checkResult ? "var(--accent-gold-soft)" : "var(--bg-elevated)",
               color:
@@ -603,9 +603,9 @@ export function ParallelBlockCard({
               type="button"
               onClick={onFlip}
               disabled={controlsDisabled}
-              className="inline-flex items-center gap-1 border px-1.5 py-0.5 rounded-[2px] cursor-pointer disabled:opacity-40"
+              className="inline-flex items-center gap-1 border px-2 py-0.5 rounded-md cursor-pointer disabled:opacity-40 transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                borderColor: "var(--border-hairline)",
+                borderColor: "var(--border-subtle)",
                 backgroundColor: "var(--bg-elevated)",
                 color: "var(--text-primary)",
               }}
@@ -618,9 +618,9 @@ export function ParallelBlockCard({
             <button
               type="button"
               onClick={onExpand}
-              className="inline-flex items-center gap-1 border px-1.5 py-0.5 rounded-[2px] cursor-pointer"
+              className="inline-flex items-center gap-1 border px-2 py-0.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                borderColor: "var(--border-hairline)",
+                borderColor: "var(--border-subtle)",
                 backgroundColor: "var(--bg-elevated)",
                 color: "var(--text-primary)",
               }}
@@ -633,9 +633,9 @@ export function ParallelBlockCard({
             type="button"
             disabled={isWaiting}
             onClick={() => setReanchorOpen((v) => !v)}
-            className="inline-flex items-center gap-1 border px-1.5 py-0.5 rounded-[2px] cursor-pointer disabled:opacity-40"
+            className="inline-flex items-center gap-1 border px-2 py-0.5 rounded-md cursor-pointer disabled:opacity-40 transition-colors hover:bg-[var(--bg-hover)]"
             style={{
-              borderColor: "var(--border-hairline)",
+              borderColor: "var(--border-subtle)",
               backgroundColor: reanchorOpen ? "var(--accent-gold-soft)" : "var(--bg-elevated)",
               color: "var(--text-secondary)",
             }}
@@ -648,9 +648,9 @@ export function ParallelBlockCard({
             type="button"
             onClick={onCollapse}
             aria-label={mode === "flipped" ? "恢复原文" : "收起对照"}
-            className="inline-flex items-center gap-0.5 border px-1.5 py-0.5 rounded-[2px] cursor-pointer"
+            className="inline-flex items-center gap-0.5 border px-2 py-0.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
             style={{
-              borderColor: "var(--border-hairline)",
+              borderColor: "var(--border-subtle)",
               backgroundColor: "var(--bg-elevated)",
               color: "var(--text-secondary)",
             }}

@@ -729,17 +729,19 @@ button:focus-visible, summary:focus-visible {
 }
 
 .reflow-parallel-card {
-  margin-top: calc(var(--reflow-gap, 14px) * -0.25);
+  margin-top: calc(var(--reflow-gap, 14px) * -0.18);
   margin-bottom: var(--reflow-gap, 14px);
-  padding: 10px 14px;
-  border-left: 2px solid var(--accent-gold);
-  border-top: 1px solid var(--border-hairline);
-  border-right: 1px solid var(--border-hairline);
-  border-bottom: 1px solid var(--border-hairline);
-  border-radius: 0 3px 3px 0;
+  padding: 12px 16px;
+  border-left: 3px solid var(--accent-gold);
+  border-top: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 4px 10px 10px 4px;
   background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
   font-size: 0.91em;
   line-height: 1.72;
+  transition: box-shadow 160ms ease, border-color 160ms ease;
 }
 
 .reflow-parallel-flipped {
@@ -756,9 +758,9 @@ button:focus-visible, summary:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 6px;
-  padding-bottom: 5px;
-  border-bottom: 1px dashed var(--border-hairline);
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border-subtle);
 }
 
 .reflow-parallel-body {
@@ -860,22 +862,24 @@ button:focus-visible, summary:focus-visible {
 .harness-picker-trigger {
   width: 100%;
   min-width: 0;
-  min-height: 30px;
+  min-height: 32px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 7px;
+  gap: 6px;
+  padding: 4px 9px;
   overflow: hidden;
-  border-radius: 3px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-canvas);
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
   color: var(--text-primary);
+  box-shadow: var(--shadow-card);
   font-size: 12px;
   cursor: pointer;
-  transition: border-color 120ms ease, background-color 120ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 .harness-picker-trigger:hover:not(:disabled) {
-  border-color: var(--border-heavy);
+  border-color: var(--border-hairline);
+  box-shadow: var(--shadow-card-hover);
 }
 .harness-picker-trigger:disabled {
   opacity: 0.6;
@@ -898,9 +902,9 @@ button:focus-visible, summary:focus-visible {
 
 .harness-effort-badge {
   flex-shrink: 0;
-  padding: 0 5px;
-  border-radius: 2px;
-  border: 1px solid var(--border-hairline);
+  padding: 0 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-subtle);
   background: var(--accent-gold-soft);
   color: var(--accent-gold);
   font-family: var(--font-mono);
@@ -910,8 +914,8 @@ button:focus-visible, summary:focus-visible {
 
 .harness-warn-badge {
   flex-shrink: 0;
-  padding: 0 4px;
-  border-radius: 2px;
+  padding: 0 6px;
+  border-radius: 9999px;
   background: var(--accent-vermilion-soft);
   color: var(--accent-vermilion);
   font-family: var(--font-mono);
@@ -924,11 +928,11 @@ button:focus-visible, summary:focus-visible {
   z-index: 1200;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--border-heavy);
-  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   background: var(--bg-elevated);
   color: var(--text-primary);
-  box-shadow: 0 14px 36px rgba(24, 18, 12, 0.22);
+  box-shadow: 0 18px 44px rgba(24, 18, 12, 0.20), 0 2px 8px rgba(24, 18, 12, 0.06);
   overflow: hidden;
   font-size: 12px;
 }
@@ -963,6 +967,79 @@ button:focus-visible, summary:focus-visible {
   font-size: 10px;
   letter-spacing: 0.04em;
   color: var(--text-muted);
+}
+
+/* 书架书房纸卡（去终端风，带克制微影与 3px 书脊色条） */
+.library-book-card {
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  transition: box-shadow 160ms ease, border-color 160ms ease, transform 160ms ease;
+}
+.library-book-card:hover {
+  border-color: var(--border-hairline);
+  box-shadow: var(--shadow-card-hover);
+  transform: translateY(-1px);
+}
+.library-book-card::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background-color: var(--border-hairline);
+}
+.library-book-card[data-spine="gold"]::before {
+  background-color: var(--accent-gold);
+}
+.library-book-card[data-spine="slate"]::before {
+  background-color: var(--accent-slate);
+}
+
+/* 温润分段控件（Segmented Control） */
+.editorial-segment {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background-color: var(--bg-track);
+  border: 1px solid var(--border-subtle);
+}
+.editorial-segment > button {
+  border-radius: 6px;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.editorial-segment > button[data-active="true"] {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-control);
+}
+.editorial-segment > button[data-active="false"] {
+  background-color: transparent;
+  color: var(--text-secondary);
+}
+.editorial-segment > button[data-active="false"]:hover {
+  color: var(--text-primary);
+}
+
+/* 精读台顶栏柔和工具按钮与分组隔断 */
+.reader-bar {
+  box-shadow: 0 1px 0 var(--border-subtle), 0 3px 10px rgba(42, 34, 22, 0.03);
+}
+[data-theme="dark"] .reader-bar {
+  box-shadow: 0 1px 0 var(--border-subtle), 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+.reader-bar-sep {
+  width: 1px;
+  height: 16px;
+  background-color: var(--border-subtle);
+  flex-shrink: 0;
+  margin: 0 2px;
 }
 
 .harness-model-row {

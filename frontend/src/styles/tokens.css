@@ -28,7 +28,12 @@
   --accent-slate-soft: rgba(67, 86, 109, 0.12);
 
   --border-hairline: #d6cdbb;
+  --border-subtle: rgba(182, 168, 144, 0.45);
   --border-heavy: #2a2621;
+  --bg-track: rgba(150, 111, 45, 0.08);
+  --shadow-card: 0 1px 2px rgba(42, 34, 22, 0.04), 0 4px 12px rgba(42, 34, 22, 0.03);
+  --shadow-card-hover: 0 2px 6px rgba(42, 34, 22, 0.06), 0 8px 20px rgba(42, 34, 22, 0.05);
+  --shadow-control: 0 1px 3px rgba(42, 34, 22, 0.10);
 
   --pdf-page-shadow: 0 1px 2px rgba(55, 43, 25, .08), 0 5px 16px rgba(55, 43, 25, .07);
   --selection-bg: rgba(150, 111, 45, 0.28);
@@ -61,7 +66,12 @@
   --accent-slate-soft: rgba(147, 179, 214, 0.16);
 
   --border-hairline: #233856;
+  --border-subtle: rgba(147, 179, 214, 0.16);
   --border-heavy: #c9b995;
+  --bg-track: rgba(255, 255, 255, 0.05);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.22), 0 6px 16px rgba(0, 0, 0, 0.18);
+  --shadow-card-hover: 0 3px 8px rgba(0, 0, 0, 0.28), 0 10px 24px rgba(0, 0, 0, 0.24);
+  --shadow-control: 0 1px 3px rgba(0, 0, 0, 0.35);
 
   --pdf-page-shadow: 0 1px 2px rgba(0, 0, 0, .24), 0 6px 20px rgba(0, 0, 0, .26);
   --selection-bg: rgba(216, 184, 106, 0.34);

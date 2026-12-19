@@ -475,11 +475,12 @@ export function HarnessModelPicker({
                               setOpen(false);
                               onOpenConnections();
                             }}
-                            className="w-full px-2 py-1.5 rounded-sm border cursor-pointer text-center"
+                            className="w-full px-2.5 py-1.5 rounded-lg border cursor-pointer text-center font-medium transition-colors hover:bg-[var(--bg-hover)]"
                             style={{
-                              borderColor: "var(--border-heavy)",
-                              backgroundColor: "var(--bg-canvas)",
+                              borderColor: "var(--border-subtle)",
+                              backgroundColor: "var(--bg-elevated)",
                               color: "var(--text-primary)",
+                              boxShadow: "var(--shadow-card)",
                             }}
                           >
                             前往连接设置填写
