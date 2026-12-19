@@ -35,19 +35,19 @@ class Settings(BaseSettings):
         default="gemini", validation_alias="SCHOLIUM_PRELUDE_PROVIDER"
     )
     prelude_model: str = Field(
-        default="gemini-4-neon", validation_alias="SCHOLIUM_PRELUDE_MODEL"
+        default="gemini-2.5-pro", validation_alias="SCHOLIUM_PRELUDE_MODEL"
     )
     qa_provider: str = Field(
         default="gemini", validation_alias="SCHOLIUM_QA_PROVIDER"
     )
     qa_model: str = Field(
-        default="gemini-4-hydrogen", validation_alias="SCHOLIUM_QA_MODEL"
+        default="gemini-2.5-flash", validation_alias="SCHOLIUM_QA_MODEL"
     )
     marginalia_provider: str = Field(
         default="gemini", validation_alias="SCHOLIUM_MARGINALIA_PROVIDER"
     )
     marginalia_model: str = Field(
-        default="gemini-4-hydrogen", validation_alias="SCHOLIUM_MARGINALIA_MODEL"
+        default="gemini-2.5-flash", validation_alias="SCHOLIUM_MARGINALIA_MODEL"
     )
 
     tesseract_bin: str = Field(default="", validation_alias="SCHOLIUM_TESSERACT_BIN")

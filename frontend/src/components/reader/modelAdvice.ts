@@ -46,9 +46,9 @@ export function serviceAdvice(target:ModelTarget, config:AiRuntimeConfig, gemini
 
 export function modelUse({ provider, model }: ModelTarget) {
   if (provider==="mock" || provider==="disabled") return "";
-  if (provider==="gemini" && model==="gemini-4-hydrogen")
+  if (provider==="gemini" && model==="gemini-2.5-flash")
     return "休谟、密尔两段试读中，比较适合梳理问题形成过程。遇到让步句，仍要复核推断。";
-  if (provider==="gemini" && model==="gemini-4-neon")
+  if (provider==="gemini" && model==="gemini-2.5-pro")
     return "星注的前置导读预设。可从论文或章节结构开始试用，尚未做整本专著的实文对照。";
   if (provider==="ollama" && model.toLowerCase()==="qwen3:8b")
     return "可试短句翻译，先指定术语。既往试读曾把指代读反，复杂论证请逐句核对。";

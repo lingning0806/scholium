@@ -81,7 +81,7 @@ def run(text, output, modes, no_think, *, gemini_key=None):
     if gemini_key is not None:
         if not gemini_key.strip() or no_think:
             raise ValueError("Gemini requires an API key and does not use /no_think")
-        provider, model = "gemini", "gemini-4-hydrogen"
+        provider, model = "gemini", "gemini-2.5-flash"
         endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     else:
         provider, model = "ollama", MODEL

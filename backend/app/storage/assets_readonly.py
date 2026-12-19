@@ -178,15 +178,15 @@ class ReadonlyAssetsGateway:
             ),
             AssetMountStatus(
                 key="fulltext_fts5",
-                label="星丛文献库 SQLite 全文索引",
+                label="外部文献库 SQLite 全文索引",
                 path=str(fts_path),
                 exists=_is_readable_local_file(fts_path),
                 read_only=True,
-                note="已与 xingcong_library MCP 共享同源只读全文库，按页按条提取词典与评注",
+                note="可与外部只读文献库 MCP 共享同源全文索引，按页按条提取词典与评注",
             ),
             AssetMountStatus(
                 key="obsidian_vault",
-                label="Obsidian 星群知识库导出目标",
+                label="Obsidian 知识库导出目标",
                 path=str(obsidian_dir),
                 exists=_safe_exists(obsidian_dir),
                 read_only=False,

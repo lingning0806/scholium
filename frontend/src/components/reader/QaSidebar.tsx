@@ -747,7 +747,7 @@ export function QaSidebar() {
                           nextModel = resolved.familyId;
                           nextEffort = resolved.activeEffort;
                         } else if (cat === "cloud") {
-                          nextModel = "gemini-4-hydrogen";
+                          nextModel = "gemini-2.5-flash";
                           nextEffort = "none";
                         } else if (cat === "ollama") {
                           nextModel = draft.ollama_model || "qwen2.5:14b";
@@ -990,7 +990,7 @@ export function QaSidebar() {
                   onChange={(checked) =>
                     setDraft({ ...draft, allow_library_mcp: checked })
                   }
-                  label="允许调用 xingcong_library MCP 实查原典与词典"
+                  label="允许调用已挂载的本地文献库 MCP 实查原典与词典"
                 />
               </div>
 

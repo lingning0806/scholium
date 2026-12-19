@@ -575,7 +575,7 @@ def test_agy_stream_event_parser_and_mcp_stdio_handshake():
     ev_init = {
         "event": "init",
         "conversation_id": "conv-1234",
-        "init": {"model": "gemini-4-hydrogen-medium"},
+        "init": {"model": "gemini-2.5-flash"},
     }
     ev_tool_start = {
         "event": "step_update",
@@ -587,7 +587,7 @@ def test_agy_stream_event_parser_and_mcp_stdio_handshake():
             "tool_info": {
                 "name": "call_mcp_tool",
                 "parameters": {
-                    "ServerName": "xingcong_library",
+                    "ServerName": "reference_library",
                     "ToolName": "library_stats",
                     "Arguments": {},
                 },
@@ -633,7 +633,7 @@ def test_agy_stream_event_parser_and_mcp_stdio_handshake():
     c_init = parse_agy_stream_event(ev_init, emitted)
     assert c_init[0].event_type == "session" and c_init[0].conversation_id == "conv-1234"
     c_ts = parse_agy_stream_event(ev_tool_start, emitted)
-    assert c_ts[0].event_type == "tool_start" and c_ts[0].tool_name == "xingcong_library.library_stats"
+    assert c_ts[0].event_type == "tool_start" and c_ts[0].tool_name == "reference_library.library_stats"
     c_td = parse_agy_stream_event(ev_tool_done, emitted)
     assert c_td[0].event_type == "tool_done" and c_td[0].duration_seconds == 0.49
     c_resp = parse_agy_stream_event(ev_resp, emitted)
@@ -671,8 +671,8 @@ def test_harness_model_catalog_and_effort_mapping(client: TestClient):
     assert client.post("/api/v1/ai/config", json={"qa_provider": "agy_cli"}).status_code == 422
     assert client.post("/api/v1/ai/config", json={"prelude_provider": "agy_cli"}).status_code == 422
     assert resolve_cli_model_and_effort("claude_cli", "sonnet", "max") == ("sonnet", "max")
-    assert resolve_cli_model_and_effort("codex_cli", "gpt-6.1-sol", "xhigh") == (
-        "gpt-6.1-sol",
+    assert resolve_cli_model_and_effort("codex_cli", "gpt-5", "xhigh") == (
+        "gpt-5",
         "xhigh",
     )
 
@@ -1574,8 +1574,8 @@ def test_retired_provider_is_inert(client, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "qa_provider", "agy_cli")
     store = RuntimeConfigStore(settings)
     assert store.load().qa_provider == "disabled"
-    old = json.dumps(dict(qa_provider="agy_cli", qa_model="gemini-4-hydrogen-medium",
-                          prelude_provider="agy_cli", prelude_model="gemini-4-neon-high", qa_mode="agent"))
+    old = json.dumps(dict(qa_provider="agy_cli", qa_model="gemini-2.5-flash-medium",
+                          prelude_provider="agy_cli", prelude_model="gemini-2.5-pro-high", qa_mode="agent"))
     store.path.write_text(old)
     cfg = client.get("/api/v1/ai/config").json()
     assert cfg["config"]["qa_provider"] == cfg["config"]["prelude_provider"] == "disabled"
@@ -1620,7 +1620,7 @@ def test_gemini_official_flow_and_secret_isolation(client, tmp_path, monkeypatch
         assert payload["stream"]
         if status != 200:
             return httpx.Response(status, text=secret, headers={"Location": "https://example.invalid/"})
-        if payload["model"] == "gemini-4-neon":
+        if payload["model"] == "gemini-2.5-pro":
             text = json.dumps({"book_summary": "overview", "reading_map_md": "map [[p:1]]",
                                "context_memo_md": "memo"})
         else:
@@ -1640,7 +1640,7 @@ def test_gemini_official_flow_and_secret_isolation(client, tmp_path, monkeypatch
         assert not client.post(test, json={"provider": "gemini", **payload}).json()["ok"]
     assert not requests
     config = client.post(ai, json={"qa_provider": "gemini", "prelude_provider": "gemini",
-                                   "qa_model": "gemini-4-hydrogen", "prelude_model": "gemini-4-neon",
+                                   "qa_model": "gemini-2.5-flash", "prelude_model": "gemini-2.5-pro",
                                    "openai_base_url": "https://example.invalid", "openai_api_key": "different"})
     assert config.status_code == 200
     assert client.get(ai).json()["gemini_configured"]
@@ -1660,7 +1660,7 @@ def test_gemini_official_flow_and_secret_isolation(client, tmp_path, monkeypatch
         msg = json.loads(resp.text.split("event: done\ndata: ")[1])["message"]
         assert msg["provider"] == "gemini" and msg["context_manifest"]["reading_mode"] == mode
         assert msg["citations"][0]["verified"]
-    assert [r["model"] for r in requests] == ["gemini-4-hydrogen", "gemini-4-neon"] + ["gemini-4-hydrogen"] * 3
+    assert [r["model"] for r in requests] == ["gemini-2.5-flash", "gemini-2.5-pro"] + ["gemini-2.5-flash"] * 3
     for status in (307, 401, 429):
         fail = client.post(test, json={"provider": "gemini"})
         assert not fail.json()["ok"] and secret not in fail.text and str(status) in fail.json()["error"]
@@ -1785,8 +1785,8 @@ def test_auto_mode_cloud_switch_waits_for_confirmed_target(client, tmp_path, mon
 
     monkeypatch.setattr(httpx.AsyncClient, "send", capture)
     local = {"provider": "ollama", "model": "qwen3:8b"}
-    first = {"provider": "gemini", "model": "gemini-4-hydrogen"}
-    other = {"provider": "gemini", "model": "gemini-4-neon"}
+    first = {"provider": "gemini", "model": "gemini-2.5-flash"}
+    other = {"provider": "gemini", "model": "gemini-2.5-pro"}
     url = "/api/v1/ai/config"
     client.post(url, json={"qa_provider": local["provider"], "qa_model": local["model"],
                            "reading_models": {"research": first}}).raise_for_status()

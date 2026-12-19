@@ -39,7 +39,7 @@ async function run() {
     await page.getByRole("button",{name:/OpenRouter/}).click();
     assert.equal(await page.locator('input[type="password"]').inputValue(),"");
     await page.getByRole("button",{name:"Gemini 官方 API",exact:true}).click();
-    assert.equal(await page.getByLabel("Gemini API 模型").inputValue(), "gemini-4-hydrogen");
+    assert.equal(await page.getByLabel("Gemini API 模型").inputValue(), "gemini-2.5-flash");
     assert.equal(await page.locator('input[type="password"]').count(), 0);
     assert.equal(await page.getByPlaceholder(/Base URL/).count(), 0);
     await page.getByRole("button", { name: "测试连通" }).click();

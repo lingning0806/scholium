@@ -104,7 +104,7 @@ async function run() {
     });
     await toolButton("模型怎么选").click();
     await guide.getByText(/短句可先试本机多语模型/).waitFor();
-    await compare.selectOption(JSON.stringify(["gemini","gemini-4-hydrogen"]));
+    await compare.selectOption(JSON.stringify(["gemini","gemini-2.5-flash"]));
     await guide.getByText(/尚未配置 Gemini 密钥/).waitFor();
     assert.equal(await guide.getByRole("button",{name:/选作/}).count(),0);
     await page.keyboard.press("Escape");

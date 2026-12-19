@@ -75,9 +75,9 @@ def _build_harness_prompts(
         else "- 本次未开放工作区文件读取权限，请仅依据下文提供文本作答。"
     )
     mcp_notes = (
-        "- **本地哲学工具书库（xingcong_library MCP）**：已授权只读调用。若涉及康德/费希特/谢林/黑格尔原典引文（`AA` / `KrV` / `GA` / `SW` / `GW`）、德古哲学词典或研究手册核对，可按需调用 `xingcong_library` 的 `search_critical_edition`、`search_lexicon`、`search_handbooks`、`search_catalog`、`read_book_pages` 等只读工具实查。"
+        "- **本地学术文献库 MCP（可选）**：已授权只读调用。若本机已挂载兼容的只读文献库 MCP，可按需检索原典、词典或研究手册实查。"
         if cfg.allow_library_mcp
-        else "- 本次已关闭 `xingcong_library` MCP 自主调用，请勿调用任何外部 MCP 工具。"
+        else "- 本次已关闭外部文献库 MCP 自主调用，请勿调用任何外部 MCP 工具。"
     )
 
     rules_block = (

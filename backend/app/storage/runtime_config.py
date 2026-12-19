@@ -59,7 +59,7 @@ CLOUD_API_PRESETS: list[CloudApiPreset] = [
         label="Gemini 官方 API",
         provider="gemini",
         base_url=GEMINI_URL,
-        default_model="gemini-4-hydrogen",
+        default_model="gemini-2.5-flash",
         requires_key=True,
     ),
     CloudApiPreset(
@@ -142,8 +142,8 @@ HARNESS_MODEL_CATALOG: dict[str, list[HarnessModelFamily]] = {
             default_effort="medium",
         ),
         HarnessModelFamily(
-            id="gpt-6.1-sol",
-            label="GPT-6.1 Sol",
+            id="gpt-5",
+            label="GPT-5",
             efforts=["low", "medium", "high", "xhigh"],
             default_effort="medium",
         ),
@@ -203,11 +203,11 @@ def resolve_cli_model_and_effort(
 class AiRuntimeConfig(BaseModel):
     reading_models: dict[ReadingMode, ReadingModel] = Field(default_factory=dict)
     qa_provider: ProviderKind = "gemini"
-    qa_model: str = "gemini-4-hydrogen"
+    qa_model: str = "gemini-2.5-flash"
     qa_effort: EffortLevel = "medium"
     qa_mode: QaModeKind = "fast"
     prelude_provider: ProviderKind = "gemini"
-    prelude_model: str = "gemini-4-neon"
+    prelude_model: str = "gemini-2.5-pro"
     prelude_effort: EffortLevel = "medium"
     allow_bookpack_tools: bool = True
     allow_library_mcp: bool = True
@@ -215,7 +215,7 @@ class AiRuntimeConfig(BaseModel):
     deepseek_base_url: str = "https://api.deepseek.com/v1"
     openai_api_key: str = ""
     openai_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
-    openai_model: str = "gemini-4-hydrogen"
+    openai_model: str = "gemini-2.5-flash"
     ollama_base_url: str = "http://127.0.0.1:11434/v1"
     ollama_model: str = "qwen2.5:14b"
 

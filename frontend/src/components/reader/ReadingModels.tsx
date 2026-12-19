@@ -172,7 +172,7 @@ export function pickQuickSwitchModel(
     return { provider: "codex_cli", model: "default", effort: "medium" };
   }
   if (geminiConfigured) {
-    return { provider: "gemini", model: "gemini-4-hydrogen", effort: null };
+    return { provider: "gemini", model: "gemini-2.5-flash", effort: null };
   }
   if (aiConfig?.deepseek_api_key.trim()) {
     return { provider: "deepseek", model: "deepseek-chat", effort: null };

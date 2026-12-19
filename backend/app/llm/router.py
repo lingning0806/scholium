@@ -30,17 +30,17 @@ class ModelPreset(BaseModel):
 
 MODEL_PRESETS: list[ModelPreset] = [
     ModelPreset(
-        id="gemini:gemini-4-hydrogen",
+        id="gemini:gemini-2.5-flash",
         provider="gemini",
-        model="gemini-4-hydrogen",
-        label="Gemini 官方 API · Gemini 4 Hydrogen",
+        model="gemini-2.5-flash",
+        label="Gemini 官方 API · Gemini 2.5 Flash",
         recommended_for=["qa", "marginalia"],
     ),
     ModelPreset(
-        id="gemini:gemini-4-neon",
+        id="gemini:gemini-2.5-pro",
         provider="gemini",
-        model="gemini-4-neon",
-        label="Gemini 官方 API · Gemini 4 Neon",
+        model="gemini-2.5-pro",
+        label="Gemini 官方 API · Gemini 2.5 Pro",
         recommended_for=["prelude", "qa"],
     ),
     ModelPreset(
@@ -126,7 +126,7 @@ def resolve_provider(
             raise ValueError("尚未配置 GEMINI_API_KEY，请用 ./start.sh --gemini 在本机输入密钥。")
         if not key.isascii() or not key.isprintable() or " " in key:
             raise ValueError("GEMINI_API_KEY 格式无效。")
-        fallback = "gemini-4-neon" if role == "prelude" else "gemini-4-hydrogen"
+        fallback = "gemini-2.5-pro" if role == "prelude" else "gemini-2.5-flash"
         selected = (model_override or "").strip() or (default_model if default_provider == "gemini" else fallback)
         if not selected.startswith("gemini-"):
             raise ValueError("请使用 Gemini API 模型 ID。")
