@@ -1346,7 +1346,7 @@ export function ReflowPane({
           if (inlineNote?.mode === "inspect" && !inlineNoteDirty) setInlineNote(null);
         }}
         onMouseUp={handleMouseUp}
-        className="reflow-desk relative min-h-0 flex-1 overflow-auto py-4"
+        className="reflow-desk relative min-h-0 flex-1 overflow-auto"
         aria-busy={loading}
         style={{ backgroundColor: "var(--reader-desk)", overflowAnchor: "none" }}
       >
@@ -1481,6 +1481,8 @@ export function ReflowPane({
                           bookId={bookId}
                           sourceEditionId={editionId}
                           sourceSegmentId={segId}
+                          sourceText={blk.text}
+                          sourceDocSlot={editionId === "companion" ? "companion" : "primary"}
                           sourcePageCount={pageCount}
                           currentPage={pg.page_num}
                           targetEditionId={compareEditionId}
@@ -1580,6 +1582,8 @@ export function ReflowPane({
                           bookId={bookId}
                           sourceEditionId={editionId}
                           sourceSegmentId={segId}
+                          sourceText={blk.text}
+                          sourceDocSlot={editionId === "companion" ? "companion" : "primary"}
                           sourcePageCount={pageCount}
                           currentPage={pg.page_num}
                           targetEditionId={compareEditionId}

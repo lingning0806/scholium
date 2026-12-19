@@ -643,6 +643,27 @@ class PackStore:
         pdir = self.ensure_pack_layout(book_id)
         atomic_write_json(pdir / "workspace" / "highlights.json", items)
 
+    def get_translation_checks(self, book_id: str) -> dict[str, dict]:
+        path = self.pack_dir(book_id) / "workspace" / "translation_checks.json"
+        if not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def get_translation_check(self, book_id: str, check_key: str) -> dict | None:
+        entry = self.get_translation_checks(book_id).get(check_key)
+        return entry if isinstance(entry, dict) else None
+
+    def save_translation_check(self, book_id: str, check_key: str, record: dict) -> None:
+        pdir = self.ensure_pack_layout(book_id)
+        with IMPORT_LOCK:
+            existing = self.get_translation_checks(book_id)
+            existing[check_key] = record
+            atomic_write_json(pdir / "workspace" / "translation_checks.json", existing)
+
     def export_pack_zip(self, book_id: str, dest_zip: Path) -> Path:
         return self.export_packs_zip([book_id], dest_zip)
 

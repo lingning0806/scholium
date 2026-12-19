@@ -4,6 +4,7 @@ import { api, localFileImport } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
 import type { SearchHit } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
+import { BookTermAuditPanel } from "./BookTermAuditPanel";
 import { basics, lookup, type Term } from "./terms";
 
 const storage = "scholium.personal-terms.v1";
@@ -172,24 +173,35 @@ export function Dictionary({ book }: { book: string }) {
   const { dictionaryQuery: raw, setDictionaryQuery: select, jumpToPage, prelude } = useReaderStore();
   const terms = personal(s=>s.terms);
   const q = raw.trim();
-  const [manage,setManage] = useState(false);
+  const [panelTab, setPanelTab] = useState<"search" | "manage" | "audit">("search");
   const results = lookup(q, terms, prelude?.glossary ?? []);
   const [limit, setLimit] = useState(40);
   useEffect(()=>setLimit(40),[q]);
-  useEffect(()=>setManage(false),[raw]);
+  useEffect(()=>{ if (raw) setPanelTab("search"); },[raw]);
   return <section aria-label="离线词典" className="min-h-0 flex-1 flex flex-col">
     <div className="px-3 pt-3 pb-1 space-y-2 text-sm border-b border-[var(--border-hairline)]">
       <input type="search" className={field} aria-label="检索术语" placeholder="输入中文、原词或别名…" value={raw} maxLength={100}
-        onChange={e=>{select(e.target.value);setManage(false);}}/>
+        onChange={e=>{select(e.target.value);setPanelTab("search");}}/>
       <div className="flex items-center justify-between gap-2">
         <span className={muted}>{q ? results.length + " 条匹配" : "星注简释 · " + basics.length + " 条"}</span>
-        <button type="button" className={link} aria-expanded={manage} onClick={()=>setManage(!manage)}>
-          {manage ? "返回查词" : "个人词库 · " + terms.length}
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            data-book-term-audit-tab="true"
+            className={link}
+            aria-expanded={panelTab === "audit"}
+            onClick={() => setPanelTab((cur) => (cur === "audit" ? "search" : "audit"))}
+          >
+            {panelTab === "audit" ? "返回查词" : "整书体检"}
+          </button>
+          <button type="button" className={link} aria-expanded={panelTab === "manage"} onClick={()=>setPanelTab(cur => cur === "manage" ? "search" : "manage")}>
+            {panelTab === "manage" ? "返回查词" : "个人词库 · " + terms.length}
+          </button>
+        </div>
       </div>
     </div>
-    <div key={manage ? "manage" : raw} className="flex-1 min-h-0 overflow-auto">
-      {manage ? <PersonalTerms query={q} select={value=>{select(value);setManage(false);}}/> : <div className="px-3 divide-y divide-[var(--border-hairline)]">
+    <div key={panelTab === "search" ? raw : panelTab} className="flex-1 min-h-0 overflow-auto">
+      {panelTab === "audit" ? <BookTermAuditPanel bookId={book} personalTerms={terms} /> : panelTab === "manage" ? <PersonalTerms query={q} select={value=>{select(value);setPanelTab("search");}}/> : <div className="px-3 divide-y divide-[var(--border-hairline)]">
         {q && <div className="pt-2"><Sources query={q} book={book}/></div>}
         {!results.length && <p className={muted+" py-4"}>暂未收录。可换用原词、查本书用例或添加个人词条。</p>}
         {results.slice(0,limit).map((t,i)=><article key={i} className="py-3 space-y-1 text-sm break-words">

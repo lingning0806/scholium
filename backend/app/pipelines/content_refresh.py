@@ -193,6 +193,27 @@ def refresh_after_ocr_change(
         latest_manifest, latest_res = store.resolve_edition(book_id, resolved.edition_id)
         expected_sha = latest_res.doc.sha256
 
+    # Auto-populate TOC for textless PDFs once OCR pages yield TOC/headings (zero extra OCR cost).
+    if not latest_res.doc.has_text_layer:
+        cur_toc = store.get_toc(book_id, slot=resolved.edition_id)
+        eff_cur_toc, _ = effective_toc(cur_toc, latest_res.doc.page_count)
+        if not eff_cur_toc.nodes:
+            try:
+                from app.pipelines.ocr_toc import rebuild_ocr_toc
+
+                rebuild_ocr_toc(
+                    store,
+                    book_id,
+                    resolved.edition_id,
+                    scan_front_pages=False,
+                )
+            except Exception:
+                logger.exception(
+                    "OCR 后自动重建目录失败: book=%s edition=%s",
+                    book_id,
+                    resolved.edition_id,
+                )
+
     rebuilt_doc, rebuilt, changed_ids = sync_edition_segments(
         store,
         book_id,

@@ -6,6 +6,7 @@ import type {
   CloudApiPreset,
   DocSlot,
   EditionSummary,
+  EffortLevel,
   HarnessCatalog,
   HighlightItem,
   ModelPreset,
@@ -18,6 +19,8 @@ import type {
   SelectionContext,
   TocDocument,
 } from "../types/bookpack";
+
+export type SelectedQaModel = ModelTarget & { effort?: EffortLevel | null };
 
 export type ParallelBlockState = "collapsed" | "expanded" | "flipped";
 
@@ -115,6 +118,8 @@ interface ReaderStore {
   cliStatus: Record<string, boolean>;
   harnessCatalog: HarnessCatalog;
   qaMode: QaMode;
+  selectedQaModel: SelectedQaModel | null;
+  setSelectedQaModel: (target: SelectedQaModel | null) => void;
 
   setTheme: (theme: "paper" | "dark") => void;
   toggleTheme: () => void;
@@ -154,7 +159,7 @@ interface ReaderStore {
 
   loadModels: () => Promise<void>;
   saveAiConfig: (patch: Partial<AiRuntimeConfig>) => Promise<void>;
-  reparseToc: (bookId: string) => Promise<TocDocument>;
+  reparseToc: (bookId: string, opts?: { edition?: string; scanTocOcr?: boolean }) => Promise<TocDocument>;
   openBook: (bookId: string, preferredView?: "prelude" | "reader") => Promise<void>;
   refreshPrelude: (bookId: string) => Promise<void>;
   refreshThreads: (bookId: string) => Promise<void>;
@@ -271,6 +276,8 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   cliStatus: {},
   harnessCatalog: {},
   qaMode: "fast",
+  selectedQaModel: null,
+  setSelectedQaModel: (selectedQaModel) => set({ selectedQaModel }),
 
   setTheme: (theme) => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -553,21 +560,39 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   saveAiConfig: async (patch) => {
     const { config, cli_status } = await api.saveAiConfig(patch);
-    set({
+    const shouldClearOverride =
+      patch.qa_provider !== undefined ||
+      patch.qa_model !== undefined ||
+      patch.qa_effort !== undefined;
+    set((s) => ({
       aiConfig: config,
       cliStatus: cli_status,
       qaMode: config.qa_mode,
+      ...(shouldClearOverride ? { selectedQaModel: null } : {}),
       defaultPreludeModel: {
-        provider: get().providerOverride ?? config.prelude_provider,
+        provider: s.providerOverride ?? config.prelude_provider,
         model: config.prelude_model,
       },
-    });
+    }));
   },
 
-  reparseToc: async (bookId) => {
-    const nextToc = await api.reparseToc(bookId);
-    const nextManifest = await api.getBook(bookId);
-    set({ toc: nextToc, manifest: nextManifest });
+  reparseToc: async (bookId, opts) => {
+    const edition = opts?.edition ?? get().activeEditionId ?? "primary";
+    const nextToc = await api.reparseToc(bookId, {
+      edition,
+      scanTocOcr: opts?.scanTocOcr,
+    });
+    const [nextManifest, nextEditions] = await Promise.all([
+      api.getBook(bookId),
+      api.listEditions(bookId).catch(() => get().editions),
+    ]);
+    if (get().activeBookId === bookId) {
+      set({
+        ...(get().activeEditionId === edition ? { toc: nextToc } : {}),
+        manifest: nextManifest,
+        editions: nextEditions,
+      });
+    }
     return nextToc;
   },
 

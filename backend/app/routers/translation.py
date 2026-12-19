@@ -3,7 +3,7 @@ import asyncio
 import json
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -16,8 +16,21 @@ from app.pipelines.ocr_reading import selection_matches, transcript
 from app.pipelines.page_ocr import read_cached
 from app.pipelines.page_repair import check_source, RepairConflict
 from app.pipelines.reading_modes import prompt_text
+from app.pipelines.term_audit import (
+    BookTermAuditReport,
+    ExtraTermInput,
+    TermAuditResult,
+    audit_book_alignment,
+    audit_pair_terms,
+)
+from app.pipelines.translation_check import (
+    TranslationCheckRecord,
+    load_aligned_pair,
+    make_check_key,
+    run_translation_check,
+)
 from app.routers.books import _require_local
-from app.storage.pack_store import PackStore
+from app.storage.pack_store import PackStore, validate_edition_id
 
 router = APIRouter(prefix="/api/v1/books", tags=["translation"])
 
@@ -191,3 +204,182 @@ async def translate(book_id: str, req: Translation, request: Request, settings: 
     if not result.strip():
         raise HTTPException(502, "没有收到译文，请检查所选模型。")
     return {"source": source, "translation": result.strip(), "provider": llm.provider_name, "model": llm.model}
+
+
+class SegmentTermAuditRequest(BaseModel):
+    source_edition_id: str = "primary"
+    source_segment_id: str = Field(min_length=1)
+    target_edition_id: str = Field(min_length=1)
+    extra_terms: list[ExtraTermInput] = Field(default_factory=list, max_length=60)
+
+
+class BookTermAuditRequest(BaseModel):
+    only_mismatches: bool = False
+    start_page: int | None = Field(default=None, ge=1)
+    end_page: int | None = Field(default=None, ge=1)
+    extra_terms: list[ExtraTermInput] = Field(default_factory=list, max_length=60)
+
+
+class TranslationCheckRequest(BaseModel):
+    source_edition_id: str = "primary"
+    source_segment_id: str = Field(min_length=1)
+    target_edition_id: str = Field(min_length=1)
+    provider: Literal["gemini", "deepseek", "openai_compat", "ollama", "mock", "claude_cli", "codex_cli"]
+    model: str = Field(min_length=1, max_length=200)
+    effort: str | None = Field(default=None, max_length=24)
+    extra_terms: list[ExtraTermInput] = Field(default_factory=list, max_length=60)
+    force: bool = False
+
+
+@router.post("/{book_id}/term-audit", response_model=TermAuditResult)
+def audit_segment_terms(
+    book_id: str,
+    req: SegmentTermAuditRequest,
+    settings: Settings = Depends(get_settings),
+) -> TermAuditResult:
+    """Zero-AI deterministic terminology alignment check for a single aligned segment pair."""
+    store = PackStore(settings)
+    try:
+        pair = load_aligned_pair(
+            store,
+            book_id,
+            req.source_edition_id,
+            req.source_segment_id,
+            req.target_edition_id,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    _, _, audit = audit_pair_terms(
+        store,
+        settings,
+        book_id,
+        pair.source_text,
+        pair.source_language,
+        pair.target_text,
+        pair.target_language,
+        extra_terms=req.extra_terms,
+    )
+    return audit
+
+
+@router.get("/{book_id}/editions/{edition_id}/term-audit", response_model=BookTermAuditReport)
+def audit_edition_terms(
+    book_id: str,
+    edition_id: str,
+    only_mismatches: bool = Query(default=False),
+    start_page: int | None = Query(default=None, ge=1),
+    end_page: int | None = Query(default=None, ge=1),
+    settings: Settings = Depends(get_settings),
+) -> BookTermAuditReport:
+    """Zero-AI deterministic terminology alignment audit across an edition's aligned links."""
+    store = PackStore(settings)
+    try:
+        validate_edition_id(edition_id)
+        return audit_book_alignment(
+            store,
+            settings,
+            book_id,
+            edition_id,
+            only_mismatches=only_mismatches,
+            start_page=start_page,
+            end_page=end_page,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/{book_id}/editions/{edition_id}/term-audit", response_model=BookTermAuditReport)
+def audit_edition_terms_post(
+    book_id: str,
+    edition_id: str,
+    req: BookTermAuditRequest,
+    settings: Settings = Depends(get_settings),
+) -> BookTermAuditReport:
+    """Zero-AI deterministic terminology alignment audit supporting personal extra terms."""
+    store = PackStore(settings)
+    try:
+        validate_edition_id(edition_id)
+        return audit_book_alignment(
+            store,
+            settings,
+            book_id,
+            edition_id,
+            only_mismatches=req.only_mismatches,
+            start_page=req.start_page,
+            end_page=req.end_page,
+            extra_terms=req.extra_terms,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.get("/{book_id}/translation-check", response_model=TranslationCheckRecord | None)
+def get_cached_translation_check(
+    book_id: str,
+    source_edition_id: str = Query(default="primary"),
+    source_segment_id: str = Query(..., min_length=1),
+    target_edition_id: str = Query(..., min_length=1),
+    settings: Settings = Depends(get_settings),
+) -> TranslationCheckRecord | None:
+    """Read previously cached translation check for a segment pair without invoking any LLM."""
+    store = PackStore(settings)
+    try:
+        _, src_res = store.resolve_edition(book_id, source_edition_id)
+        _, dst_res = store.resolve_edition(book_id, target_edition_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    key = make_check_key(src_res.edition_id, source_segment_id, dst_res.edition_id)
+    raw = store.get_translation_check(book_id, key)
+    if not raw:
+        return None
+    rec = TranslationCheckRecord.model_validate(raw)
+    return rec.model_copy(update={"cached": True})
+
+
+@router.post("/{book_id}/translation-check", response_model=TranslationCheckRecord)
+async def check_segment_translation(
+    book_id: str,
+    req: TranslationCheckRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> TranslationCheckRecord:
+    """Run AI translation check on one aligned segment pair using the active QA model."""
+    _require_local(request)
+    store = PackStore(settings)
+    try:
+        return await run_translation_check(
+            store,
+            settings,
+            book_id,
+            source_edition_id=req.source_edition_id,
+            source_segment_id=req.source_segment_id,
+            target_edition_id=req.target_edition_id,
+            provider=req.provider,
+            model=req.model,
+            effort=req.effort,
+            extra_terms=req.extra_terms,
+            force=req.force,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if "尚未就绪" in msg or "未连接" in msg:
+            raise HTTPException(422, msg) from exc
+        raise HTTPException(422, msg) from exc
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "译文核查超时，请检查模型状态或稍后重试。") from exc
+    except Exception as exc:
+        raise HTTPException(502, f"译文核查未能完成：{exc}") from exc

@@ -429,31 +429,101 @@ def get_toc(
 
 
 @router.post("/{book_id}/reparse-toc", response_model=TocDocument)
-def reparse_toc(
+async def reparse_toc(
     book_id: str,
+    edition: str = Query(default="primary"),
+    scan_toc_ocr: bool = Query(default=False),
+    engine: str | None = Query(default=None),
+    language: str | None = Query(default=None),
     store: PackStore = Depends(get_store),
 ) -> TocDocument:
-    """只读重解析原 PDF 目录与页块归属（绝不修改原 PDF、已生成导读、对话线程与高亮）。"""
+    """只读重解析原 PDF 目录或扫描版 OCR 目录（绝不修改原 PDF、已生成导读、对话线程与高亮）。"""
     try:
-        manifest = store.get_manifest(book_id)
+        manifest, resolved = store.resolve_edition(book_id, edition)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    notes_by_page = None
+    target_slot = resolved.edition_id
+    doc = resolved.doc
+
     try:
-        src_path = check_source(manifest, fresh=True)
+        check_source(manifest, edition_id=target_slot, fresh=True)
     except RepairConflict as exc:
         raise HTTPException(409, str(exc)) from exc
 
+    if scan_toc_ocr or not doc.has_text_layer:
+        from app.pipelines.ocr_toc import rebuild_ocr_toc
+
+        try:
+            ocr_res = await run_in_threadpool(
+                rebuild_ocr_toc,
+                store,
+                book_id,
+                target_slot,
+                scan_front_pages=scan_toc_ocr,
+                engine=engine,
+                language=language,
+            )
+            return ocr_res.toc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"重建扫描版目录失败: {exc}") from exc
+
+    if target_slot != "primary":
+        # Non-primary text-layer edition: run extraction for that file without touching primary pages
+        src_path = check_source(manifest, edition_id=target_slot, fresh=True)
+        try:
+            extracted = await run_in_threadpool(
+                extract_epub_book if doc.source_type == "epub" else extract_pdf_book,
+                src_path,
+                profile=manifest.profile,
+                title_override=resolved.label,
+            )
+            if isinstance(extracted, tuple):
+                extracted = extracted[0]
+            ed_toc = extracted.toc.model_copy(update={"doc_slot": target_slot})
+            eff_toc, _ = effective_toc(ed_toc, doc.page_count)
+            if not eff_toc.nodes:
+                from app.pipelines.ocr_toc import rebuild_ocr_toc
+
+                ocr_res = await run_in_threadpool(
+                    rebuild_ocr_toc,
+                    store,
+                    book_id,
+                    target_slot,
+                    scan_front_pages=False,
+                )
+                return ocr_res.toc
+            store.save_toc(book_id, ed_toc, slot=target_slot)
+            for entry in manifest.editions:
+                if entry.edition_id == target_slot:
+                    entry.doc.toc_source = extracted.manifest.primary_doc.toc_source
+                    entry.doc.extracted_at = extracted.manifest.primary_doc.extracted_at
+                    entry.updated_at = utc_now_iso()
+                    break
+            store.save_manifest(manifest)
+            return ed_toc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"重解析目录失败: {exc}") from exc
+
+    notes_by_page = None
+    src_path = check_source(manifest, fresh=True)
     try:
         if manifest.primary_doc.source_type == "epub":
-            extracted, notes_by_page = extract_epub_book(
+            extracted, notes_by_page = await run_in_threadpool(
+                extract_epub_book,
                 src_path,
                 profile=manifest.profile,
                 title_override=manifest.title,
             )
         else:
-            extracted = extract_pdf_book(
+            extracted = await run_in_threadpool(
+                extract_pdf_book,
                 src_path,
                 profile=manifest.profile,
                 title_override=manifest.title,
@@ -495,6 +565,16 @@ def reparse_toc(
             prev_doc=prev_segments,
         )
         store.save_segments(book_id, rebuilt, "primary")
+
+    eff_primary, _ = effective_toc(extracted.toc, manifest.primary_doc.page_count)
+    if not eff_primary.nodes:
+        from app.pipelines.ocr_toc import rebuild_ocr_toc
+
+        ocr_res = await run_in_threadpool(
+            rebuild_ocr_toc, store, book_id, "primary", scan_front_pages=False
+        )
+        if ocr_res.toc.nodes:
+            return ocr_res.toc
 
     return extracted.toc
 

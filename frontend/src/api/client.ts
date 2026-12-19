@@ -38,8 +38,11 @@ import type {
   SearchHit,
   SegmentsDocument,
   SelectionContext,
+  TermAuditResult,
+  BookTermAuditReport,
   TocDocument,
   ToolTraceItem,
+  TranslationCheckResult,
 } from "../types/bookpack";
 
 const API_BASE = "/api/v1";
@@ -141,8 +144,15 @@ export const api = {
     apiJson<TocDocument>(
       edition ? `/books/${bookId}/toc?edition=${encodeURIComponent(edition)}` : `/books/${bookId}/toc`
     ),
-  reparseToc: (bookId: string) =>
-    apiJson<TocDocument>(`/books/${bookId}/reparse-toc`, { method: "POST" }),
+  reparseToc: (bookId: string, opts?: { edition?: string; scanTocOcr?: boolean }) => {
+    const params = new URLSearchParams();
+    if (opts?.edition) params.set("edition", opts.edition);
+    if (opts?.scanTocOcr) params.set("scan_toc_ocr", "true");
+    const qs = params.toString();
+    return apiJson<TocDocument>(`/books/${bookId}/reparse-toc${qs ? `?${qs}` : ""}`, {
+      method: "POST",
+    });
+  },
   listEditions: (bookId: string) =>
     apiJson<EditionSummary[]>(`/books/${bookId}/editions`),
   attachEdition: (
@@ -478,6 +488,64 @@ export const api = {
     terms: {original: string; preferred: string}[];
   }) => apiJson<ModelTarget & {translation: string; source: string}>(
     `/books/${bookId}/translate`, { method: "POST", body: JSON.stringify(payload) }),
+  termAudit: (
+    bookId: string,
+    payload: {
+      source_edition_id: string;
+      source_segment_id: string;
+      target_edition_id: string;
+      extra_terms?: { original: string; preferred: string }[];
+    }
+  ) =>
+    apiJson<TermAuditResult>(`/books/${bookId}/term-audit`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  bookTermAudit: (
+    bookId: string,
+    editionId: string,
+    payload?: {
+      only_mismatches?: boolean;
+      start_page?: number;
+      end_page?: number;
+      extra_terms?: { original: string; preferred: string }[];
+    }
+  ) =>
+    apiJson<BookTermAuditReport>(
+      `/books/${bookId}/editions/${encodeURIComponent(editionId)}/term-audit`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+  getTranslationCheck: (
+    bookId: string,
+    params: {
+      source_edition_id: string;
+      source_segment_id: string;
+      target_edition_id: string;
+    }
+  ) => {
+    const q = new URLSearchParams(params);
+    return apiJson<TranslationCheckResult | null>(
+      `/books/${bookId}/translation-check?${q.toString()}`
+    );
+  },
+  runTranslationCheck: (
+    bookId: string,
+    payload: ModelTarget & {
+      effort?: string | null;
+      source_edition_id: string;
+      source_segment_id: string;
+      target_edition_id: string;
+      extra_terms?: { original: string; preferred: string }[];
+      force?: boolean;
+    }
+  ) =>
+    apiJson<TranslationCheckResult>(`/books/${bookId}/translation-check`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   reviseNote: (
     bookId: string,
     item: HighlightItem,

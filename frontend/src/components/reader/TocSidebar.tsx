@@ -22,10 +22,11 @@ export function TocSidebar({
   onTabChange?: (tab: Tab) => void;
 }) {
   const {
-    activeBookId, toc, prelude, panes, jumpToPage, reparseToc, setViewMode,
+    activeBookId, activeEditionId, manifest, editions, toc, prelude, panes, jumpToPage, reparseToc, setViewMode,
     setRightCollapsed, setActiveRightTab, setDictionaryQuery,
   } = useReaderStore();
   const [reparsing, setReparsing] = useState(false);
+  const [scanningOcrToc, setScanningOcrToc] = useState(false);
   const [reparseHint, setReparseHint] = useState("");
   const [tab, setTab] = useState<Tab>("toc");
   const currentPage = panes.primary.currentPage;
@@ -96,16 +97,40 @@ export function TocSidebar({
     } : undefined, sourceEl);
   };
 
-  async function handleReparse() {
+  const currentHasTextLayer = useMemo(() => {
+    if (activeEditionId === "primary") {
+      return manifest?.primary_doc.has_text_layer ?? true;
+    }
+    const edSummary = editions.find(e => e.edition_id === activeEditionId);
+    if (edSummary && edSummary.has_text_layer !== undefined) {
+      return edSummary.has_text_layer;
+    }
+    const edManifest = manifest?.editions?.find(e => e.edition_id === activeEditionId);
+    return edManifest?.doc.has_text_layer ?? true;
+  }, [activeEditionId, manifest, editions]);
+
+  async function handleReparse(scanTocOcr = false) {
     if (!activeBookId || reparsing) return;
     setReparsing(true);
+    setScanningOcrToc(scanTocOcr);
+    if (scanTocOcr) setReparseHint("正在扫描前部目录页，请稍候…");
     try {
-      const next = await reparseToc(activeBookId);
-      setReparseHint("已识别 " + flattenToc(next.nodes).length + " 节");
-      setTimeout(() => setReparseHint(""), 2600);
+      const next = await reparseToc(activeBookId, { edition: activeEditionId, scanTocOcr });
+      const count = flattenToc(next.nodes).length;
+      setReparseHint(
+        count > 0
+          ? `已识别 ${count} 节`
+          : currentHasTextLayer
+            ? "未识别到目录条目"
+            : "暂未从前 20 页或已识别内容发现目录，可先 OCR 目录页或对齐主版后重试"
+      );
+      setTimeout(() => setReparseHint(""), count > 0 ? 2600 : 4200);
     } catch (err) {
       setReparseHint(err instanceof Error ? err.message : "重解析失败");
-    } finally { setReparsing(false); }
+    } finally {
+      setReparsing(false);
+      setScanningOcrToc(false);
+    }
   }
 
   return <aside aria-label="章节导航"
@@ -149,7 +174,56 @@ export function TocSidebar({
           <span className="font-index text-[11px] shrink-0">{node.start_page}</span>
         </button>;
       })}
-      {!nodes.length && <p className="px-3 py-2 text-xs text-[var(--text-secondary)]">无目录条目</p>}
+      {!nodes.length && (
+        <div className="px-3 py-2 space-y-2 text-xs text-[var(--text-secondary)]">
+          <p>
+            {!currentHasTextLayer
+              ? "当前版本为纯扫描 PDF（无内置文字层），可定向识别前部印刷目录页，或从已 OCR / 已对齐版本生成目录。"
+              : "无目录条目"}
+          </p>
+          {!currentHasTextLayer ? (
+            <div className="flex flex-col gap-1.5">
+              <button
+                type="button"
+                data-scan-ocr-toc-btn="true"
+                disabled={reparsing || !activeBookId}
+                onClick={() => void handleReparse(true)}
+                className="w-full text-left px-2.5 py-1.5 rounded-sm border cursor-pointer disabled:opacity-50"
+                style={{
+                  borderColor: "var(--accent-gold)",
+                  backgroundColor: "var(--accent-gold-soft)",
+                  color: "var(--accent-gold)",
+                }}
+              >
+                {scanningOcrToc ? "正在扫描目录页…" : "扫描目录页生成目录"}
+              </button>
+              <button
+                type="button"
+                data-extract-ocr-toc-btn="true"
+                disabled={reparsing || !activeBookId}
+                onClick={() => void handleReparse(false)}
+                className="w-full text-left px-2.5 py-1.5 rounded-sm border cursor-pointer disabled:opacity-50"
+                style={{
+                  borderColor: "var(--border-hairline)",
+                  backgroundColor: "var(--bg-canvas)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {reparsing && !scanningOcrToc ? "正在提取…" : "从已识别/主版提取"}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={reparsing || !activeBookId}
+              onClick={() => void handleReparse(false)}
+              className="underline cursor-pointer text-[var(--accent-gold)] disabled:opacity-50"
+            >
+              重新识别目录
+            </button>
+          )}
+        </div>
+      )}
     </div>
 
     <div id="nav-panel-chapter" role="tabpanel" aria-labelledby="nav-tab-chapter"

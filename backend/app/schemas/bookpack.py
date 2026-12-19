@@ -30,7 +30,15 @@ class DocSlotInfo(BaseModel):
     has_text_layer: bool = True
     textless_pages: list[int] = Field(default_factory=list)
     avg_chars_per_page: float = 0.0
-    toc_source: Literal["pdf_outline", "heuristic", "markdown_headings", "epub_toc"] = "pdf_outline"
+    toc_source: Literal[
+        "pdf_outline",
+        "heuristic",
+        "markdown_headings",
+        "epub_toc",
+        "ocr_toc",
+        "ocr_headings",
+        "projected",
+    ] = "pdf_outline"
     extracted_at: str
 
 

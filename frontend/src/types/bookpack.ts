@@ -19,7 +19,14 @@ export interface DocSlotInfo {
   has_text_layer: boolean;
   textless_pages: number[];
   avg_chars_per_page: number;
-  toc_source: "pdf_outline" | "heuristic" | "markdown_headings" | "epub_toc";
+  toc_source:
+    | "pdf_outline"
+    | "heuristic"
+    | "markdown_headings"
+    | "epub_toc"
+    | "ocr_toc"
+    | "ocr_headings"
+    | "projected";
   extracted_at: string;
 }
 
@@ -782,4 +789,81 @@ export interface OcrJob {
   align_status?: "idle" | "running" | "done" | "error";
   align_error?: string;
   align_summary?: Record<string, unknown> | null;
+}
+
+export interface TermAuditHit {
+  original_term: string;
+  matched_foreign: string;
+  expected_zh: string[];
+  matched_zh: string | null;
+  status: "aligned" | "mismatch";
+  source: "book_glossary" | "term_bank" | "personal";
+  source_label: string;
+  notes: string;
+}
+
+export interface TermAuditResult {
+  total_checked: number;
+  aligned_count: number;
+  mismatch_count: number;
+  direction: string;
+  mode?: "bilingual" | "zh_zh";
+  hits: TermAuditHit[];
+}
+
+export interface BookTermAuditItem {
+  link_id: string;
+  pivot_segment_ids: string[];
+  edition_segment_ids: string[];
+  pivot_pages: number[];
+  edition_pages: number[];
+  zh_excerpt: string;
+  foreign_excerpt: string;
+  audit: TermAuditResult;
+}
+
+export interface BookTermAuditReport {
+  book_id: string;
+  edition_id: string;
+  mode?: "bilingual" | "zh_zh";
+  checked_links: number;
+  links_with_hits: number;
+  links_with_mismatches: number;
+  total_term_hits: number;
+  aligned_count: number;
+  mismatch_count: number;
+  items: BookTermAuditItem[];
+}
+
+export interface TranslationCheckIssue {
+  category: "辨义" | "漏译增译" | "术语" | "史实" | "句法逻辑";
+  original_locus: string;
+  current_excerpt: string;
+  suggested_excerpt: string;
+  reason: string;
+}
+
+export interface TranslationCheckResult {
+  check_key: string;
+  source_edition_id: string;
+  source_segment_id: string;
+  target_edition_id: string;
+  target_segment_ids: string[];
+  content_hash: string;
+  provider: string;
+  model: string;
+  effort?: string;
+  updated_at: string;
+  cached: boolean;
+  ocr_warning: boolean;
+  direction: string;
+  zh_text: string;
+  foreign_text: string;
+  verdict: "ok" | "minor" | "major";
+  summary: string;
+  suggested_translation: string;
+  issues: TranslationCheckIssue[];
+  term_audit: TermAuditResult;
+  decision?: "accepted" | "kept" | "custom" | null;
+  reviewer_note?: string;
 }

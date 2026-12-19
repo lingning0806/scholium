@@ -230,11 +230,14 @@ body,
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 6px;
 }
-.qa-selectors > select { min-height: 30px; }
-.qa-selectors:has(.qa-last-mode) > select { grid-row: 2; grid-column: 1 / -1; }
+.qa-selectors > select,
+.qa-selectors > .qa-model-picker-wrap { min-height: 30px; min-width: 0; }
+.qa-selectors:has(.qa-last-mode) > select,
+.qa-selectors:has(.qa-last-mode) > .qa-model-picker-wrap { grid-row: 2; grid-column: 1 / -1; }
 .qa-selectors > button[aria-haspopup] { grid-column: 3; grid-row: 1; }
 @container (max-width: 350px) {
-  .qa-selectors > select { grid-row: 2; grid-column: 1 / -1; }
+  .qa-selectors > select,
+  .qa-selectors > .qa-model-picker-wrap { grid-row: 2; grid-column: 1 / -1; }
   .qa-selectors > label { grid-column: 1; }
   .qa-selectors > button:not([aria-haspopup]) { grid-column: 1 / -1; }
 }
@@ -368,17 +371,17 @@ button:focus-visible, summary:focus-visible {
 /* Reflow reading sheet & scholarly typography */
 .reflow-desk {
   /* In a 600px center pane leave room for 580px of paper, borders and the scrollbar. */
-  padding-inline: clamp(6px, 50% - 294px, 12px);
+  padding-inline: clamp(6px, 50% - 294px, 22px);
+  padding-block: clamp(16px, 2.2vh, 28px);
 }
 
 .reflow-sheet {
   container-type: inline-size;
   container-name: reflow-sheet;
-  --sheet-inset: clamp(18px, 3vw, 38px);
   width: 100%;
   max-width: min(var(--reflow-width, 840px), 100%);
   margin: 0 auto;
-  padding-block: clamp(18px, 2.4vw, 32px);
+  padding-block: clamp(26px, 3.6vw, 48px);
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--pdf-page-shadow);
@@ -386,14 +389,18 @@ button:focus-visible, summary:focus-visible {
 }
 
 .reflow-sheet[data-dock="left"] {
-  --dock-inset: clamp(0px, 0.8vw, 10px);
+  --dock-inset: clamp(0px, 0.5vw, 6px);
   width: calc(100% - var(--dock-inset));
   margin-left: var(--dock-inset);
   margin-right: auto;
 }
 
-/* A container cannot query itself. Keep horizontal insets on its children
-   so the query measures the full paper width inside the border. */
+/* A container cannot query itself. Compute container-relative horizontal insets on
+   direct children so margins scale gracefully with the actual paper width. */
+.reflow-sheet > * {
+  --sheet-inset: clamp(22px, 8.2cqi, 76px);
+}
+
 .reflow-sheet > :not(.reflow-prose) {
   margin-inline: var(--sheet-inset);
 }
@@ -431,7 +438,7 @@ button:focus-visible, summary:focus-visible {
 
 @container reflow-sheet (min-width: 580px) {
   :root:not([data-reflow-margins="hide"]) .reflow-sheet:has(.reflow-margin) > .reflow-prose {
-    padding-right: clamp(14px, 1.8vw, 24px);
+    padding-right: clamp(20px, 3.8cqi, 36px);
   }
 
   :root:not([data-reflow-margins="hide"]) .reflow-sheet:has(.reflow-margin) section[data-reflow-page] {
@@ -694,9 +701,13 @@ button:focus-visible, summary:focus-visible {
 
 @container reflow-sheet (min-width: 580px) {
   .reflow-parallel-pill {
-    right: auto;
-    left: -34px;
+    right: calc(100% + 10px);
+    left: auto;
     top: 4px;
+    max-width: 38px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 
@@ -765,4 +776,246 @@ button:focus-visible, summary:focus-visible {
 
 .reflow-parallel-latin {
   text-align: left;
+}
+
+.reflow-check-panel {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.reflow-diff-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 3px;
+  background: var(--bg-elevated);
+}
+
+@container reflow-sheet (width < 580px) {
+  .reflow-diff-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.reflow-diff-col {
+  min-width: 0;
+}
+
+.reflow-diff-col + .reflow-diff-col {
+  border-left: 1px solid var(--border-hairline);
+  padding-left: 12px;
+}
+
+@container reflow-sheet (width < 580px) {
+  .reflow-diff-col + .reflow-diff-col {
+    border-left: none;
+    border-top: 1px dashed var(--border-hairline);
+    padding-left: 0;
+    padding-top: 8px;
+  }
+}
+
+.reflow-diff-col-title {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.reflow-diff-text {
+  margin: 0 !important;
+  text-indent: 0 !important;
+  line-height: 1.75;
+  color: var(--text-primary);
+}
+
+.reflow-diff-del {
+  padding: 0 2px;
+  border-radius: 2px;
+  background-color: #fae4e2;
+  color: #a6261d;
+}
+
+.reflow-diff-ins {
+  padding: 0 2px;
+  border-radius: 2px;
+  background-color: #ddf3e4;
+  color: #0e6649;
+}
+
+[data-theme="dark"] .reflow-diff-del {
+  background-color: rgba(217, 102, 88, 0.24);
+  color: #f6b0a6;
+}
+
+[data-theme="dark"] .reflow-diff-ins {
+  background-color: rgba(68, 178, 128, 0.22);
+  color: #8fe3ba;
+}
+
+/* === Harness 风格模型与推理强度双栏选择器 === */
+.harness-picker-trigger {
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  overflow: hidden;
+  border-radius: 3px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.harness-picker-trigger:hover:not(:disabled) {
+  border-color: var(--border-heavy);
+}
+.harness-picker-trigger:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.harness-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background-color: var(--accent-vermilion);
+}
+.harness-status-dot[data-ready="true"] {
+  background-color: #2f855a;
+}
+[data-theme="dark"] .harness-status-dot[data-ready="true"] {
+  background-color: #52c48c;
+}
+
+.harness-effort-badge {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 2px;
+  border: 1px solid var(--border-hairline);
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.55;
+}
+
+.harness-warn-badge {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: 2px;
+  background: var(--accent-vermilion-soft);
+  color: var(--accent-vermilion);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.55;
+}
+
+.harness-picker-popover {
+  position: fixed;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-heavy);
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 14px 36px rgba(24, 18, 12, 0.22);
+  overflow: hidden;
+  font-size: 12px;
+}
+[data-theme="dark"] .harness-picker-popover {
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+.harness-picker-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+  min-height: 0;
+  flex: 1;
+}
+
+.harness-model-col {
+  min-width: 0;
+  padding: 8px;
+  border-right: 1px solid var(--border-hairline);
+  overflow-y: auto;
+}
+
+.harness-effort-col {
+  min-width: 0;
+  padding: 8px;
+  background: var(--bg-surface);
+  overflow-y: auto;
+}
+
+.harness-col-title {
+  padding: 2px 6px 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.harness-model-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  transition: background-color 100ms ease;
+}
+.harness-model-row:hover,
+.harness-model-row[data-focused="true"] {
+  background: var(--bg-hover);
+}
+.harness-model-row[data-selected="true"] {
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold);
+  font-weight: 500;
+}
+
+.harness-effort-row {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+.harness-effort-row:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-hairline);
+}
+.harness-effort-row[data-selected="true"] {
+  background: var(--accent-gold-soft);
+  border-color: var(--accent-gold);
+}
+.harness-effort-row:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.harness-picker-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: 11px;
 }

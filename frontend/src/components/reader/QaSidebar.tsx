@@ -40,7 +40,8 @@ import { ScholarlyMarkdown } from "../common/ScholarlyMarkdown";
 import { usePageOcr } from "./usePageOcr";
 import { PageNotes } from "./PageNotes";
 import { endpoint as modelEndpoint, modelUse, serviceAdvice } from "./modelAdvice";
-import { ModelAdvice, ModelAssignments, modelLabel, modelOptions, ModelSelect, readingNames } from "./ReadingModels";
+import { ModelAdvice, ModelAssignments, modelLabel, modelOptions, readingNames, resolveEffectiveQaModel } from "./ReadingModels";
+import { HarnessModelPicker } from "./HarnessModelPicker";
 const readingSources = { question: "提问指定", manual: "手动", auto: "自动", followup: "沿用上轮" };
 
 type EngineCategory = "cli" | "cloud" | "ollama" | "mock";
@@ -257,6 +258,8 @@ export function QaSidebar() {
     cliStatus,
     harnessCatalog,
     qaMode,
+    selectedQaModel,
+    setSelectedQaModel,
     setActiveRightTab,
     setActiveThreadId,
     setActiveSelection,
@@ -296,7 +299,6 @@ export function QaSidebar() {
   const [showTools, setShowTools] = useState(false);
   useEffect(() => { if (activeRightTab !== "qa") setShowTools(false); }, [activeRightTab]);
   const [assigning, setAssigning] = useState(false);
-  const [once, setOnce] = useState<ModelTarget>();
   const [confirmation, setConfirmation] = useState<ModelChanged>();
   const [question, setQuestion] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -351,8 +353,22 @@ export function QaSidebar() {
   const options = useMemo(() => aiConfig
     ? modelOptions(aiConfig, modelPresets, harnessCatalog)
     : new Map<string, ModelTarget>(), [aiConfig, modelPresets, harnessCatalog]);
-  const current: ModelTarget = once ?? assigned ?? {
-    provider: aiConfig?.qa_provider ?? "disabled", model: aiConfig?.qa_model ?? "",
+  const effectiveQaModel = useMemo(
+    () =>
+      resolveEffectiveQaModel({
+        aiConfig,
+        selectedQaModel,
+        assignedModel: assigned,
+        geminiConfigured,
+        cliStatus,
+        providerOverride,
+        harnessCatalog,
+      }),
+    [aiConfig, selectedQaModel, assigned, geminiConfigured, cliStatus, providerOverride, harnessCatalog]
+  );
+  const current: ModelTarget = {
+    provider: effectiveQaModel.provider,
+    model: effectiveQaModel.model,
   };
   const effectiveProvider = providerOverride ?? current.provider;
   const connection = aiConfig && modelEndpoint({ ...current, provider: effectiveProvider }, aiConfig);
@@ -363,19 +379,19 @@ export function QaSidebar() {
   const effectiveSessionId = liveSessionId ?? (activeThread?.native_provider === effectiveProvider
     ? activeThread.native_session_id : null);
   const activeCliFamilies = harnessCatalog[effectiveProvider] ?? [];
-  const autoWithChoices = !once && readingChoice === "auto" && aiConfig && Object.keys(aiConfig.reading_models).length > 0;
+  const autoWithChoices = !selectedQaModel && readingChoice === "auto" && aiConfig && Object.keys(aiConfig.reading_models).length > 0;
   const resetChoice = () => {
-    setOnce(undefined);
+    setSelectedQaModel(null);
     setConfirmation(undefined);
   };
   useEffect(() => {
-    resetChoice();
+    setConfirmation(undefined);
     setErrorMsg(null);
   }, [activeBookId, activeThread?.thread_id]);
 
   useEffect(() => {
     setConfirmation(undefined);
-  }, [readingChoice, question, activeSelection, aiConfig, once, panes.primary.currentPage, ocrRevision, includeOcr, reviewedOnly]);
+  }, [readingChoice, question, activeSelection, aiConfig, selectedQaModel, panes.primary.currentPage, ocrRevision, includeOcr, reviewedOnly]);
 
   useEffect(() => {
     setTestResult(null);
@@ -557,8 +573,9 @@ export function QaSidebar() {
           parallel_edition_id:
             compareEditionId && compareEditionId !== activeEditionId ? compareEditionId : undefined,
           selection: activeSelection,
-          provider: once?.provider,
-          model: once?.model,
+          provider: selectedQaModel?.provider,
+          model: selectedQaModel?.model,
+          effort: effectiveQaModel.effort ?? undefined,
           expected_model: expected.provider === "disabled" ? null : expected,
           mode: ocrRevision || includeOcr ? "fast" : qaMode,
           include_ocr: includeOcr || undefined,
@@ -605,7 +622,7 @@ export function QaSidebar() {
           onDone: async (tid, _msg, nativeId) => {
             setActiveThreadId(tid);
             if (nativeId) setLiveSessionId(nativeId);
-            resetChoice();
+            setConfirmation(undefined);
             setQuestion(prev => prev.trim() === q ? "" : prev);
             await refreshThreads(activeBookId);
           },
@@ -1226,7 +1243,7 @@ export function QaSidebar() {
             </div>
 
             {/* 第二行：仿原生 Harness 模型家族 + 推理强度直切 */}
-            {activeCliFamilies.length > 0 && !once && !assigned && !autoWithChoices && !providerOverride ? (
+            {activeCliFamilies.length > 0 && !selectedQaModel && !assigned && !autoWithChoices && !providerOverride ? (
               <HarnessModelControls
                 families={activeCliFamilies}
                 modelValue={current.model}
@@ -1367,20 +1384,44 @@ export function QaSidebar() {
             {modelLoadError ? (
               <button type="button" onClick={() => void loadModels()} className="cursor-pointer">加载失败 · 重试</button>
             ) : (
-              <ModelSelect label="本次模型" value={once} options={options}
+              <HarnessModelPicker
+                aiConfig={aiConfig}
+                modelPresets={modelPresets}
+                harnessCatalog={harnessCatalog}
+                geminiConfigured={geminiConfigured}
+                cliStatus={cliStatus}
+                providerOverride={providerOverride}
+                effectiveModel={effectiveQaModel}
+                selectedOverride={selectedQaModel}
+                assignedModel={assigned}
                 disabled={offlineTrial || streaming || !aiConfig || savingConn}
-                fallback={providerOverride === "mock" ? "离线模拟" : autoWithChoices ? "按模式 · 默认 " + modelLabel(current) :
-                  (assigned ? "已分配 · " : "默认 · ") + modelLabel(current)}
-                onChange={item => { setOnce(item); setErrorMsg(null); }} />
+                onSelect={(next) => {
+                  setSelectedQaModel(next);
+                  setConfirmation(undefined);
+                  setErrorMsg(null);
+                }}
+                onResetDefault={() => {
+                  resetChoice();
+                  setErrorMsg(null);
+                }}
+                onSaveDefault={async (next) => {
+                  await saveAiConfig({
+                    qa_provider: next.provider,
+                    qa_model: next.model,
+                    ...(next.effort ? { qa_effort: next.effort } : {}),
+                  });
+                }}
+                onOpenConnections={openDrawer}
+              />
             )}
             {aiConfig && <ModelAdvice task={confirmation?.mode ?? readingChoice} target={confirmation?.target ?? current}
               automatic={!!autoWithChoices && !confirmation} options={options} ocr={!!ocrRevision || includeOcr}
               disabled={streaming || savingConn}
-              select={item=>{setOnce(item);setConfirmation(undefined);setErrorMsg(null);}}/>}
+              select={item=>{setSelectedQaModel({ ...item, effort: undefined });setConfirmation(undefined);setErrorMsg(null);}}/>}
             </div>
-            {(once || (providerOverride && providerOverride !== "mock") || (qaMode === "agent" && !ocrRevision && !includeOcr && !needOcr)) &&
+            {(selectedQaModel || (providerOverride && providerOverride !== "mock") || (qaMode === "agent" && !ocrRevision && !includeOcr && !needOcr)) &&
               <div className="flex items-center flex-wrap gap-2 text-[11px] text-[var(--text-secondary)]">
-                {once && <button type="button" disabled={streaming} className="cursor-pointer underline" onClick={resetChoice}>仅本次 · 恢复默认</button>}
+                {selectedQaModel && <button type="button" disabled={streaming} className="cursor-pointer underline" onClick={resetChoice}>已切选 · 恢复默认</button>}
                 {providerOverride && <span>环境指定服务 · {formatProviderShort(providerOverride)}</span>}
                 {qaMode === "agent" && !ocrRevision && !includeOcr && !needOcr && <span>Agent 深度</span>}
               </div>}

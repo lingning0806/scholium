@@ -2,11 +2,183 @@ import { useEffect, useRef, useState } from "react";
 import { Pencil, X } from "lucide-react";
 import { ChoiceHelp } from "../common/ChoiceHelp";
 import { endpoint, modelUse, serviceAdvice, tasks, type Purpose } from "./modelAdvice";
-import type { AiRuntimeConfig, HarnessCatalog, ModelPreset, ModelTarget, ReadingMode } from "../../types/bookpack";
+import type {
+  AiRuntimeConfig,
+  EffortLevel,
+  HarnessCatalog,
+  ModelPreset,
+  ModelTarget,
+  ProviderKind,
+  ReadingMode,
+} from "../../types/bookpack";
 import { useReaderStore } from "../../store/readerStore";
 
 export const readingNames = { auto: "自动", guide: "导读", close: "精读", research: "研究讨论" };
 const modes: ReadingMode[] = ["guide", "close", "research"];
+
+export const EFFORT_LABELS: Record<EffortLevel, string> = {
+  none: "关闭",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "极致",
+};
+
+export const EFFORT_DESCRIPTIONS: Record<EffortLevel, string> = {
+  none: "不启用额外推理",
+  low: "轻量快速响应",
+  medium: "日常均衡推荐",
+  high: "复杂辨析与深度推导",
+  xhigh: "超长疑难论证",
+  max: "最高推理预算",
+};
+
+export function isLocalEndpointUrl(address?: string | null): boolean {
+  if (!address) return false;
+  try {
+    const u = new URL(address);
+    return ["localhost", "127.0.0.1", "::1", "[::1]"].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function checkModelReadiness(
+  target: ModelTarget | null,
+  aiConfig: AiRuntimeConfig | null,
+  geminiConfigured: boolean,
+  cliStatus: Record<string, boolean>,
+  providerOverride: ProviderKind | null
+): { ready: boolean; reason: string } {
+  if (!aiConfig) {
+    return { ready: false, reason: "正在读取模型配置" };
+  }
+  if (!target || target.provider === "disabled" || !target.model.trim()) {
+    return { ready: false, reason: "尚未选择可用模型" };
+  }
+  if (providerOverride && providerOverride !== target.provider) {
+    return { ready: false, reason: `环境变量强制指定了 ${providerOverride}` };
+  }
+  if (target.provider === "gemini" && !geminiConfigured) {
+    return { ready: false, reason: "未配置 GEMINI_API_KEY" };
+  }
+  if (
+    (target.provider === "claude_cli" || target.provider === "codex_cli") &&
+    !cliStatus[target.provider]
+  ) {
+    return {
+      ready: false,
+      reason: `本机未检测到 ${target.provider === "claude_cli" ? "claude" : "codex"} 命令`,
+    };
+  }
+  if (target.provider === "deepseek" && !aiConfig.deepseek_api_key.trim()) {
+    return { ready: false, reason: "未配置 DeepSeek API Key" };
+  }
+  if (
+    target.provider === "openai_compat" &&
+    !aiConfig.openai_api_key.trim() &&
+    !isLocalEndpointUrl(aiConfig.openai_base_url)
+  ) {
+    return { ready: false, reason: "兼容接口缺少 API Key" };
+  }
+  return { ready: true, reason: "" };
+}
+
+export function resolveEffectiveQaModel({
+  aiConfig,
+  selectedQaModel,
+  assignedModel,
+  geminiConfigured,
+  cliStatus,
+  providerOverride,
+  harnessCatalog,
+}: {
+  aiConfig: AiRuntimeConfig | null;
+  selectedQaModel: (ModelTarget & { effort?: EffortLevel | null }) | null;
+  assignedModel?: ModelTarget;
+  geminiConfigured: boolean;
+  cliStatus: Record<string, boolean>;
+  providerOverride: ProviderKind | null;
+  harnessCatalog: HarnessCatalog;
+}): {
+  provider: ProviderKind;
+  model: string;
+  effort: EffortLevel | null;
+  ready: boolean;
+  reason: string;
+  isOverridden: boolean;
+} {
+  if (providerOverride === "mock") {
+    return {
+      provider: "mock",
+      model: "mock-scholar",
+      effort: null,
+      ready: true,
+      reason: "",
+      isOverridden: true,
+    };
+  }
+
+  const baseTarget: ModelTarget = selectedQaModel
+    ? { provider: selectedQaModel.provider, model: selectedQaModel.model }
+    : assignedModel ?? {
+        provider: aiConfig?.qa_provider ?? "disabled",
+        model: aiConfig?.qa_model ?? "",
+      };
+
+  const families = harnessCatalog[baseTarget.provider] ?? [];
+  const family = families.find((f) => f.id === baseTarget.model);
+
+  let effort: EffortLevel | null = null;
+  if (selectedQaModel && selectedQaModel.effort !== undefined) {
+    effort = selectedQaModel.effort;
+  } else if (family) {
+    const fallbackEff = aiConfig?.qa_effort;
+    effort =
+      fallbackEff && family.efforts.includes(fallbackEff)
+        ? fallbackEff
+        : family.default_effort;
+  } else if (baseTarget.provider === "claude_cli" || baseTarget.provider === "codex_cli") {
+    effort = aiConfig?.qa_effort ?? "medium";
+  }
+
+  const { ready, reason } = checkModelReadiness(
+    baseTarget,
+    aiConfig,
+    geminiConfigured,
+    cliStatus,
+    providerOverride
+  );
+  return {
+    provider: baseTarget.provider,
+    model: baseTarget.model,
+    effort,
+    ready,
+    reason,
+    isOverridden: Boolean(selectedQaModel),
+  };
+}
+
+export function pickQuickSwitchModel(
+  cliStatus: Record<string, boolean>,
+  aiConfig: AiRuntimeConfig | null,
+  geminiConfigured: boolean
+): (ModelTarget & { effort?: EffortLevel | null }) | null {
+  if (cliStatus.claude_cli) {
+    return { provider: "claude_cli", model: "sonnet", effort: "medium" };
+  }
+  if (cliStatus.codex_cli) {
+    return { provider: "codex_cli", model: "default", effort: "medium" };
+  }
+  if (geminiConfigured) {
+    return { provider: "gemini", model: "gemini-4-hydrogen", effort: null };
+  }
+  if (aiConfig?.deepseek_api_key.trim()) {
+    return { provider: "deepseek", model: "deepseek-chat", effort: null };
+  }
+  return null;
+}
 export const modelKey = (target: ModelTarget) => JSON.stringify([target.provider, target.model]);
 export const modelLabel = ({ provider, model }: ModelTarget) => {
   const name = { gemini: "Gemini", claude_cli: "Claude", codex_cli: "Codex", deepseek: "DeepSeek",
