@@ -75,7 +75,9 @@ def assemble(dest, cache, dist, offline, trial):
                 if path.suffix != ".py" or any(p.startswith(".") for p in relative.parts):
                     continue
             elif relative != Path("index.html") and not (
-                relative.parts[0] == "assets" and path.suffix in {".js", ".mjs", ".css", ".svg", ".woff2"}
+                (relative.parts[0] == "assets" and path.suffix in {".js", ".mjs", ".css", ".svg", ".woff2"})
+                or (relative.parts[0] == "brand" and path.suffix == ".svg")
+                or (relative.parts[0] == "pdfjs" and not any(p.startswith(".") for p in relative.parts))
             ):
                 continue
             data = path.read_bytes()
@@ -86,7 +88,7 @@ def assemble(dest, cache, dist, offline, trial):
             if relative == Path("config.py"):
                 # Keep existing desktop source defaults out of the portable build.
                 data = re.sub(rb'"/Users/[^"]+"', b'"~/.local/share/scholium/unconfigured"', data)
-            if re.search(rb"/Users/[a-zA-Z0-9_.-]+/", data):
+            if re.search(rb"/Users/(?!\.\.\./)[a-zA-Z0-9_.-]+/", data):
                 raise ValueError(f"Unexpected local path in {relative}")
             output = dest / target / relative
             output.parent.mkdir(parents=True, exist_ok=True)
