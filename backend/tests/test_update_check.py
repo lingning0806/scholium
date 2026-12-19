@@ -151,17 +151,17 @@ async def test_check_for_updates_filters_draft_and_picks_highest() -> None:
             "assets": [],
         },
         {
-            "tag_name": "v0.1.0-alpha.3",
-            "name": "Scholium v0.1.0-alpha.3",
+            "tag_name": "v0.1.0-alpha.9",
+            "name": "Scholium v0.1.0-alpha.9",
             "draft": False,
             "prerelease": True,
             "published_at": "2026-12-20T00:00:00Z",
             "body": "- 修复更新检查缓存\n- 改善书架提示条",
-            "html_url": "https://github.com/lingning0806/scholium/releases/tag/v0.1.0-alpha.3",
+            "html_url": "https://github.com/lingning0806/scholium/releases/tag/v0.1.0-alpha.9",
             "assets": [
                 {
-                    "name": "Scholium-v0.1.0-alpha.3-Setup-win-x64.exe",
-                    "browser_download_url": "https://github.com/lingning0806/scholium/releases/download/v0.1.0-alpha.3/Scholium-v0.1.0-alpha.3-Setup-win-x64.exe",
+                    "name": "Scholium-v0.1.0-alpha.9-Setup-win-x64.exe",
+                    "browser_download_url": "https://github.com/lingning0806/scholium/releases/download/v0.1.0-alpha.9/Scholium-v0.1.0-alpha.9-Setup-win-x64.exe",
                 }
             ],
         },
@@ -183,7 +183,7 @@ async def test_check_for_updates_filters_draft_and_picks_highest() -> None:
 
     assert result.status == "ok"
     assert result.has_update is True
-    assert result.latest_version == "0.1.0-alpha.3"
+    assert result.latest_version == "0.1.0-alpha.9"
     assert result.is_prerelease is True
     assert result.download_label == "下载 Windows 安装包"
     assert result.summary == "修复更新检查缓存；改善书架提示条"

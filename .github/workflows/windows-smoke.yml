@@ -25,7 +25,7 @@ on:
       installer_version:
         description: "Version string embedded in the NSIS installer filename and metadata"
         required: false
-        default: "v0.1.0-alpha.2"
+        default: "v0.1.0-alpha.3"
         type: string
 
 permissions:
@@ -92,7 +92,7 @@ jobs:
         env:
           INPUT_VER: ${{ inputs.installer_version }}
         run: |
-          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.2" }
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.3" }
           python windows/build.py --out C:\scholium-build\Scholium-win-x64 --cache C:\scholium-cache --dist frontend/dist
           Compress-Archive -Path C:\scholium-build\Scholium-win-x64 -DestinationPath C:\scholium-build\Scholium-win-x64.zip -Force
           Copy-Item -Path C:\scholium-build\Scholium-win-x64.zip -Destination "C:\scholium-build\Scholium-$ver-win-x64.zip" -Force
@@ -108,7 +108,7 @@ jobs:
         env:
           INPUT_VER: ${{ inputs.installer_version }}
         run: |
-          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.2" }
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.3" }
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
           if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
@@ -146,7 +146,7 @@ jobs:
         env:
           INPUT_VER: ${{ inputs.installer_version }}
         run: |
-          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.2" }
+          $ver = if ($env:INPUT_VER) { $env:INPUT_VER } else { "v0.1.0-alpha.3" }
           $installer = "C:\scholium-build\Scholium-$ver-Setup-win-x64.exe"
           $installDir = "C:\scholium-installed"
           $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Scholium.lnk"

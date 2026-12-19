@@ -10,7 +10,7 @@
 > Local-first academic PDF reading, parallel multi-edition alignment, local OCR, and glossary auditing workbench.  
 > 本地优先（Local-first）的学术文献精读、多版本对照、本地 OCR 与术语核查工作台。
 
-**状态：`v0.1.0-alpha.2`（公开预览 / 轻量内测版）** · **下载：[GitHub Releases](https://github.com/lingning0806/scholium/releases)** · **协议：[MIT](LICENSE)**
+**状态：`v0.1.0-alpha.3`（公开预览 / 轻量内测版）** · **下载：[GitHub Releases](https://github.com/lingning0806/scholium/releases)** · **协议：[MIT](LICENSE)**
 
 星丛 · 星注（Konstellation · Scholium）面向人文社科与哲学文献深度阅读场景，在不改动原始 PDF 的前提下，将原图精读、连续重排阅读、多语言/多版本段落对照、本地 OCR 与校订、零 AI 术语一致性体检，以及可核验页码的 AI 伴读集中到一个本机运行的工作台。
 
@@ -54,14 +54,15 @@
 
 ---
 
-## 下载与安装（Windows 开箱即用）
+## 下载与安装（Windows / macOS 开箱即用）
 
-前往 [GitHub Releases](https://github.com/lingning0806/scholium/releases) 或直接查看 [`v0.1.0-alpha.2`](https://github.com/lingning0806/scholium/releases/tag/v0.1.0-alpha.2) 下载对应安装包：
+前往 [GitHub Releases](https://github.com/lingning0806/scholium/releases) 或直接查看 [`v0.1.0-alpha.3`](https://github.com/lingning0806/scholium/releases/tag/v0.1.0-alpha.3) 下载对应平台安装包：
 
-- **一键安装包（推荐）**：`Scholium-v0.1.0-alpha.2-Setup-win-x64.exe` — NSIS 图形化安装向导，自动创建桌面与开始菜单快捷方式；后续升级直接运行新版安装器覆盖即可，本地书包与 AI 配置不受影响。当前安装包尚未做商业代码签名，若 Windows Defender SmartScreen 弹出提示，请点击「更多信息 → 仍要运行」。
-- **免安装便携版**：`Scholium-v0.1.0-alpha.2-win-x64.zip` — **请务必先完整解压到本地短路径（如 `C:\Scholium`），切勿在压缩包内直接双击运行**；解压后双击 `Scholium.cmd` 即可启动。
+- **Windows 一键安装包（推荐）**：`Scholium-v0.1.0-alpha.3-Setup-win-x64.exe` — NSIS 图形化安装向导，自动创建桌面与开始菜单快捷方式；后续升级直接运行新版安装器覆盖即可，本地书包与 AI 配置不受影响。当前安装包尚未做商业代码签名，若 Windows Defender SmartScreen 弹出提示，请点击「更多信息 → 仍要运行」。
+- **Windows 免安装便携版**：`Scholium-v0.1.0-alpha.3-win-x64.zip` — **请务必先完整解压到本地短路径（如 `C:\Scholium`），切勿在压缩包内直接双击运行**；解压后双击 `Scholium.cmd` 即可启动。
+- **macOS（Apple Silicon, macOS 14+）**：`Scholium-v0.1.0-alpha.3-macos-arm64.dmg` — 打开后将 `Scholium.app` 拖入「应用程序」并双击启动（后台启动并自动打开浏览器）。当前安装包尚未做 Apple Developer 公证，首次打开若弹出 Gatekeeper 提示，请在「系统设置 → 隐私与安全性」中点击「仍要打开」。
 
-> 启动后可在书架右上角「书库管理 → 版本与更新」随时手动检查新版本。
+> 启动后可在书架右上角「书库管理 → 版本与更新」随时手动检查新版本（自动按平台与架构匹配安装包）。
 
 ---
 
@@ -107,10 +108,10 @@ cd scholium
 
 ---
 
-## 已知边界（v0.1.0-alpha.2）
+## 已知边界（v0.1.0-alpha.3）
 
-- **纯扫描 PDF 目录自动识别仍属实验性能力（Experimental）**：核心解析、页码偏移估计与对齐投影已通过单元与集成测试，尚未在 500 页以上复杂真实扫描专著上完成全量长测；欢迎反馈版式边界样例。
-- **打包与平台支持**：Windows 现已提供 `.exe` 一键安装向导与 `.zip` 免安装便携版（尚未做商业代码签名，首次运行可能出现 SmartScreen 提示）；macOS / Linux 当前仍通过源码脚本启动，暂未提供 `.dmg` / AppImage。
+- **纯扫描 PDF 目录自动识别仍属实验性能力（Experimental）**：已支持前言罗马数字 + 正文阿拉伯数字双段偏移、折行目录合并及 `Part` / 章层级识别，并在 550 页真实扫描专著前段完成抽样实测；尚未在更多版式复杂的 500 页以上扫描专著上完成全量长测，欢迎反馈边界样例。
+- **打包与平台支持**：现已提供 Windows `.exe`/`.zip` 与 macOS Apple Silicon `arm64 .dmg`（均尚未做商业代码签名/公证，首次打开可能出现 SmartScreen / Gatekeeper 提示）；Intel Mac 与 Linux 当前仍通过源码脚本启动。
 - **无自动整本翻译 / 听书 / 云同步**：数据完全留在本地设备，跨设备迁移请通过「导出书包备份」与个人词库 JSON 手动完成。
 - **外部文献库挂载为可选能力**：未配置 `SCHOLIUM_LIBRARY_DATA_DIR` / `SCHOLIUM_TERM_BANK_DIR` / `SCHOLIUM_FTS_DB_PATH` 时，核心功能不受影响。
 
@@ -119,6 +120,7 @@ cd scholium
 ## 进阶文档
 
 - 完整功能说明、备份迁移、OCR 引擎选择与验收记录：[docs/DETAILED_GUIDE.md](docs/DETAILED_GUIDE.md)
+- 后续研发路线图（`v0.1.x → v0.2.0`）：[docs/ROADMAP.md](docs/ROADMAP.md)
 - Windows 验收步骤与试读题：[windows/ACCEPTANCE.md](windows/ACCEPTANCE.md) · [windows/READING-TRIAL.md](windows/READING-TRIAL.md)
 - 历史评测记录：[evaluations/](evaluations/)
 
@@ -126,7 +128,7 @@ cd scholium
 
 ## 反馈与参与
 
-当前处于 `v0.1.0-alpha.2` 轻量内测阶段。欢迎通过 GitHub Issues 提交复现步骤、OCR / 目录识别边界样例或体验建议；提交时请勿附带受版权保护的整本书 PDF 或个人 API Key。
+当前处于 `v0.1.0-alpha.3` 轻量内测阶段。欢迎通过 GitHub Issues 提交复现步骤、OCR / 目录识别边界样例或体验建议；提交时请勿附带受版权保护的整本书 PDF 或个人 API Key。
 
 ## License
 
