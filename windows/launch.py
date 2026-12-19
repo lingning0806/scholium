@@ -41,7 +41,7 @@ async def main(args):
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT))
     trial = (ROOT / "OFFLINE-TEST.txt").is_file()
-    if not trial and not (ROOT / "Scholium-Gemini.cmd").is_file():
+    if not trial and not (ROOT / "Scholium-Gemini.cmd").is_file() and not (ROOT / "SCHOLIUM-MACOS-APP.txt").is_file():
         raise SystemExit("程序包不完整，请先完整解压。")
     if trial:
         # Each extracted test copy has its own disposable shelf, outside the synced directory.
@@ -139,6 +139,13 @@ async def main(args):
                 state.write_text(str(port), "ascii")
             except OSError:
                 print("无法记录端口，请检查书库权限。")
+            if args.pid_file:
+                try:
+                    pid_path = Path(args.pid_file)
+                    pid_path.parent.mkdir(parents=True, exist_ok=True)
+                    pid_path.write_text(str(os.getpid()), "ascii")
+                except OSError:
+                    print("无法记录进程编号，请检查写入权限。")
             open_reader(port, not args.no_browser)
 
         notifier = asyncio.create_task(announce())
@@ -148,6 +155,11 @@ async def main(args):
                 raise SystemExit(1)
         finally:
             notifier.cancel()
+            if args.pid_file:
+                try:
+                    Path(args.pid_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":
@@ -156,6 +168,7 @@ if __name__ == "__main__":
     parser.add_argument("--check")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--port", type=int, default=18420)
+    parser.add_argument("--pid-file")
     try:
         asyncio.run(main(parser.parse_args()))
     except KeyboardInterrupt:

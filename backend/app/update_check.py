@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import platform as _platform
 import re
 import sys
 import time
@@ -51,7 +52,7 @@ class UpdateCheckResult(BaseModel):
     message: str | None = None
 
 
-_cache: dict[tuple[str, str, str], tuple[float, UpdateCheckResult]] = {}
+_cache: dict[tuple[str, str, str, str], tuple[float, UpdateCheckResult]] = {}
 
 
 def reset_update_cache() -> None:
@@ -123,8 +124,10 @@ def select_download_asset(
     assets: list[dict],
     release_url: str,
     platform: str | None = None,
+    machine: str | None = None,
 ) -> tuple[str, str]:
     target_platform = sys.platform if platform is None else platform
+    target_machine = (_platform.machine() if machine is None else machine).lower()
     if target_platform == "win32":
         installer_url = None
         portable_url = None
@@ -142,6 +145,27 @@ def select_download_asset(
             return installer_url, "下载 Windows 安装包"
         if portable_url:
             return portable_url, "下载 Windows 便携版"
+    elif target_platform == "darwin":
+        arch = "arm64" if target_machine in {"arm64", "aarch64"} else "x86_64"
+        arch_dmg_url = None
+        macos_dmg_url = None
+        any_dmg_url = None
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            name_lower = name.lower()
+            url = str(asset.get("browser_download_url") or "")
+            if not url.startswith("https://"):
+                continue
+            if f"macos-{arch}.dmg" in name_lower:
+                arch_dmg_url = url
+                break
+            if "macos" in name_lower and name_lower.endswith(".dmg") and macos_dmg_url is None:
+                macos_dmg_url = url
+            elif name_lower.endswith(".dmg") and any_dmg_url is None:
+                any_dmg_url = url
+        chosen = arch_dmg_url or macos_dmg_url or any_dmg_url
+        if chosen:
+            return chosen, "下载 macOS 安装包"
     return release_url, "前往发布页"
 
 
@@ -209,10 +233,12 @@ async def check_for_updates(
     force: bool = False,
     client: httpx.AsyncClient | None = None,
     platform: str | None = None,
+    machine: str | None = None,
 ) -> UpdateCheckResult:
     repo = (settings.update_repo or DEFAULT_UPDATE_REPO).strip() or DEFAULT_UPDATE_REPO
     fallback_url = _releases_page_url(repo)
     target_platform = sys.platform if platform is None else platform
+    target_machine = (_platform.machine() if machine is None else machine).lower()
 
     if not settings.update_check_enabled:
         return UpdateCheckResult(
@@ -224,7 +250,7 @@ async def check_for_updates(
         )
 
     now = time.time()
-    cache_key = (repo, APP_VERSION, target_platform)
+    cache_key = (repo, APP_VERSION, target_platform, target_machine)
     use_cache = client is None
     if use_cache and cache_key in _cache:
         ts, cached_result = _cache[cache_key]
@@ -283,7 +309,9 @@ async def check_for_updates(
         release_url = _safe_release_url(release.get("html_url"), fallback_url)
         raw_assets = release.get("assets")
         assets = raw_assets if isinstance(raw_assets, list) else []
-        download_url, download_label = select_download_asset(assets, release_url, platform=target_platform)
+        download_url, download_label = select_download_asset(
+            assets, release_url, platform=target_platform, machine=target_machine
+        )
         result = UpdateCheckResult(
             status="ok",
             current_version=APP_VERSION,

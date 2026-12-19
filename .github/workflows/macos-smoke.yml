@@ -1,0 +1,101 @@
+name: macOS Smoke Test
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "macos/**"
+      - "windows/launch.py"
+      - ".github/workflows/macos-smoke.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "macos/**"
+      - "windows/launch.py"
+      - ".github/workflows/macos-smoke.yml"
+  workflow_dispatch:
+    inputs:
+      installer_version:
+        description: "Version string embedded in the macOS DMG filename and Info.plist"
+        required: false
+        default: "v0.1.0-alpha.2"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos-smoke:
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Install pymupdf for SVG icon rendering
+        run: uv pip install --system pymupdf
+
+      - name: Build macOS app and DMG
+        env:
+          INPUT_VER: ${{ inputs.installer_version }}
+        run: |
+          VER="${INPUT_VER:-v0.1.0-alpha.2}"
+          DMG_PATH="/tmp/scholium-macos-build/Scholium-${VER}-macos-arm64.dmg"
+          mkdir -p /tmp/scholium-macos-build
+          python macos/build.py \
+            --out /tmp/scholium-macos-build/out \
+            --cache /tmp/scholium-macos-cache \
+            --dist frontend/dist \
+            --arch arm64 \
+            --version "$VER" \
+            --dmg "$DMG_PATH"
+          codesign --verify --deep --strict /tmp/scholium-macos-build/out/Scholium.app
+          (cd /tmp/scholium-macos-build && shasum -a 256 "Scholium-${VER}-macos-arm64.dmg" > SHA256SUMS.txt)
+          cat /tmp/scholium-macos-build/SHA256SUMS.txt
+
+      - name: Smoke test packaged macOS DMG
+        env:
+          INPUT_VER: ${{ inputs.installer_version }}
+        run: |
+          VER="${INPUT_VER:-v0.1.0-alpha.2}"
+          python macos/smoke_test.py --dmg "/tmp/scholium-macos-build/Scholium-${VER}-macos-arm64.dmg"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scholium-macos-installer
+          path: |
+            /tmp/scholium-macos-build/Scholium-*-macos-arm64.dmg
+            /tmp/scholium-macos-build/SHA256SUMS.txt
+          if-no-files-found: error

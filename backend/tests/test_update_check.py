@@ -79,6 +79,31 @@ def test_select_download_asset() -> None:
         "前往发布页",
     )
 
+    mac_arm = {
+        "name": "Scholium-v0.2.0-macos-arm64.dmg",
+        "browser_download_url": "https://github.com/lingning0806/scholium/releases/download/v0.2.0/Scholium-v0.2.0-macos-arm64.dmg",
+    }
+    mac_x64 = {
+        "name": "Scholium-v0.2.0-macos-x86_64.dmg",
+        "browser_download_url": "https://github.com/lingning0806/scholium/releases/download/v0.2.0/Scholium-v0.2.0-macos-x86_64.dmg",
+    }
+    mac_universal = {
+        "name": "Scholium-v0.2.0-macos.dmg",
+        "browser_download_url": "https://github.com/lingning0806/scholium/releases/download/v0.2.0/Scholium-v0.2.0-macos.dmg",
+    }
+    assert select_download_asset(
+        [*assets, mac_x64, mac_arm], release_url, platform="darwin", machine="arm64"
+    ) == (mac_arm["browser_download_url"], "下载 macOS 安装包")
+    assert select_download_asset(
+        [*assets, mac_arm, mac_x64], release_url, platform="darwin", machine="x86_64"
+    ) == (mac_x64["browser_download_url"], "下载 macOS 安装包")
+    assert select_download_asset(
+        [*assets, mac_universal], release_url, platform="darwin", machine="arm64"
+    ) == (mac_universal["browser_download_url"], "下载 macOS 安装包")
+    assert select_download_asset(
+        [*assets, mac_arm], release_url, platform="darwin", machine="x86_64"
+    ) == (mac_arm["browser_download_url"], "下载 macOS 安装包")
+
 
 def test_extract_summary_cleans_markdown() -> None:
     body = """## 更新亮点

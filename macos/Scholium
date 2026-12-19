@@ -1,0 +1,130 @@
+#!/bin/sh
+set -eu
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONTENTS_DIR="$(cd "$SELF_DIR/.." && pwd)"
+RUNTIME_DIR="$CONTENTS_DIR/Resources/runtime"
+PYTHON_BIN="$RUNTIME_DIR/python/bin/python3"
+LAUNCH_SCRIPT="$RUNTIME_DIR/launch.py"
+
+if [ ! -x "$PYTHON_BIN" ] || [ ! -f "$LAUNCH_SCRIPT" ]; then
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e 'display alert "Scholium" message "应用包不完整，请重新从 DMG 拖入「应用程序」文件夹后再试。" as critical' >/dev/null 2>&1 || true
+  fi
+  echo "Scholium 应用包不完整。" >&2
+  exit 1
+fi
+
+DATA_DIR="${SCHOLIUM_DATA_DIR:-$HOME/.local/share/scholium/bookpacks}"
+PORT_FILE="$DATA_DIR/.reader-port"
+PID_FILE="$DATA_DIR/.reader-pid"
+LOG_DIR="$HOME/Library/Logs/Scholium"
+LOG_FILE="$LOG_DIR/scholium.log"
+
+probe_running_port() {
+  "$PYTHON_BIN" -I -B -X utf8 -c '
+import hashlib, os, sys
+from http.client import HTTPConnection
+from pathlib import Path
+
+data_dir = Path(sys.argv[1]).expanduser().resolve()
+port_file = data_dir / ".reader-port"
+try:
+    port = int(port_file.read_text("ascii").strip())
+except (OSError, ValueError):
+    sys.exit(1)
+if not (0 < port < 65536):
+    sys.exit(1)
+identity = hashlib.sha256(os.fsencode(data_dir)).hexdigest().encode()
+conn = HTTPConnection("127.0.0.1", port, timeout=1.0)
+try:
+    conn.request("GET", "/_scholium")
+    resp = conn.getresponse()
+    if resp.status == 200 and resp.read(65) == identity:
+        print(port)
+        sys.exit(0)
+except Exception:
+    pass
+finally:
+    conn.close()
+sys.exit(1)
+' "$DATA_DIR" 2>/dev/null
+}
+
+# Handle --stop cleanly
+if [ "${1:-}" = "--stop" ]; then
+  if [ -f "$PID_FILE" ]; then
+    PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+    case "$PID" in
+      ''|*[!0-9]*)
+        rm -f "$PID_FILE"
+        exit 0
+        ;;
+    esac
+    if kill -0 "$PID" 2>/dev/null; then
+      kill -TERM "$PID" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 40 ]; do
+        if ! kill -0 "$PID" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if kill -0 "$PID" 2>/dev/null; then
+        kill -KILL "$PID" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$PID_FILE"
+  fi
+  exit 0
+fi
+
+# Detect explicit CLI flags (ignore Finder's -psn_* argument)
+has_cli_flag=0
+for arg in "$@"; do
+  case "$arg" in
+    -psn_*) ;;
+    -*)
+      has_cli_flag=1
+      break
+      ;;
+  esac
+done
+
+if [ "$has_cli_flag" -eq 1 ]; then
+  filtered_args=""
+  if [ "${1:-}" = "--foreground" ]; then
+    shift
+  fi
+  exec "$PYTHON_BIN" -I -B -X utf8 "$LAUNCH_SCRIPT" "$@"
+fi
+
+# Default double-click mode: reuse existing instance or start detached
+if PORT="$(probe_running_port)"; then
+  open "http://127.0.0.1:${PORT}/"
+  exit 0
+fi
+
+mkdir -p "$LOG_DIR" "$DATA_DIR"
+nohup "$PYTHON_BIN" -I -B -X utf8 "$LAUNCH_SCRIPT" --no-browser --pid-file "$PID_FILE" >> "$LOG_FILE" 2>&1 < /dev/null &
+SERVER_PID=$!
+
+attempt=0
+while [ "$attempt" -lt 120 ]; do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    break
+  fi
+  if PORT="$(probe_running_port)"; then
+    open "http://127.0.0.1:${PORT}/"
+    exit 0
+  fi
+  sleep 0.25
+  attempt=$((attempt + 1))
+done
+
+if command -v osascript >/dev/null 2>&1; then
+  osascript -e "display alert \"Scholium 启动失败\" message \"请查看日志文件：${LOG_FILE}\" as critical" >/dev/null 2>&1 || true
+fi
+echo "Scholium 启动失败，请查看日志：$LOG_FILE" >&2
+exit 1
