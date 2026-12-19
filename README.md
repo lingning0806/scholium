@@ -18,6 +18,10 @@
 
 ## 界面预览
 
+<p align="center">
+  <img src="docs/images/demo_overview.gif" alt="Konstellation · Scholium 实机演示（重排阅读 → 多版本对照 → Harness 双栏模型选择器 → 夜间书房 → 零 AI 整书术语体检）" width="900" />
+</p>
+
 | 纸感浅色主题：多版本对照精读 + Harness 双栏模型/推理强度选择器 | 深色主题：整书零 AI 术语一致性体检面板 |
 | :---: | :---: |
 | ![Scholium 多版本对照与模型选择器](docs/images/reader-parallel-harness.png) | ![Scholium 整书术语体检面板](docs/images/term-audit-dark.png) |
