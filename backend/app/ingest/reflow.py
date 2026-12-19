@@ -346,9 +346,19 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
     return raw
 
 
+_DECORATED_PAGE_NUM_RE = re.compile(
+    r"^(?:[-–—·•*]\s*\d{1,4}\s*[-–—·•*]|第\s*\d{1,4}\s*页|pp?\.\s*\d{1,4})$",
+    re.IGNORECASE,
+)
+
+
 def _is_roman_ocr_page_num(text: str) -> bool:
     s = text.strip()
-    return bool(s) and bool(_PAGE_NUMBER_ONLY_RE.fullmatch(s) or _ROMAN_OCR_HEADER_RE.fullmatch(s))
+    return bool(s) and bool(
+        _PAGE_NUMBER_ONLY_RE.fullmatch(s)
+        or _ROMAN_OCR_HEADER_RE.fullmatch(s)
+        or _DECORATED_PAGE_NUM_RE.fullmatch(s)
+    )
 
 
 def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, float, str]]) -> list[_Line]:

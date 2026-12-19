@@ -33,7 +33,7 @@ class JsonOutputTruncatedError(RuntimeError):
 
 
 def _is_json_truncation_error(exc: Exception, finish_reason: str | None) -> bool:
-    if finish_reason == "length":
+    if (finish_reason or "").lower() in {"length", "max_tokens"}:
         return True
     if isinstance(exc, (ValidationError, json.JSONDecodeError)):
         msg = str(exc)

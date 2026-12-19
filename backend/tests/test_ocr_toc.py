@@ -338,3 +338,44 @@ def test_project_toc_and_reparse_endpoint_and_auto_refresh(tmp_path: Path, monke
     refresh_after_ocr_change(store, book_id, eid, auto_local_realign=False)
     refreshed_toc = store.get_toc(book_id, eid)
     assert [n.title for n in refreshed_toc.nodes] == ["I. First Part", "II. Second Part"]
+
+
+def test_roman_numeral_regex_and_dual_offset_toc_pages(tmp_path: Path, monkeypatch) -> None:
+    from app.pipelines.ocr_toc import _ROMAN_NUM_RE, _parse_roman_numeral, extract_toc_from_ocr_pages
+
+    # Regression: uppercase ASCII M must match (previous regex had fullwidth Ｍ)
+    assert _ROMAN_NUM_RE.fullmatch("MMXXVI") is not None
+    assert _parse_roman_numeral("vii") == 7
+    assert _parse_roman_numeral("xi") == 11
+    assert _parse_roman_numeral("iiii") is None
+
+    store, book_id, eid = _setup_scan_book(tmp_path, monkeypatch, with_primary_toc=False)
+    manifest = store.get_manifest(book_id)
+    ed_sha = manifest.editions[0].doc.sha256
+    ocr_root = store.ocr_root(book_id, eid)
+
+    # PDF page 3: TOC listing roman front matter and arabic body
+    _save_ocr_page(
+        ocr_root,
+        ed_sha,
+        3,
+        [
+            ("Contents", (0.4, 0.08, 0.6, 0.12)),
+            ("Preface .... v", (0.12, 0.22, 0.88, 0.25)),
+            ("Introduction .... ix", (0.12, 0.28, 0.88, 0.31)),
+            ("Chapter 1 Foundations .... 1", (0.12, 0.36, 0.88, 0.39)),
+            ("Chapter 2 Method .... 5", (0.12, 0.42, 0.88, 0.45)),
+        ],
+    )
+    # Front-matter PDF page 6 has roman footer "v" => roman_offset = 1
+    _save_ocr_page(ocr_root, ed_sha, 6, [("v", (0.48, 0.92, 0.52, 0.95)), ("Preface text", (0.12, 0.2, 0.7, 0.24))])
+    # Body PDF page 12 has arabic footer "1" => arabic_offset = 11
+    _save_ocr_page(ocr_root, ed_sha, 12, [("1", (0.48, 0.92, 0.52, 0.95)), ("Chapter 1 Foundations", (0.12, 0.18, 0.7, 0.22))])
+
+    toc, offset = extract_toc_from_ocr_pages(ocr_root, ed_sha, 30, doc_slot=eid)
+    assert offset == 11
+    by_title = {n.title: n.start_page for n in toc.nodes}
+    assert by_title["Preface"] == 6
+    assert by_title["Introduction"] == 10
+    assert by_title["Chapter 1 Foundations"] == 12
+    assert by_title["Chapter 2 Method"] == 16

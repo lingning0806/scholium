@@ -424,10 +424,16 @@ async def run_prelude_pipeline(
                    state.completed_batches, state.total_batches)
         return store.get_prelude_bundle(book_id)
     except Exception as exc:
+        err_msg = str(exc)
+        if actual_profile == "monograph" and state.completed_batches > 0:
+            err_msg = (
+                f"{err_msg}（已完成 {state.completed_batches}/{state.total_batches} 批并保留进度，"
+                "可直接重新生成从断点续跑）"
+            )
         manifest.prelude_state.status = "error"
-        manifest.prelude_state.error_message = str(exc)
+        manifest.prelude_state.error_message = err_msg
         store.save_manifest(manifest)
-        await emit("error", f"导读生成失败：{exc}", 1.0)
+        await emit("error", f"导读生成失败：{err_msg}", 1.0)
         raise
 
 
@@ -470,7 +476,55 @@ async def _run_article_pipeline(
     )
 
     await emit("reading_map", "正在综合生成《通读脉络》《语境备忘》与核心术语表…", 0.45)
-    out, usage = await llm.complete_json(sys_prompt, prompt_text(user_json), ArticleFullOutput)
+    try:
+        out, usage = await llm.complete_json(sys_prompt, prompt_text(user_json), ArticleFullOutput)
+    except JsonOutputTruncatedError:
+        await emit("reading_map", "论文单次综合输出较长，自动切换为分步生成章节卡片与通读脉络…", 0.52)
+        brief_sys = (
+            "你是一位严谨的哲学与人文学科研究助手。请通读以下文献并输出各节微导读 JSON。\n"
+            + _evidence_rules(local_ref_packet) + guide_instruction("chapter") + (RULES if with_ocr else "")
+        )
+        brief_user = (
+            f"文献标题：《{title}》（共 {pages_doc.page_count} 页）\n"
+            f"目录骨架（briefs 数组请尽量对应以下节）：\n{toc_lines}\n\n"
+            "请输出 ChapterBatchBriefOutput JSON（`briefs` 每项含 node_id、title、start_page、end_page、"
+            "core_thesis、argument_steps、polemical_targets、key_terms、key_pages）。\n\n"
+            f"正文内容：\n{full_text[:90000]}"
+        )
+        brief_out, u_brief = await llm.complete_json(
+            brief_sys, prompt_text(brief_user), ChapterBatchBriefOutput
+        )
+        base_context = (
+            f"文献标题：《{title}》（共 {pages_doc.page_count} 页）\n"
+            f"目录骨架：\n{toc_lines}\n\n"
+            + (f"{local_ref_packet}\n\n" if local_ref_packet else "")
+            + f"正文内容：\n{full_text[:60000]}"
+        )
+        reduce_sys = (
+            "你是一位严谨的哲学与人文学科研究助手。请基于以下学术文献与本地工具书，生成通读脉络、语境备忘、术语表与引文索引。\n"
+            + _evidence_rules(local_ref_packet) + guide_instruction("reduce") + (RULES if with_ocr else "")
+        )
+        reduce_user = (
+            f"{base_context}\n\n"
+            "请输出 ReduceGlobalOutput JSON：\n"
+            "1) `book_summary`（200字以内全文总纲）；\n"
+            "2) `reading_map_md`（《通读脉络.md》）；\n"
+            "3) `context_memo_md`（《语境与研究备忘.md》）；\n"
+            "4) `glossary`（8-14个核心术语）；\n"
+            "5) `citations`（最核心 3-8 条原典引文）。"
+        )
+        reduced, u_red = await _reduce_global(
+            llm, reduce_sys, reduce_user, base_context, False, emit, 1
+        )
+        out = ArticleFullOutput(
+            book_summary=reduced.book_summary,
+            chapter_briefs=brief_out.briefs,
+            glossary=reduced.glossary,
+            citations=reduced.citations,
+            reading_map_md=reduced.reading_map_md,
+            context_memo_md=reduced.context_memo_md,
+        )
+        usage = _add_usage(u_brief, u_red)
     toc_by_id = {n.node_id: n for n in toc.nodes}
     briefs = []
     for d in out.chapter_briefs:
@@ -511,6 +565,82 @@ def _covered_pages(pages: PagesDocument, toc: TocDocument, ids: list[str]) -> Pa
         p if p.page_num in covered else p.model_copy(update={"text": "", "blocks": []})
         for p in pages.pages
     ]})
+
+
+async def _run_map_batch(
+    llm: LLMProvider,
+    title: str,
+    batch: ChapterBatch,
+    pages_doc: PagesDocument,
+    with_ocr: bool,
+    emit: Callable[[str, str, float, int, int], Awaitable[None]],
+    idx: int,
+    total_batches: int,
+) -> tuple[ChapterBatchBriefOutput, LLMUsage]:
+    batch_node_ids = [n.node_id for n in batch.chapter_nodes] or ["ch-01"]
+    chapters_outline = "\n".join(
+        f"- [{n.node_id}] {n.title} (p.{n.start_page}-{n.end_page})"
+        for n in batch.chapter_nodes
+    ) or f"- [ch-01] 正文 (p.{batch.start_page}-{batch.end_page})"
+    sys_prompt = (
+        "你是一位严谨的学术文献编审。请为本批文本中每个 `=== CHAPTER [node_id] ... ===` 分别生成结构化微导读。\n"
+        + _evidence_rules() + guide_instruction("chapter") + (RULES if with_ocr else "")
+    )
+    user_prompt = (
+        f"书名：《{title}》\n"
+        f"本批涵盖章节列表（briefs 数组必须逐一对应以下 node_id）：\n{chapters_outline}\n\n"
+        f"请输出 ChapterBatchBriefOutput JSON（`briefs` 数组每项精确提炼该节的 node_id、title、start_page、end_page、"
+        f"core_thesis（精炼 120-260 字，1-2 个短自然段并用空行分段）、argument_steps（2-5步）、polemical_targets、key_terms、key_pages）。\n\n"
+        f"本批原文：\n{batch.text_with_markers}"
+    )
+
+    try:
+        batch_out, u = await llm.complete_json(sys_prompt, prompt_text(user_prompt), ChapterBatchBriefOutput)
+        if sorted(b.node_id for b in batch_out.briefs) == sorted(batch_node_ids):
+            return batch_out, u
+        if len(batch.chapter_nodes) <= 1:
+            raise ValueError("本批导读返回的章节与所选目录不符，请重试")
+        usage = u
+    except JsonOutputTruncatedError:
+        if len(batch.chapter_nodes) <= 1:
+            raise
+        usage = LLMUsage()
+
+    await emit(
+        "map",
+        f"第 {idx}/{total_batches} 批合批输出异常，自动拆分为单章逐节重试…",
+        0.1 + 0.55 * ((idx - 1) / max(1, total_batches)),
+        idx - 1,
+        total_batches,
+    )
+    merged_briefs: list[ChapterBriefDraft] = []
+    for node in batch.chapter_nodes:
+        start_p = max(1, node.start_page)
+        end_p = min(pages_doc.page_count, max(start_p, node.end_page))
+        node_pages = [p for p in pages_doc.pages if start_p <= p.page_num <= end_p]
+        node_text = (
+            f"=== CHAPTER [{node.node_id}] {node.title} (p.{start_p}-{end_p}) ===\n"
+            + format_pages_with_markers(node_pages)
+            if node_pages
+            else batch.text_with_markers
+        )
+        single_prompt = (
+            f"书名：《{title}》\n"
+            f"本批涵盖章节列表（briefs 数组必须仅包含以下 1 个 node_id）：\n"
+            f"- [{node.node_id}] {node.title} (p.{node.start_page}-{node.end_page})\n\n"
+            f"请输出 ChapterBatchBriefOutput JSON（`briefs` 数组仅含 1 项，精确提炼该节的 node_id、title、start_page、end_page、"
+            f"core_thesis（精炼 120-260 字，1-2 个短自然段并用空行分段）、argument_steps（2-5步）、polemical_targets、key_terms、key_pages）。\n\n"
+            f"本批原文：\n{node_text}"
+        )
+        single_out, single_usage = await llm.complete_json(
+            sys_prompt, prompt_text(single_prompt), ChapterBatchBriefOutput
+        )
+        usage = _add_usage(usage, single_usage)
+        if sorted(b.node_id for b in single_out.briefs) != [node.node_id]:
+            raise ValueError(f"单章重试「{node.title}」返回的章节与目录不符，请重试")
+        merged_briefs.extend(single_out.briefs)
+
+    return ChapterBatchBriefOutput(briefs=merged_briefs), usage
 
 
 async def _run_monograph_pipeline(
@@ -591,31 +721,18 @@ async def _run_monograph_pipeline(
             idx - 1,
             total_batches,
         )
-        chapters_outline = "\n".join(
-            f"- [{n.node_id}] {n.title} (p.{n.start_page}-{n.end_page})"
-            for n in batch.chapter_nodes
-        ) or f"- [ch-01] 正文 (p.{batch.start_page}-{batch.end_page})"
-        sys_prompt = (
-            "你是一位严谨的学术文献编审。请为本批文本中每个 `=== CHAPTER [node_id] ... ===` 分别生成结构化微导读。\n"
-            + _evidence_rules() + guide_instruction("chapter") + (RULES if with_ocr else "")
-        )
-        user_prompt = (
-            f"书名：《{title}》\n"
-            f"本批涵盖章节列表（briefs 数组必须逐一对应以下 node_id）：\n{chapters_outline}\n\n"
-            f"请输出 ChapterBatchBriefOutput JSON（`briefs` 数组每项精确提炼该节的 node_id、title、start_page、end_page、"
-            f"core_thesis（精炼 120-260 字，1-2 个短自然段并用空行分段）、argument_steps（2-5步）、polemical_targets、key_terms、key_pages）。\n\n"
-            f"本批原文：\n{batch.text_with_markers}"
-        )
         # Split drafts are keyed by content, independent of selection or batch order.
         digest = hashlib.sha256(batch.text_with_markers.encode()).hexdigest()
         part = store.pack_dir(book_id) / "prelude" / "parts" / f"{digest}.json"
         if split and not force and part.is_file():
             batch_out = ChapterBatchBriefOutput.model_validate_json(part.read_bytes())
+            if sorted(b.node_id for b in batch_out.briefs) != sorted(batch_node_ids):
+                raise ValueError("本批导读返回的章节与所选目录不符，请重试")
         else:
-            batch_out, u = await llm.complete_json(sys_prompt, prompt_text(user_prompt), ChapterBatchBriefOutput)
+            batch_out, u = await _run_map_batch(
+                llm, title, batch, pages_doc, with_ocr, emit, idx, total_batches
+            )
             usage = _add_usage(usage, u)
-        if sorted(b.node_id for b in batch_out.briefs) != sorted(batch_node_ids):
-            raise ValueError("本批导读返回的章节与所选目录不符，请重试")
         if split:
             atomic_write_json(part, batch_out)
         for draft in batch_out.briefs:

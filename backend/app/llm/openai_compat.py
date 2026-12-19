@@ -39,7 +39,8 @@ class OpenAICompatProvider(LLMProvider):
 
         effective_max_tokens = max_tokens
         if effective_max_tokens is None and (
-            self.provider_name == "deepseek" or "deepseek-chat" in self.model.lower()
+            self.provider_name == "deepseek"
+            or any(k in self.model.lower() for k in ("deepseek-chat", "deepseek-reasoner"))
         ):
             effective_max_tokens = 8192
 
@@ -59,51 +60,60 @@ class OpenAICompatProvider(LLMProvider):
         usage = LLMUsage()
         finish_reason: str | None = None
         received = False
-        async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=False) as client:
-            async with client.stream(
-                "POST",
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            ) as resp:
-                if self.provider_name == "gemini" and not resp.is_success:
-                    # Upstream error bodies may echo credentials.
-                    raise RuntimeError(f"Gemini API HTTP {resp.status_code}，请检查密钥、模型权限或配额。")
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")
-                    raise RuntimeError(
-                        f"{self.provider_name} HTTP {resp.status_code}: {body[:400]}"
-                    )
-                async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    if self.provider_name == "gemini" and evt.get("error"):
-                        raise RuntimeError("Gemini API 流式请求失败。")
-                    if u := evt.get("usage"):
-                        usage = LLMUsage(
-                            input_tokens=int(u.get("prompt_tokens") or 0),
-                            output_tokens=int(u.get("completion_tokens") or 0),
-                            total_tokens=int(u.get("total_tokens") or 0),
-                            finish_reason=finish_reason,
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=False) as client:
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                ) as resp:
+                    if self.provider_name == "gemini" and not resp.is_success:
+                        # Upstream error bodies may echo credentials.
+                        raise RuntimeError(f"Gemini API HTTP {resp.status_code}，请检查密钥、模型权限或配额。")
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        raise RuntimeError(
+                            f"{self.provider_name} HTTP {resp.status_code}: {body[:400]}"
                         )
-                    choices = evt.get("choices") or []
-                    if choices:
-                        reason = choices[0].get("finish_reason")
-                        if reason:
-                            finish_reason = str(reason)
-                        delta_obj = choices[0].get("delta") or {}
-                        content = delta_obj.get("content") or ""
-                        if content:
-                            received = True
-                            yield StreamChunk(delta=content, done=False)
+                    async for line in resp.aiter_lines():
+                        line = line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            evt = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if self.provider_name == "gemini" and evt.get("error"):
+                            raise RuntimeError("Gemini API 流式请求失败。")
+                        if u := evt.get("usage"):
+                            usage = LLMUsage(
+                                input_tokens=int(u.get("prompt_tokens") or 0),
+                                output_tokens=int(u.get("completion_tokens") or 0),
+                                total_tokens=int(u.get("total_tokens") or 0),
+                                finish_reason=finish_reason,
+                            )
+                        choices = evt.get("choices") or []
+                        if choices:
+                            reason = choices[0].get("finish_reason")
+                            if reason:
+                                finish_reason = str(reason)
+                            delta_obj = choices[0].get("delta") or {}
+                            content = delta_obj.get("content") or ""
+                            if content:
+                                received = True
+                                yield StreamChunk(delta=content, done=False)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                f"{self.provider_name}（{self.model}）请求超时（>{self.timeout_seconds}s），请稍后重试或切换更快的模型。"
+            ) from exc
+        except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError) as exc:
+            raise RuntimeError(
+                f"{self.provider_name}（{self.model}）网络连接中断，请检查网络与服务地址后重试。"
+            ) from exc
 
         usage.finish_reason = finish_reason
         if self.provider_name == "gemini" and not received:

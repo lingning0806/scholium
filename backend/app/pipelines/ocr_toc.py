@@ -26,9 +26,43 @@ _TOC_LINE_TAIL_PAGE_RE = re.compile(
     r"^(.+?)(?:[\s.\-·…•_＿]{2,}|\s+)(\d{1,4})\s*$"
 )
 _PURE_NUM_RE = re.compile(r"^\d{1,4}$")
-_ROMAN_NUM_RE = re.compile(r"^[ivxlcdmIVXLCDＭ]+$")
+_ROMAN_NUM_RE = re.compile(r"^[ivxlcdmIVXLCDM]+$")
+_TOC_LINE_TAIL_ROMAN_RE = re.compile(
+    r"^(.+?)(?:([\s.\-·…•_＿]{2,})|\s+)([ivxlcdmIVXLCDM]{1,7})\s*$"
+)
 _SENTENCE_END_RE = re.compile(r"[。！？；.!?;]\s*$")
 _LEADER_ONLY_RE = re.compile(r"^[\s.\-·…•_＿]+$")
+
+_ROMAN_VALUES = (("m", 1000), ("cm", 900), ("d", 500), ("cd", 400), ("c", 100), ("xc", 90), ("l", 50), ("xl", 40), ("x", 10), ("ix", 9), ("v", 5), ("iv", 4), ("i", 1))
+_ROMAN_CHAR_MAP = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+
+
+def _int_to_roman(n: int) -> str:
+    parts: list[str] = []
+    rem = n
+    for sym, val in _ROMAN_VALUES:
+        while rem >= val:
+            parts.append(sym)
+            rem -= val
+    return "".join(parts)
+
+
+def _parse_roman_numeral(raw: str) -> int | None:
+    s = (raw or "").strip().lower()
+    if not s or not _ROMAN_NUM_RE.fullmatch(s):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        val = _ROMAN_CHAR_MAP[ch]
+        if val < prev:
+            total -= val
+        else:
+            total += val
+            prev = val
+    if not (1 <= total <= 100):
+        return None
+    return total if _int_to_roman(total) == s else None
 
 
 class OcrTocResult(BaseModel):
@@ -122,11 +156,13 @@ def _merge_horizontal_toc_bands(record: PageOcr) -> list[tuple[str, float, float
     return rows
 
 
-def _parse_toc_entries_on_page(record: PageOcr) -> tuple[bool, list[tuple[str, int, float]]]:
-    """Detect whether a page is a printed TOC page and extract (title, printed_page, x0)."""
+def _parse_toc_entries_with_kind(
+    record: PageOcr,
+) -> tuple[bool, list[tuple[str, int, float, Literal["arabic", "roman"]]]]:
+    """Detect whether a page is a printed TOC page and extract (title, printed_page, x0, kind)."""
     rows = _merge_horizontal_toc_bands(record)
     has_header = False
-    entries: list[tuple[str, int, float]] = []
+    entries: list[tuple[str, int, float, Literal["arabic", "roman"]]] = []
 
     for text, x0, y0 in rows:
         clean = re.sub(r"\s+", " ", text).strip()
@@ -136,23 +172,51 @@ def _parse_toc_entries_on_page(record: PageOcr) -> tuple[bool, list[tuple[str, i
             has_header = True
             continue
         # Ignore isolated page numbers or running headers in footer/header strips
-        if _PURE_NUM_RE.match(clean) and (y0 <= 0.10 or y0 >= 0.88):
+        if (_PURE_NUM_RE.match(clean) or _parse_roman_numeral(clean) is not None) and (
+            y0 <= 0.10 or y0 >= 0.88
+        ):
             continue
         m = _TOC_LINE_TAIL_PAGE_RE.match(clean)
-        if not m:
+        if m:
+            title = re.sub(r"[\s.\-·…•_＿]+$", "", m.group(1)).strip()
+            printed_page = int(m.group(2))
+            if not title or len(title) < 2 or len(title) > 95:
+                continue
+            if _PURE_NUM_RE.match(title) or _LEADER_ONLY_RE.match(title) or _ROMAN_NUM_RE.match(title):
+                continue
+            if printed_page <= 0 or printed_page > 2500:
+                continue
+            entries.append((title, printed_page, x0, "arabic"))
             continue
-        title = re.sub(r"[\s.\-·…•_＿]+$", "", m.group(1)).strip()
-        printed_page = int(m.group(2))
-        if not title or len(title) < 2 or len(title) > 95:
-            continue
-        if _PURE_NUM_RE.match(title) or _LEADER_ONLY_RE.match(title) or _ROMAN_NUM_RE.match(title):
-            continue
-        if printed_page <= 0 or printed_page > 2500:
-            continue
-        entries.append((title, printed_page, x0))
+
+        rm = _TOC_LINE_TAIL_ROMAN_RE.match(clean)
+        if rm:
+            has_leader = rm.group(2) is not None
+            title = re.sub(r"[\s.\-·…•_＿]+$", "", rm.group(1)).strip()
+            roman_raw = rm.group(3)
+            roman_val = _parse_roman_numeral(roman_raw)
+            if roman_val is None:
+                continue
+            if not title or len(title) < 2 or len(title) > (95 if has_leader else 70):
+                continue
+            if _PURE_NUM_RE.match(title) or _LEADER_ONLY_RE.match(title) or _ROMAN_NUM_RE.match(title):
+                continue
+            if not has_leader and _SENTENCE_END_RE.search(title):
+                continue
+            # Single-space trailing capital "I" without leaders is often pronoun / Part I ambiguity
+            if not has_leader and roman_raw == "I" and re.search(r"[A-Za-z]$", title):
+                continue
+            entries.append((title, roman_val, x0, "roman"))
 
     is_toc = (has_header and len(entries) >= 2) or len(entries) >= 4
     return is_toc, entries
+
+
+def _parse_toc_entries_on_page(record: PageOcr) -> tuple[bool, list[tuple[str, int, float]]]:
+    """Detect whether a page is a printed TOC page and extract arabic (title, printed_page, x0)."""
+    is_toc, entries = _parse_toc_entries_with_kind(record)
+    arabic_entries = [(title, pg, x0) for title, pg, x0, kind in entries if kind == "arabic"]
+    return is_toc, arabic_entries
 
 
 def _is_printed_toc_page(record: PageOcr) -> bool:
@@ -241,6 +305,58 @@ def estimate_page_offset(
     return 0
 
 
+def estimate_roman_offset(
+    ocr_pages: dict[int, PageOcr],
+    toc_pages: set[int],
+    roman_entries: list[tuple[int, str, int]],
+    first_body_pdf_page: int | None,
+    page_count: int,
+) -> int:
+    """Estimate PDF page = roman printed page + offset for front-matter entries."""
+    if not roman_entries:
+        return 0
+    upper_bound = (
+        first_body_pdf_page
+        if first_body_pdf_page is not None and first_body_pdf_page > 1
+        else min(page_count, max(40, max(pg for _, _, pg in roman_entries) + 15))
+    )
+    offsets: list[int] = []
+    for pnum, rec in ocr_pages.items():
+        if pnum in toc_pages or pnum > upper_bound:
+            continue
+        for ln in rec.lines:
+            y0, y1 = ln.bbox[1], ln.bbox[3]
+            if y0 > 0.12 and y1 < 0.88:
+                continue
+            val = _parse_roman_numeral(ln.text.strip())
+            if val is not None:
+                cand_off = pnum - val
+                if -2 <= cand_off <= upper_bound:
+                    offsets.append(cand_off)
+
+    # Also try matching early roman TOC entry titles in front-matter pages
+    for _, title, roman_pg in roman_entries[:5]:
+        norm_title = _normalize_for_match(title)
+        if len(norm_title) < 3:
+            continue
+        for pnum, rec in ocr_pages.items():
+            if pnum in toc_pages or pnum > upper_bound:
+                continue
+            top_text = " ".join(ln.text for ln in rec.lines if ln.bbox[1] <= 0.45)
+            if norm_title in _normalize_for_match(top_text):
+                cand_off = pnum - roman_pg
+                if -2 <= cand_off <= upper_bound:
+                    offsets.extend([cand_off, cand_off])
+
+    if offsets:
+        return int(round(statistics.median(offsets)))
+
+    if first_body_pdf_page is not None and first_body_pdf_page > 1:
+        max_roman = max(pg for _, _, pg in roman_entries)
+        return max(0, first_body_pdf_page - max_roman - 1)
+    return 0
+
+
 def extract_toc_from_ocr_pages(
     ocr_root,
     sha256: str,
@@ -249,7 +365,7 @@ def extract_toc_from_ocr_pages(
     doc_slot: str = "primary",
     scan_limit: int = 30,
 ) -> tuple[TocDocument, int]:
-    """Strategy A: Parse printed TOC pages from cached front-matter OCR pages."""
+    """Strategy A: Parse printed TOC pages from cached front-matter OCR pages (arabic + roman)."""
     if not sha256 or page_count <= 0:
         return TocDocument(doc_slot=doc_slot, nodes=[]), 0
 
@@ -260,34 +376,59 @@ def extract_toc_from_ocr_pages(
             ocr_pages[pnum] = rec
 
     toc_pages: set[int] = set()
-    raw_entries: list[tuple[str, int, float]] = []
+    raw_entries_with_kind: list[tuple[str, int, float, Literal["arabic", "roman"]]] = []
     for pnum in sorted(ocr_pages):
         if pnum > scan_limit:
             continue
-        is_toc, page_entries = _parse_toc_entries_on_page(ocr_pages[pnum])
+        is_toc, page_entries = _parse_toc_entries_with_kind(ocr_pages[pnum])
         if is_toc:
             toc_pages.add(pnum)
-            raw_entries.extend(page_entries)
+            raw_entries_with_kind.extend(page_entries)
 
-    if len(raw_entries) < 2:
+    if len(raw_entries_with_kind) < 2:
         return TocDocument(doc_slot=doc_slot, nodes=[]), 0
 
-    leveled = _assign_indent_levels(raw_entries)
-    offset = estimate_page_offset(ocr_pages, toc_pages, leveled, page_count)
+    raw_base = [(t, pg, x0) for t, pg, x0, _ in raw_entries_with_kind]
+    leveled_all = _assign_indent_levels(raw_base)
+    kinds = [kind for _, _, _, kind in raw_entries_with_kind]
+
+    arabic_leveled = [item for item, k in zip(leveled_all, kinds) if k == "arabic"]
+    roman_leveled = [item for item, k in zip(leveled_all, kinds) if k == "roman"]
+
+    arabic_offset = (
+        estimate_page_offset(ocr_pages, toc_pages, arabic_leveled, page_count)
+        if arabic_leveled
+        else 0
+    )
+    first_body_pdf: int | None = None
+    if arabic_leveled:
+        first_body_pdf = max(1, min(page_count, arabic_leveled[0][2] + arabic_offset))
+
+    roman_offset = estimate_roman_offset(
+        ocr_pages, toc_pages, roman_leveled, first_body_pdf, page_count
+    )
 
     mapped_rows: list[list] = []
-    prev_pdf_page = max(1, (max(toc_pages) + 1) if toc_pages else 1)
-    for lvl, title, printed_pg in leveled:
-        pdf_page = max(1, min(page_count, printed_pg + offset))
-        if pdf_page < prev_pdf_page and len(mapped_rows) > 0:
-            # Keep non-decreasing order unless offset estimation shifted front matter
-            if abs(pdf_page - prev_pdf_page) <= 2:
-                pdf_page = prev_pdf_page
+    prev_pdf_page = 1
+    body_floor = max(1, (max(toc_pages) + 1) if toc_pages else 1)
+    for (lvl, title, printed_pg), kind in zip(leveled_all, kinds):
+        if kind == "roman":
+            pdf_page = printed_pg + roman_offset
+            max_roman_pdf = (
+                max(1, first_body_pdf - 1) if first_body_pdf is not None and first_body_pdf > 1 else page_count
+            )
+            pdf_page = max(1, min(max_roman_pdf, pdf_page))
+        else:
+            pdf_page = max(1, min(page_count, printed_pg + arabic_offset))
+            if len(mapped_rows) == 0 and pdf_page < body_floor:
+                pdf_page = max(1, min(page_count, pdf_page))
+        if len(mapped_rows) > 0 and pdf_page < prev_pdf_page and abs(pdf_page - prev_pdf_page) <= 2:
+            pdf_page = prev_pdf_page
         prev_pdf_page = pdf_page
         mapped_rows.append([lvl, title, pdf_page])
 
     nodes = _build_toc_tree(mapped_rows, page_count)
-    return TocDocument(doc_slot=doc_slot, nodes=nodes), offset
+    return TocDocument(doc_slot=doc_slot, nodes=nodes), arabic_offset
 
 
 def extract_toc_from_ocr_headings(

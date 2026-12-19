@@ -419,3 +419,27 @@ def test_dotless_toc_page_role_and_entry_grouping():
     assert "5 Critique of the Aesthetic of Judgment, 202" in texts[1]
     assert "Notes, 449" in texts[2]
 
+
+def test_edge_decorated_page_numbers_filtered_without_affecting_body():
+    p = PageData(
+        page_num=12,
+        page_label="12",
+        width_pt=460,
+        height_pt=640,
+        text="",
+        blocks=[
+            PageBlock(block_id="h0", text="p. 12", bbox=[0.44, 0.04, 0.56, 0.065]),
+            PageBlock(block_id="b1", text="这是正文第一段，包含第 12 页的交叉引用说明。", bbox=[0.12, 0.22, 0.86, 0.25]),
+            PageBlock(block_id="b2", text="第 12 页", bbox=[0.12, 0.45, 0.30, 0.475]),
+            PageBlock(block_id="f1", text="— 12 —", bbox=[0.42, 0.92, 0.58, 0.945]),
+            PageBlock(block_id="f2", text="· 12 ·", bbox=[0.42, 0.95, 0.58, 0.975]),
+        ],
+    )
+    ref, _ = build_reflow_page(p, source="ocr_machine")
+    joined = "\n".join(b.text for b in ref.blocks)
+    assert "p. 12" not in joined
+    assert "— 12 —" not in joined
+    assert "· 12 ·" not in joined
+    assert "这是正文第一段，包含第 12 页的交叉引用说明。" in joined
+    assert "第 12 页" in joined  # body-region text is preserved
+
