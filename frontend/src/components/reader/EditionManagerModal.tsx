@@ -101,6 +101,7 @@ export function EditionManagerModal({
     setCompareEdition,
     bumpParallelRevision,
     bumpContentRevision,
+    replaceSourceFile,
   } = useReaderStore.getState();
 
   const [sourceMode, setSourceMode] = useState<"path" | "upload">("path");
@@ -125,6 +126,31 @@ export function EditionManagerModal({
   const [ocrDrafts, setOcrDrafts] = useState<Record<string, OcrDraft>>({});
   const prevRunningRef = useRef<Set<string>>(new Set());
   const ocrReqSeqRef = useRef(0);
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceTargetRef = useRef<string | null>(null);
+
+  const handleReplaceEditionFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetId = replaceTargetRef.current;
+    e.target.value = "";
+    replaceTargetRef.current = null;
+    if (!file || !targetId) return;
+    setBusyAction(`replace:${targetId}`);
+    setErrorMsg("");
+    setNoticeMsg("");
+    setUploadProgress(0);
+    try {
+      const res = await replaceSourceFile(bookId, file, targetId, setUploadProgress);
+      await refreshEditions(bookId);
+      const pagePart = res.old_pages !== res.pages ? `${res.old_pages} → ${res.pages} 页` : `${res.pages} 页`;
+      setNoticeMsg(`已替换版本「${targetId}」为新版（${pagePart}），已保留导读、批注与问答。`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "替换新版原件失败");
+    } finally {
+      setBusyAction(null);
+      setUploadProgress(0);
+    }
+  };
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -666,6 +692,31 @@ export function EditionManagerModal({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {localFileImport ? (
+                    <button
+                      type="button"
+                      disabled={!!busyAction || job?.state === "running"}
+                      onClick={() => {
+                        replaceTargetRef.current = ed.edition_id;
+                        replaceInputRef.current?.click();
+                      }}
+                      className="inline-flex items-center gap-1 border px-2 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
+                      style={{
+                        borderColor: "var(--border-hairline)",
+                        backgroundColor: "var(--bg-elevated)",
+                      }}
+                    >
+                      {busyAction === `replace:${ed.edition_id}` ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Upload size={11} />
+                      )}
+                      {busyAction === `replace:${ed.edition_id}`
+                        ? uploadProgress < 100 ? `上传 ${uploadProgress}%` : "更新中…"
+                        : "替换新版"}
+                    </button>
+                  ) : null}
+
                   {!ed.is_primary ? (
                     <button
                       type="button"
@@ -717,6 +768,31 @@ export function EditionManagerModal({
                       }}
                     >
                       切为主读
+                    </button>
+                  ) : null}
+
+                  {localFileImport ? (
+                    <button
+                      type="button"
+                      disabled={!!busyAction || job?.state === "running"}
+                      onClick={() => {
+                        replaceTargetRef.current = ed.edition_id;
+                        replaceInputRef.current?.click();
+                      }}
+                      className="inline-flex items-center gap-1 border px-2 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
+                      style={{
+                        borderColor: "var(--border-hairline)",
+                        backgroundColor: "var(--bg-elevated)",
+                      }}
+                    >
+                      {busyAction === `replace:${ed.edition_id}` ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Upload size={11} />
+                      )}
+                      {busyAction === `replace:${ed.edition_id}`
+                        ? uploadProgress < 100 ? `上传 ${uploadProgress}%` : "更新中…"
+                        : "替换新版"}
                     </button>
                   ) : null}
 
@@ -1055,6 +1131,14 @@ export function EditionManagerModal({
       </section>
 
       {/* 挂载新版本 */}
+      <input
+        ref={replaceInputRef}
+        type="file"
+        hidden
+        accept=".pdf,.epub,application/pdf,application/epub+zip"
+        aria-label="选择新版版本文件"
+        onChange={(e) => void handleReplaceEditionFile(e)}
+      />
       <section className="border-t pt-4" style={{ borderColor: "var(--border-hairline)" }}>
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <h3 className="text-xs font-semibold flex items-center gap-1.5">
@@ -1092,6 +1176,9 @@ export function EditionManagerModal({
             </button>
           </div>
         </div>
+        <p className="mb-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          常校订的译本建议用本地路径挂载，覆盖同名文件后可在阅读器一键同步。
+        </p>
 
         <form onSubmit={handleAttach} className="space-y-3 text-xs">
           {sourceMode === "path" ? (

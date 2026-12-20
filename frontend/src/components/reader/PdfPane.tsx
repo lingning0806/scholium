@@ -469,6 +469,8 @@ export function PdfPane({
     setRightCollapsed,
     setActiveRightTab,
     refreshHighlights,
+    contentRevision,
+    refreshSource,
   } = useReaderStore();
 
   const paneState = panes[slot] ?? panes.primary;
@@ -483,6 +485,8 @@ export function PdfPane({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadErrorKind, setLoadErrorKind] = useState<"pdf_changed" | "other" | null>(null);
+  const [syncingSource, setSyncingSource] = useState(false);
   const [baseWidth, setBaseWidth] = useState(612);
   const [available, setAvailable] = useState(0);
   // The scroll offset includes every previous page. Anchor to the visible
@@ -598,10 +602,17 @@ export function PdfPane({
     let cancelled = false;
     setPdfDoc(null);
     setLoadError(null);
+    setLoadErrorKind(null);
     // A large scan can occupy hundreds of MiB before decoding. Let PDF.js
     // request the ranges it needs instead of streaming the entire file.
     const ranged = pageCount >= 100 && !!activeDoc?.textless_pages?.length;
-    const url = api.pdfUrl(bookId, slot, editionId !== "primary" ? editionId : undefined);
+    const versionKey = `${activeDoc?.sha256 || ""}-${contentRevision}`;
+    const url = api.pdfUrl(
+      bookId,
+      slot,
+      editionId !== "primary" ? editionId : undefined,
+      versionKey
+    );
     const pdfjsBase = new URL("pdfjs/", document.baseURI).href;
     const pdfjsAssets = {
       wasmUrl: `${pdfjsBase}wasm/`,
@@ -618,7 +629,16 @@ export function PdfPane({
       // while it waits for headers. Own the cancellable fetch for small books.
       if (!ranged && slot === "primary" && size > 0 && size <= 16 * 1024 * 1024) {
         const response = await fetch(url, { signal: controller.signal });
-        if (!response.ok) throw new Error("无法打开 PDF，请检查原件路径和读取权限。");
+        if (!response.ok) {
+          const isChanged = response.headers.get("X-Source-Issue") === "pdf_changed";
+          const err = new Error(
+            isChanged
+              ? "原始 PDF 已更新，请点击「同步最新 PDF」刷新本版本"
+              : "无法打开 PDF，请检查原件路径和读取权限。"
+          ) as Error & { sourceIssue?: string };
+          if (isChanged) err.sourceIssue = "pdf_changed";
+          throw err;
+        }
         if (Number(response.headers.get("content-length")) === size) {
           const data = await response.arrayBuffer();
           if (cancelled) return;
@@ -648,8 +668,28 @@ export function PdfPane({
       }
       if (!cancelled) setPdfDoc(doc);
     }
-    void load().catch(err => {
-      if (!cancelled) setLoadError(err instanceof Error ? err.message : "PDF 加载失败");
+    void load().catch(async (err) => {
+      if (cancelled) return;
+      const issue = (err as { sourceIssue?: string } | null)?.sourceIssue;
+      if (issue === "pdf_changed") {
+        setLoadErrorKind("pdf_changed");
+        setLoadError(err instanceof Error ? err.message : "原始 PDF 已更新，请点击「同步最新 PDF」刷新本版本");
+        return;
+      }
+      try {
+        const h = await api.textHealth(bookId, editionId);
+        if (!cancelled && h.source_issue === "pdf_changed") {
+          setLoadErrorKind("pdf_changed");
+          setLoadError(h.source_error || "原始 PDF 已更新，请点击「同步最新 PDF」刷新本版本");
+          return;
+        }
+      } catch {
+        // Fall through to standard error reporting.
+      }
+      if (!cancelled) {
+        setLoadErrorKind("other");
+        setLoadError(err instanceof Error ? err.message : "PDF 加载失败");
+      }
     });
     return () => {
       cancelled = true;
@@ -658,7 +698,18 @@ export function PdfPane({
         if (error?.name !== "AbortError") console.warn("PDF cleanup failed", error);
       });
     };
-  }, [bookId, slot, editionId, pageCount, activeDoc?.textless_pages?.length, activeDoc?.file_size_bytes]);
+  }, [bookId, slot, editionId, pageCount, activeDoc?.textless_pages?.length, activeDoc?.file_size_bytes, activeDoc?.sha256, contentRevision]);
+
+  const handleSyncSource = useCallback(async () => {
+    setSyncingSource(true);
+    try {
+      await refreshSource(bookId, editionId);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "同步失败，请重试");
+    } finally {
+      setSyncingSource(false);
+    }
+  }, [bookId, editionId, refreshSource]);
 
   const jump = pendingJump?.docSlot === slot ? pendingJump : null;
   const openingJump = useRef(jump);
@@ -941,18 +992,32 @@ export function PdfPane({
     >
       {loadError ? (
         <div
-          className="mx-auto max-w-md mt-16 border p-5 text-sm space-y-2"
+          className="mx-auto max-w-md mt-16 border p-5 text-sm space-y-3"
           style={{
-            borderColor: "var(--accent-vermilion)",
+            borderColor: loadErrorKind === "pdf_changed" ? "var(--accent-gold)" : "var(--accent-vermilion)",
             backgroundColor: "var(--bg-elevated)",
           }}
         >
-          <p className="font-semibold" style={{ color: "var(--accent-vermilion)" }}>
-            PDF 加载失败
+          <p
+            className="font-semibold"
+            style={{ color: loadErrorKind === "pdf_changed" ? "var(--accent-gold)" : "var(--accent-vermilion)" }}
+          >
+            {loadErrorKind === "pdf_changed" ? "检测到原 PDF 已更新" : "PDF 加载失败"}
           </p>
-          <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+          <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
             {loadError}
           </p>
+          {loadErrorKind === "pdf_changed" && (
+            <button
+              type="button"
+              disabled={syncingSource}
+              onClick={() => void handleSyncSource()}
+              className="cursor-pointer rounded-sm px-3.5 py-2 text-xs text-white disabled:opacity-50"
+              style={{ background: "var(--accent-gold)" }}
+            >
+              {syncingSource ? "正在同步最新 PDF…" : "同步最新 PDF"}
+            </button>
+          )}
         </div>
       ) : !pdfDoc ? (
         <div

@@ -1,4 +1,4 @@
-import { BookOpen, Download, FilePlus2, Moon, Sun, Trash2, ChevronDown, MoreHorizontal, Settings2, ArrowUpCircle, RefreshCw } from "lucide-react";
+import { BookOpen, Download, FilePlus2, Moon, Sun, Trash2, ChevronDown, MoreHorizontal, Settings2, ArrowUpCircle, RefreshCw, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { api, localFileImport, offlineTrial } from "../../api/client";
@@ -54,6 +54,47 @@ function PackBackup({ bookId, ids }: { bookId?: string; ids?: string[] }) {
       <p>书包 ZIP 含本机原件路径、已提取的正文、问答和批注，请妥善保管。</p>
       <p><strong>换电脑时请另存</strong>　同版 PDF 和个人词库 JSON（如有，可在「术语速查 → 个人词库」导出）。</p>
     </div>
+    {error && <span role="alert" className="basis-full text-[var(--accent-vermilion)]">{error}</span>}
+  </>;
+}
+
+function ReplaceSourceButton({ bookId, onReplaced }: { bookId: string; onReplaced: () => void }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+
+  async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const picked = e.target.files?.[0];
+    e.target.value = "";
+    if (!picked) return;
+    setBusy(true);
+    setProgress(0);
+    setMsg("");
+    setError("");
+    try {
+      const result = await api.replaceSourceFile(bookId, picked, "primary", setProgress);
+      const pagePart = result.old_pages !== result.pages
+        ? `${result.old_pages} → ${result.pages} 页`
+        : `${result.pages} 页`;
+      setMsg(`已替换为新版（${pagePart}）· 保留导读、批注与问答`);
+      onReplaced();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "替换新版原件失败，请重试。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <>
+    <input ref={inputRef} type="file" hidden accept=".pdf,.epub,application/pdf,application/epub+zip"
+      aria-label="选择新版原件" onChange={e => void handleFile(e)} />
+    <button type="button" disabled={busy} onClick={() => inputRef.current?.click()}
+      className="inline-flex gap-1 items-center underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+      <Upload size={14}/>{busy ? (progress < 100 ? `上传中 ${progress}%` : "正在更新…") : "替换新版原件"}
+    </button>
+    {msg && <span role="status" className="basis-full text-[var(--accent-gold)]">{msg}</span>}
     {error && <span role="alert" className="basis-full text-[var(--accent-vermilion)]">{error}</span>}
   </>;
 }
@@ -669,7 +710,7 @@ export function LibraryView() {
                   onClick={() => { setFile(undefined); setErrorMsg(null); }}>取消选择</button>
               </> : <span className="text-sm text-[var(--text-secondary)]">或拖入 PDF / EPUB · {/Mac/.test(navigator.platform) ? "⌘O" : "Ctrl+O"}</span>}
               <div className="basis-full text-xs text-[var(--text-secondary)] flex flex-wrap gap-3 items-center">
-                <span>选择或拖放会在本机保存原件副本。</span>
+                <span>选择或拖放会在本机保存副本；常校订的译本建议「用路径打开（不复制）」，原文件覆盖后可在阅读器一键同步。</span>
                 {!file && <button type="button" disabled={importing} aria-expanded={pathMode}
                   onClick={() => { setPathMode(!pathMode); setAbsPath(""); setErrorMsg(null); }}
                   className="underline underline-offset-4 cursor-pointer">{pathMode ? "收起路径" : "用路径打开（不复制）"}</button>}
@@ -854,6 +895,7 @@ export function LibraryView() {
                     </div>
                     {details === book.book_id && <div className="basis-full min-w-0 flex flex-wrap items-center gap-4 text-xs text-[var(--text-secondary)] pt-3 mt-1 border-t border-[var(--border-subtle)]">
                       <span className="flex-1 min-w-0 break-all">{book.local_copy ? "书库副本（移除书包时保留）" : "原件路径"} · {book.source_abs_path}</span>
+                      {localFileImport && <ReplaceSourceButton bookId={book.book_id} onReplaced={refreshBooks} />}
                       <PackBackup bookId={book.book_id}/>
                       <button type="button" onClick={() => handleDelete(book)} className="inline-flex gap-1 items-center cursor-pointer text-[var(--accent-vermilion)]">
                         <Trash2 size={14}/>移除书包

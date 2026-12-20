@@ -252,11 +252,12 @@ button:focus-visible, summary:focus-visible {
   .reader-bar button:has(.tool-name) { padding-inline: 6px; }
 }
 
-@media (max-width: 799px) {
+@media (max-width: 980px) {
+  .reader-bar { padding-inline: 10px; }
   .reader-bar .tool-name { display: none; }
 }
 
-@media (max-width: 759px) {
+@media (max-width: 799px) {
   .reader-bar { flex-wrap: wrap; padding: 5px 8px; gap: 5px; }
   .reader-bar > div:last-child { justify-content: space-between; flex: 1 0 100%; }
 }

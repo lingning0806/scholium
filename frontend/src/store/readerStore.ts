@@ -160,6 +160,13 @@ interface ReaderStore {
   loadModels: () => Promise<void>;
   saveAiConfig: (patch: Partial<AiRuntimeConfig>) => Promise<void>;
   reparseToc: (bookId: string, opts?: { edition?: string; scanTocOcr?: boolean }) => Promise<TocDocument>;
+  refreshSource: (bookId: string, editionId?: string) => Promise<Awaited<ReturnType<typeof api.refreshSource>>>;
+  replaceSourceFile: (
+    bookId: string,
+    file: File,
+    editionId?: string,
+    progress?: (percent: number) => void
+  ) => Promise<Awaited<ReturnType<typeof api.refreshSource>>>;
   openBook: (bookId: string, preferredView?: "prelude" | "reader") => Promise<void>;
   refreshPrelude: (bookId: string) => Promise<void>;
   refreshThreads: (bookId: string) => Promise<void>;
@@ -217,6 +224,48 @@ function schedulePersist(getState: () => ReaderStore) {
   _saveTimer = setTimeout(() => {
     void getState().persistReadingState();
   }, 1500);
+}
+
+async function reloadAfterSourceChange(
+  bookId: string,
+  get: () => ReaderStore,
+  set: (partial: Partial<ReaderStore> | ((s: ReaderStore) => Partial<ReaderStore>)) => void
+) {
+  if (get().activeBookId !== bookId) return;
+  const currentEd = get().activeEditionId;
+  const [nextManifest, nextToc, nextEditions, nextPrelude, nextThreads] = await Promise.all([
+    api.getBook(bookId),
+    api.getToc(bookId, currentEd !== "primary" ? currentEd : undefined),
+    api.listEditions(bookId).catch(() => get().editions),
+    api.getPrelude(bookId),
+    api.listThreads(bookId),
+  ]);
+  if (get().activeBookId !== bookId) return;
+  set((s) => {
+    const maxPages = editionPageCount(nextManifest, nextEditions, s.activeEditionId);
+    const clampedCurrent = Math.max(1, Math.min(maxPages, s.panes.primary.currentPage || 1));
+    const primaryMax = nextManifest.primary_doc.page_count;
+    const clampedPrimary = Math.max(1, Math.min(primaryMax, s.lastPrimaryPage || 1));
+    return {
+      manifest: nextManifest,
+      toc: nextToc,
+      editions: nextEditions,
+      prelude: nextPrelude,
+      threads: nextThreads,
+      lastPrimaryPage: clampedPrimary,
+      pendingJump: null,
+      contentRevision: s.contentRevision + 1,
+      parallelRevision: s.parallelRevision + 1,
+      panes: {
+        ...s.panes,
+        primary: {
+          ...s.panes.primary,
+          currentPage: clampedCurrent,
+          currentPageLabel: String(clampedCurrent),
+        },
+      },
+    };
+  });
 }
 
 export const useReaderStore = create<ReaderStore>((set, get) => ({
@@ -574,6 +623,20 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         model: config.prelude_model,
       },
     }));
+  },
+
+  refreshSource: async (bookId, editionId) => {
+    const edition = editionId ?? get().activeEditionId ?? "primary";
+    const result = await api.refreshSource(bookId, edition);
+    await reloadAfterSourceChange(bookId, get, set);
+    return result;
+  },
+
+  replaceSourceFile: async (bookId, file, editionId, progress) => {
+    const edition = editionId ?? get().activeEditionId ?? "primary";
+    const result = await api.replaceSourceFile(bookId, file, edition, progress);
+    await reloadAfterSourceChange(bookId, get, set);
+    return result;
   },
 
   reparseToc: async (bookId, opts) => {

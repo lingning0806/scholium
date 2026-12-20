@@ -131,10 +131,12 @@ export const api = {
   getBook: (bookId: string) => apiJson<BookManifest>(`/books/${bookId}`),
   deleteBook: (bookId: string) =>
     apiJson<{ deleted: boolean }>(`/books/${bookId}`, { method: "DELETE" }),
-  pdfUrl: (bookId: string, slot: "primary" | "companion" = "primary", edition?: string) =>
-    edition
+  pdfUrl: (bookId: string, slot: "primary" | "companion" = "primary", edition?: string, version?: string) => {
+    const base = edition
       ? `${API_BASE}/books/${bookId}/pdf?edition=${encodeURIComponent(edition)}`
-      : `${API_BASE}/books/${bookId}/pdf?slot=${slot}`,
+      : `${API_BASE}/books/${bookId}/pdf?slot=${slot}`;
+    return version ? `${base}&v=${encodeURIComponent(version.slice(0, 24))}` : base;
+  },
   importPack: (file: File) =>
     apiJson<Pick<LibraryBookItem, "book_id" | "title" | "source_exists">[]>("/books/import-pack", {
       method: "POST", headers: { "Content-Type": "application/zip" }, body: file,
@@ -414,10 +416,76 @@ export const api = {
       body: JSON.stringify(state),
     }),
 
-  textHealth: (bookId: string) =>
-    apiJson<{ status: string; detail: string; can_repair: boolean; source_error: string | null }>(
-      `/books/${bookId}/text-health`
+  textHealth: (bookId: string, edition?: string) =>
+    apiJson<{
+      status: string;
+      detail: string;
+      can_repair: boolean;
+      can_refresh_source?: boolean;
+      source_error: string | null;
+      source_issue?: string | null;
+      edition_id?: string;
+    }>(
+      edition && edition !== "primary"
+        ? `/books/${bookId}/text-health?edition=${encodeURIComponent(edition)}`
+        : `/books/${bookId}/text-health`
     ),
+  refreshSource: (bookId: string, edition?: string) =>
+    apiJson<{
+      edition_id: string;
+      changed: boolean;
+      old_sha256: string;
+      new_sha256: string;
+      old_pages: number;
+      pages: number;
+      prelude: number;
+      qa: number;
+      unverified: number;
+    }>(
+      edition && edition !== "primary"
+        ? `/books/${bookId}/refresh-source?edition=${encodeURIComponent(edition)}`
+        : `/books/${bookId}/refresh-source`,
+      { method: "POST" }
+    ),
+  replaceSourceFile: (
+    bookId: string,
+    file: File,
+    edition?: string,
+    progress?: (percent: number) => void
+  ) =>
+    new Promise<{
+      edition_id: string;
+      changed: boolean;
+      old_sha256: string;
+      new_sha256: string;
+      old_pages: number;
+      pages: number;
+      prelude: number;
+      qa: number;
+      unverified: number;
+    }>((resolve, reject) => {
+      if (!localFileImport) return reject(new Error("请在本机打开星注后再选择文件。"));
+      const isEpub = /\.epub$/i.test(file.name);
+      const qs = edition && edition !== "primary" ? `?edition=${encodeURIComponent(edition)}` : "";
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${API_BASE}/books/${bookId}/replace-source-file${qs}`);
+      xhr.responseType = "json";
+      xhr.setRequestHeader("Content-Type", isEpub ? "application/epub+zip" : "application/pdf");
+      xhr.setRequestHeader("X-PDF-Name", encodeURIComponent(file.name));
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total) {
+          progress?.(Math.floor((100 * event.loaded) / event.total));
+        }
+      };
+      xhr.upload.onload = () => progress?.(100);
+      xhr.onload = () => {
+        if (xhr.status === 200 && xhr.response?.edition_id) resolve(xhr.response);
+        else reject(new Error(xhr.response?.detail || "替换新版原件失败，请检查文件完整性。"));
+      };
+      xhr.onerror = () => reject(new Error("文件读取或传输失败，请确认文件已下载至本机。"));
+      xhr.onabort = () => reject(new Error("文件传输已取消。"));
+      xhr.send(file);
+    }),
   repairText: (bookId: string) =>
     apiJson<{ pages: number; prelude: number; qa: number; unverified: number }>(
       `/books/${bookId}/repair-text`, { method: "POST" }

@@ -23,8 +23,16 @@ from app.pipelines.ocr_search import match_page
 from app.schemas.bookpack import OcrSource
 from app.config import Settings, get_settings
 from app.pipelines.citation_index import CitationIndex
-from app.pipelines.page_repair import PageHealth, RepairConflict, check_source, inspect_pages, repair_pages
-from app.ingest.book_import import import_epub, import_pdf, local_digest
+from app.pipelines.page_repair import (
+    ChangedPDF,
+    PageHealth,
+    RepairConflict,
+    check_source,
+    inspect_pages,
+    refresh_source_document,
+    repair_pages,
+)
+from app.ingest.book_import import _publish_pdf, import_epub, import_pdf, local_digest
 from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.notes_resolver import resolve_page_notes
 from app.ingest.pdf_extractor import extract_pdf_book
@@ -49,7 +57,16 @@ from app.schemas.bookpack import (
 )
 from app.routers.prelude import is_running, visible_status
 from app.storage.health_journal import HealthJournal
-from app.storage.pack_store import ZIP_LIMIT, InvalidEditionId, validate_book_id, BackupConflict, PackStore, ProgressBlocked, utc_now_iso
+from app.storage.pack_store import (
+    ZIP_LIMIT,
+    BackupConflict,
+    EditionNotFound,
+    InvalidEditionId,
+    PackStore,
+    ProgressBlocked,
+    utc_now_iso,
+    validate_book_id,
+)
 
 router = APIRouter(prefix="/api/v1/books", tags=["books"])
 
@@ -331,6 +348,12 @@ def stream_pdf(
 
     try:
         check_source(manifest, edition_id=resolved.edition_id)
+    except ChangedPDF as exc:
+        raise HTTPException(
+            409,
+            detail="原始 PDF 已更新，请点击「同步最新 PDF」刷新本版本",
+            headers={"X-Source-Issue": "pdf_changed"},
+        ) from exc
     except (RepairConflict, OSError) as exc:
         raise HTTPException(409, "原 PDF 不可用或版本不符，请在书库中重新关联") from exc
     stat = pdf_path.stat()
@@ -873,8 +896,176 @@ def reverify_citations(book_id: str, store: PackStore = Depends(get_store)) -> d
 
 
 @router.get("/{book_id}/text-health")
-def text_health(book_id: str, store: PackStore = Depends(get_store)) -> PageHealth:
-    return inspect_pages(store, get_book(book_id, store))
+def text_health(
+    book_id: str,
+    edition: str = Query(default="primary"),
+    store: PackStore = Depends(get_store),
+) -> PageHealth:
+    return inspect_pages(store, get_book(book_id, store), edition_id=edition)
+
+
+@router.post("/{book_id}/refresh-source")
+async def refresh_source(
+    book_id: str,
+    request: Request,
+    edition: str = Query(default="primary"),
+    store: PackStore = Depends(get_store),
+) -> dict[str, object]:
+    try:
+        report = await run_in_threadpool(refresh_source_document, store, book_id, edition_id=edition)
+        check = inspect_pages(store, store.get_manifest(book_id), edition_id=edition)
+        if check.status != "ok" or check.source_error:
+            raise RepairConflict(check.source_error or check.detail)
+        if edition == "primary" and not request.app.state.library_health.stopping:
+            HealthJournal(store.root).archive.resolve_book(book_id, utc_now_iso(), report)
+        return report
+    except RepairConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (FileNotFoundError, EditionNotFound) as exc:
+        raise HTTPException(404, str(exc) or "缺少原始文件、书包清单或版本记录") from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(422, str(exc) or "原始文件提取或书包校验失败，原书包数据未替换") from exc
+    except OSError as exc:
+        raise HTTPException(500, "同步未完成，请检查本地文件权限和可用空间") from exc
+
+
+@router.post("/{book_id}/replace-source-file")
+async def replace_source_file(
+    book_id: str,
+    request: Request,
+    edition: str = Query(default="primary"),
+    store: PackStore = Depends(get_store),
+) -> dict[str, object]:
+    """Upload a revised PDF/EPUB copy and atomically refresh the target edition while preserving user assets."""
+    _require_local(request)
+    try:
+        _, resolved = store.resolve_edition(book_id, edition)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (FileNotFoundError, EditionNotFound) as exc:
+        raise HTTPException(404, str(exc) or "未找到目标书包或版本") from exc
+
+    headers = request.headers
+    content_type = headers.get("content-type", "").split(";")[0].lower()
+    name = unquote(headers.get("x-pdf-name", ""))
+    is_epub = content_type == "application/epub+zip" or (
+        content_type in {"application/octet-stream", ""} and name.lower().endswith(".epub")
+    )
+    if is_epub:
+        if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]epub', name, re.I) or len(name) > 255:
+            raise HTTPException(400, "请选择单个有效的 EPUB 文件。")
+    else:
+        if content_type != "application/pdf":
+            raise HTTPException(415, "只接受 PDF 或 EPUB 文件。")
+        if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]pdf', name, re.I) or len(name) > 255:
+            raise HTTPException(400, "请选择单个有效的 PDF 或 EPUB 文件。")
+
+    expected_type = resolved.doc.source_type
+    upload_type = "epub" if is_epub else "pdf"
+    if upload_type != expected_type:
+        raise HTTPException(422, f"文件格式与当前版本不一致（当前为 {expected_type.upper()}），请上传同格式新版原件。")
+
+    length = headers.get("content-length", "")
+    if not length.isdecimal() or not int(length):
+        raise HTTPException(400, "文件为空或无法确定大小，请先下载到本地。")
+    expected = int(length)
+    digest = hashlib.sha256()
+    received = 0
+    created = False
+    destination: Path | None = None
+    try:
+        if expected > shutil.disk_usage(store.root).free:
+            raise HTTPException(507, "空间不足，无法保存本地副本。请改用路径导入。")
+        ext = ".epub" if is_epub else ".pdf"
+        with tempfile.TemporaryDirectory(prefix=".replace-", dir=store.root) as tmp:
+            path = Path(tmp) / "src" / f"source{ext}"
+            path.parent.mkdir()
+            with path.open("xb") as output:
+                def append(chunk: bytes) -> None:
+                    output.write(chunk)
+                    digest.update(chunk)
+
+                async for chunk in request.stream():
+                    received += len(chunk)
+                    if received > expected:
+                        raise HTTPException(400, "文件大小不符，请重新选择。")
+                    if chunk:
+                        await run_in_threadpool(append, chunk)
+                if received != expected:
+                    raise HTTPException(400, "文件传输不完整，请重新选择。")
+                output.flush()
+                await run_in_threadpool(os.fsync, output.fileno())
+            with path.open("rb") as source:
+                head = source.read(1024)
+                if is_epub:
+                    if not head.startswith(b"PK\x03\x04"):
+                        raise HTTPException(422, "文件内容不是 EPUB，请检查文件格式。")
+                else:
+                    if b"%PDF-" not in head:
+                        raise HTTPException(422, "文件内容不是 PDF，请检查文件格式。")
+            digest_hex = digest.hexdigest()
+            destination = store.local_source(digest_hex, ext)
+            created = await run_in_threadpool(_publish_pdf, path, destination, digest_hex)
+            report = await run_in_threadpool(
+                refresh_source_document,
+                store,
+                book_id,
+                edition_id=edition,
+                replacement_path=destination,
+            )
+            check = inspect_pages(store, store.get_manifest(book_id), edition_id=edition)
+            if check.status != "ok" or check.source_error:
+                raise RepairConflict(check.source_error or check.detail)
+            if edition == "primary" and not request.app.state.library_health.stopping:
+                HealthJournal(store.root).archive.resolve_book(book_id, utc_now_iso(), report)
+            return report
+    except ClientDisconnect as exc:
+        raise HTTPException(400, "文件传输已中断。") from exc
+    except RepairConflict as exc:
+        if created and destination is not None:
+            try:
+                destination.unlink(missing_ok=True)
+                if destination.parent.exists() and not any(destination.parent.iterdir()):
+                    destination.parent.rmdir()
+            except OSError:
+                pass
+        raise HTTPException(409, str(exc)) from exc
+    except (FileNotFoundError, EditionNotFound) as exc:
+        if created and destination is not None:
+            try:
+                destination.unlink(missing_ok=True)
+                if destination.parent.exists() and not any(destination.parent.iterdir()):
+                    destination.parent.rmdir()
+            except OSError:
+                pass
+        raise HTTPException(404, str(exc) or "缺少原始文件、书包清单或版本记录") from exc
+    except (ValueError, RuntimeError) as exc:
+        if created and destination is not None:
+            try:
+                destination.unlink(missing_ok=True)
+                if destination.parent.exists() and not any(destination.parent.iterdir()):
+                    destination.parent.rmdir()
+            except OSError:
+                pass
+        raise HTTPException(422, str(exc) or "新版原件解析或校验失败，原书包数据未替换") from exc
+    except HTTPException:
+        if created and destination is not None:
+            try:
+                destination.unlink(missing_ok=True)
+                if destination.parent.exists() and not any(destination.parent.iterdir()):
+                    destination.parent.rmdir()
+            except OSError:
+                pass
+        raise
+    except OSError as exc:
+        if created and destination is not None:
+            try:
+                destination.unlink(missing_ok=True)
+                if destination.parent.exists() and not any(destination.parent.iterdir()):
+                    destination.parent.rmdir()
+            except OSError:
+                pass
+        raise HTTPException(500, "替换未完成，请检查本地文件权限和可用空间") from exc
 
 
 @router.post("/{book_id}/repair-text")

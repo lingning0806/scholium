@@ -1,6 +1,7 @@
 """Inspect and rebuild only derived page data and citation indexes."""
 from __future__ import annotations
 
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -15,9 +16,11 @@ from app.ingest.epub_extractor import extract_epub_book
 from app.ingest.pdf_extractor import assign_chapter_ids, compute_sha256, extract_pdf_book
 from app.ingest.segments import build_segments_document
 from app.pipelines.citation_index import CitationIndex
-from app.schemas.bookpack import BookManifest, PagesDocument
-from app.storage.pack_store import PackStore
+from app.schemas.bookpack import BookManifest, DocSlotInfo, PagesDocument
+from app.storage.pack_store import IMPORT_LOCK, EditionNotFound, PackStore, ProgressBlocked, utc_now_iso
 from app.storage.page_integrity import OutdatedPages, validate_pages
+
+logger = logging.getLogger(__name__)
 
 
 class PageHealth(BaseModel):
@@ -26,6 +29,8 @@ class PageHealth(BaseModel):
     can_repair: bool
     source_error: str | None = None
     source_issue: Literal["pdf_missing", "pdf_changed", "unavailable"] | None = None
+    can_refresh_source: bool = False
+    edition_id: str = "primary"
 
 
 class RepairConflict(Exception):
@@ -80,10 +85,17 @@ def check_source(manifest: BookManifest, *, fresh: bool = False, edition_id: str
 
 
 @lru_cache(maxsize=64)
-def _inspect(path: Path, revision: tuple[int, ...], sha: str, count: int, has_text: bool) -> tuple[str, str]:
+def _inspect(
+    path: Path,
+    revision: tuple[int, ...],
+    sha: str,
+    count: int,
+    has_text: bool,
+    slot: str = "primary",
+) -> tuple[str, str]:
     try:
         doc = PagesDocument.model_validate_json(path.read_bytes())
-        validate_pages(doc, sha, count, has_text=has_text)
+        validate_pages(doc, sha, count, has_text=has_text, expected_slot=slot)
     except OutdatedPages as exc:
         return "stale", str(exc)
     except ValueError:
@@ -93,33 +105,264 @@ def _inspect(path: Path, revision: tuple[int, ...], sha: str, count: int, has_te
     return "ok", "逐页文本与坐标正常" if has_text else "扫描件页序与尺寸正常"
 
 
-def inspect_pages(store: PackStore, manifest: BookManifest) -> PageHealth:
-    path = store.pack_dir(manifest.book_id) / "primary/pages.json"
+def _resolve_doc_slot(manifest: BookManifest, edition_id: str) -> DocSlotInfo | None:
+    if edition_id == "primary":
+        return manifest.primary_doc
+    if edition_id == "companion":
+        return manifest.companion_doc
+    entry = next((ed for ed in manifest.editions if ed.edition_id == edition_id), None)
+    return entry.doc if entry is not None else None
+
+
+def inspect_pages(
+    store: PackStore,
+    manifest: BookManifest,
+    *,
+    edition_id: str = "primary",
+) -> PageHealth:
+    doc = _resolve_doc_slot(manifest, edition_id)
+    if doc is None:
+        return PageHealth(
+            status="unavailable",
+            detail=f"未找到版本原件记录: {edition_id}",
+            can_repair=False,
+            can_refresh_source=False,
+            edition_id=edition_id,
+        )
+    path = store.edition_dir(manifest.book_id, edition_id) / "pages.json"
     try:
         rev = _revision(path)
         if rev is None:
             status, detail = "missing", "逐页文本缺失"
         else:
-            doc = manifest.primary_doc
-            status, detail = _inspect(path, rev, doc.sha256, doc.page_count, doc.has_text_layer)
+            status, detail = _inspect(path, rev, doc.sha256, doc.page_count, doc.has_text_layer, edition_id)
     except (OSError, RepairConflict):
-        return PageHealth(status="unavailable", detail="逐页文本暂不可读，请检查本地下载与权限", can_repair=False)
+        return PageHealth(
+            status="unavailable",
+            detail="逐页文本暂不可读，请检查本地下载与权限",
+            can_repair=False,
+            can_refresh_source=False,
+            edition_id=edition_id,
+        )
     error = issue = None
+    label = "EPUB" if doc.source_type == "epub" else "PDF"
     try:
-        check_source(manifest)
+        check_source(manifest, edition_id=edition_id)
     except RepairConflict as exc:
         error = str(exc)
         issue = "pdf_missing" if isinstance(exc, MissingPDF) else (
             "pdf_changed" if isinstance(exc, ChangedPDF) else "unavailable"
         )
+        if issue == "pdf_changed":
+            error = f"原始 {label} 指纹已变化（内容或页数更新），可一键同步最新原件，保留导读、批注与问答"
     except OSError:
         issue = "unavailable"
-        error = "无法读取原始 PDF，请检查文件权限"
-    return PageHealth(status=status, detail=detail, source_error=error, source_issue=issue, can_repair=not error)
+        error = f"无法读取原始 {label}，请检查文件权限"
+    return PageHealth(
+        status=status,
+        detail=detail,
+        source_error=error,
+        source_issue=issue,
+        can_repair=not error,
+        can_refresh_source=(issue == "pdf_changed"),
+        edition_id=edition_id,
+    )
 
 
 # Concurrent repairs must not replace the same three files out of order.
 _locks = [Lock() for _ in range(32)]
+
+
+def refresh_source_document(
+    store: PackStore,
+    book_id: str,
+    *,
+    edition_id: str = "primary",
+    replacement_path: Path | None = None,
+) -> dict[str, object]:
+    """Accept an updated source file in place (or from a new local copy), rebuilding derived files while preserving notes/prelude/QA."""
+    from app.pipelines.content_refresh import collect_changed_segment_ids, mark_stale_alignments
+
+    root = store.pack_dir(book_id)
+    lock = _locks[hash(root) % len(_locks)]
+    if not lock.acquire(blocking=False):
+        raise RepairConflict("正在同步或修复，请稍后重试")
+    try:
+        manifest, resolved = store.resolve_edition(book_id, edition_id)
+        if manifest.book_id != book_id:
+            raise RepairConflict("书包标识不匹配")
+        old_doc = resolved.doc
+        expected_ext = ".epub" if old_doc.source_type == "epub" else ".pdf"
+        label = "EPUB" if old_doc.source_type == "epub" else "PDF"
+        src_path = Path(replacement_path) if replacement_path is not None else Path(old_doc.abs_path)
+        rev = _revision(src_path)
+        if not rev or not src_path.is_file() or src_path.suffix.lower() != expected_ext:
+            raise MissingPDF(f"未找到本地原始 {label}，请恢复原文件或重新关联")
+
+        actual_sha = compute_sha256(src_path)
+        old_sha = old_doc.sha256
+        old_pages = old_doc.page_count
+
+        notes_by_page = None
+        if old_doc.source_type == "epub":
+            extracted, notes_by_page = extract_epub_book(
+                src_path, profile=manifest.profile, title_override=resolved.label
+            )
+        else:
+            extracted = extract_pdf_book(
+                src_path, profile=manifest.profile, title_override=resolved.label
+            )
+        if extracted.pages.source_sha256 != actual_sha:
+            raise RepairConflict("同步期间原文件再次变化，请重试")
+
+        now = utc_now_iso()
+        fresh_doc = extracted.manifest.primary_doc
+        doc_updates: dict[str, object] = {
+            "sha256": fresh_doc.sha256,
+            "file_size_bytes": fresh_doc.file_size_bytes,
+            "page_count": fresh_doc.page_count,
+            "has_text_layer": fresh_doc.has_text_layer,
+            "textless_pages": list(fresh_doc.textless_pages),
+            "toc_source": fresh_doc.toc_source,
+            "extracted_at": fresh_doc.extracted_at,
+        }
+        if replacement_path is not None:
+            doc_updates["abs_path"] = str(src_path)
+        doc_copy = old_doc.model_copy(update=doc_updates)
+
+        manifest_copy = manifest.model_copy(deep=True)
+        if resolved.edition_id == "primary":
+            manifest_copy.primary_doc = doc_copy
+        elif resolved.edition_id == "companion":
+            manifest_copy.companion_doc = doc_copy
+        else:
+            matched = False
+            for entry in manifest_copy.editions:
+                if entry.edition_id == resolved.edition_id:
+                    entry.doc = doc_copy
+                    entry.updated_at = now
+                    matched = True
+                    break
+            if not matched:
+                raise EditionNotFound(f"未找到版本: {resolved.edition_id}")
+        manifest_copy.updated_at = now
+
+        new_toc = extracted.toc.model_copy(update={"doc_slot": resolved.edition_id})
+        new_pages = extracted.pages.model_copy(update={"doc_slot": resolved.edition_id})
+        assign_chapter_ids(new_pages.pages, new_toc.nodes)
+
+        new_smap = None
+        if resolved.edition_id == "primary":
+            old_smap = store.get_structure_map(book_id)
+            new_smap = extracted.structure_map
+            if (
+                manifest.prelude_state.status == "ready"
+                and old_smap.book_summary
+                and "尚未生成导读总纲" not in old_smap.book_summary
+            ):
+                new_smap.book_summary = old_smap.book_summary
+
+        prev_segments = store.get_segments(book_id, resolved.edition_id)
+        rebuilt_segments = build_segments_document(
+            resolved.edition_id,
+            doc_copy,
+            new_pages,
+            new_toc,
+            pack_dir=root,
+            ocr_root=store.ocr_root(book_id, resolved.edition_id),
+            prev_doc=prev_segments,
+        )
+        changed_ids = collect_changed_segment_ids(prev_segments, rebuilt_segments)
+
+        slot_rel = (
+            "primary"
+            if resolved.edition_id == "primary"
+            else ("companion" if resolved.edition_id == "companion" else f"editions/{resolved.edition_id}")
+        )
+        report: dict[str, int] = {"prelude": 0, "qa": 0, "unverified": 0}
+        with TemporaryDirectory(prefix=".refresh-", dir=root) as temp:
+            staged = PackStore(store.settings.model_copy(update={"data_dir": Path(temp)}))
+            staged.save_manifest(manifest_copy, update_index=False)
+            staged.save_toc(book_id, new_toc, slot=resolved.edition_id)
+            staged.save_pages(book_id, new_pages, slot=resolved.edition_id)
+            if notes_by_page is not None:
+                staged.save_notes(book_id, notes_by_page, slot=resolved.edition_id)
+            staged.save_segments(book_id, rebuilt_segments, resolved.edition_id)
+            if resolved.edition_id == "primary" and new_smap is not None:
+                staged.save_structure_map(book_id, new_smap)
+                index = CitationIndex(staged, book_id, force=True)
+                _ = index.pages
+                report = index.reverify(store.get_prelude_bundle(book_id), store.get_threads(book_id))
+
+            if compute_sha256(src_path) != actual_sha:
+                raise RepairConflict("同步期间原文件再次变化，请重试")
+
+            replace_names = [
+                f"{slot_rel}/toc.json",
+                f"{slot_rel}/pages.json",
+                f"{slot_rel}/segments.json",
+            ]
+            if notes_by_page is not None:
+                replace_names.append(f"{slot_rel}/notes.json")
+            if resolved.edition_id == "primary":
+                replace_names.extend([
+                    "primary/structure_map.json",
+                    "workspace/prelude_locations.json",
+                    "workspace/qa_locations.json",
+                ])
+            # Publish manifest.json last right after pages.json to keep PackStore.get_pages consistent.
+            replace_names.append("manifest.json")
+
+            with IMPORT_LOCK:
+                _, latest_res = store.resolve_edition(book_id, resolved.edition_id)
+                if latest_res.doc.sha256 != old_sha or latest_res.doc.abs_path != old_doc.abs_path:
+                    raise RepairConflict("同步期间书包发生变化，请重新检查")
+                target_slot_dir = store.edition_dir(book_id, resolved.edition_id)
+                target_slot_dir.mkdir(parents=True, exist_ok=True)
+                if resolved.edition_id == "primary":
+                    (root / "workspace").mkdir(parents=True, exist_ok=True)
+                staged_root = staged.pack_dir(book_id)
+                for name in replace_names:
+                    os.replace(staged_root / name, root / name)
+                _pdf_hash.cache_clear()
+                _inspect.cache_clear()
+                CitationIndex.forget_history(store, book_id)
+                if resolved.edition_id == "primary":
+                    try:
+                        reading = store.get_reading_state(book_id)
+                        clamped = max(1, min(doc_copy.page_count, reading.last_page or 1))
+                        if reading.last_page != clamped:
+                            reading.last_page = clamped
+                            store.save_reading_state(book_id, reading)
+                    except ProgressBlocked:
+                        pass
+                store.rebuild_index()
+
+        try:
+            mark_stale_alignments(
+                store,
+                book_id,
+                store.get_manifest(book_id),
+                resolved.edition_id,
+                rebuilt_segments,
+                changed_ids,
+            )
+        except Exception:
+            logger.warning("同步原件后标记对齐过期失败: book=%s edition=%s", book_id, resolved.edition_id, exc_info=True)
+
+        return {
+            "edition_id": resolved.edition_id,
+            "changed": old_sha != actual_sha,
+            "old_sha256": old_sha[:12],
+            "new_sha256": actual_sha[:12],
+            "old_pages": old_pages,
+            "pages": doc_copy.page_count,
+            "prelude": report["prelude"],
+            "qa": report["qa"],
+            "unverified": report["unverified"],
+        }
+    finally:
+        lock.release()
 
 
 def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:

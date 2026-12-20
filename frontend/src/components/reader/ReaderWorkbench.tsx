@@ -288,7 +288,7 @@ export function ReaderWorkbench() {
         className="reader-bar border-b px-3.5 py-2 flex items-center justify-between gap-2 shrink-0 text-xs"
         style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 shrink-0 xl:shrink xl:min-w-0">
           <button
             type="button"
             onClick={closeBook}
@@ -539,7 +539,7 @@ export function ReaderWorkbench() {
         </div>
       </header>}
 
-      <TextRepair key={manifest.book_id} bookId={manifest.book_id} />
+      <TextRepair key={`${manifest.book_id}:${activeEditionId}`} bookId={manifest.book_id} editionId={activeEditionId} />
       {/* 三栏主工作区 */}
       <div
         ref={workbenchRef}
