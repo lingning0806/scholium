@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from app.config import Settings
 
-APP_VERSION = "0.1.0-alpha.3"
+APP_VERSION = "0.1.0-alpha.4"
 DEFAULT_UPDATE_REPO = "lingning0806/scholium"
 CACHE_TTL_SECONDS = 6 * 3600
 FORCE_DEBOUNCE_SECONDS = 10
