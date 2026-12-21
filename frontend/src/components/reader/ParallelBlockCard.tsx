@@ -794,6 +794,9 @@ export function ParallelBlockCard({
                   ) : null}
                 </div>
               </div>
+              <p className="text-[11px] leading-snug mb-1.5" style={{ color: "var(--text-muted)" }}>
+                提示：零 AI 脚本校验仅按词表字面比对，会忽视语境与词性，请结合上下文判断。
+              </p>
               <ul className="space-y-1 text-xs">
                 {termAudit.hits.map((hit, idx) => (
                   <li

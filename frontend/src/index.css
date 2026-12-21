@@ -389,13 +389,6 @@ button:focus-visible, summary:focus-visible {
   border-radius: 2px;
 }
 
-.reflow-sheet[data-dock="left"] {
-  --dock-inset: clamp(0px, 0.5vw, 6px);
-  width: calc(100% - var(--dock-inset));
-  margin-left: var(--dock-inset);
-  margin-right: auto;
-}
-
 /* A container cannot query itself. Compute container-relative horizontal insets on
    direct children so margins scale gracefully with the actual paper width. */
 .reflow-sheet > * {

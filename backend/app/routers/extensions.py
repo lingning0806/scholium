@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.update_check import APP_VERSION, check_for_updates
 from app.llm.router import MODEL_PRESETS, ModelPreset, resolve_provider
 from app.storage.assets_readonly import AssetMountStatus, ReadonlyAssetsGateway
+from app.storage.term_packs import (
+    MAX_PACK_BYTES,
+    TermPackStore,
+    build_pack_from_local_bank,
+)
 from app.storage.runtime_config import (
     CLOUD_API_PRESETS,
     MASK_TOKEN,
@@ -223,20 +230,206 @@ class DictionaryQuery(BaseModel):
     query: str = Field(min_length=1, max_length=100)
 
 
-@router.post("/assets/dictionary")
-def dictionary_sources(payload: DictionaryQuery, request: Request,
-                       settings: Settings = Depends(get_settings)) -> dict:
-    """Explicit lookups only. Keep selected text out of access-log URLs."""
+class TermPackUrlRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=500)
+
+
+class TermPackUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    source_url: str | None = Field(default=None, max_length=500)
+
+
+class LocalTermPackExportRequest(BaseModel):
+    name: str = Field(default="哲学翻译词典", min_length=1, max_length=200)
+    version: str = Field(default="", max_length=48)
+    description: str = Field(default="", max_length=1000)
+    author: str = Field(default="", max_length=200)
+    source_url: str = Field(default="", max_length=500)
+    include_names: bool = False
+
+
+def _require_local(request: Request) -> None:
     local = {"127.0.0.1", "localhost", "::1"}
     origin = request.headers.get("origin")
     if request.url.hostname not in local or (origin and urlsplit(origin).hostname not in local):
         raise HTTPException(403, "外部词库仅限本机查询")
+
+
+@router.post("/assets/dictionary")
+def dictionary_sources(payload: DictionaryQuery, request: Request,
+                       settings: Settings = Depends(get_settings)) -> dict:
+    """Explicit lookups only. Keep selected text out of access-log URLs."""
+    _require_local(request)
     query = payload.query.strip()
     if not query:
         raise HTTPException(422, "请先输入术语")
     assets = ReadonlyAssetsGateway(settings)
-    return {"bank": assets.lookup_term_bank(query, limit=5),
+    return {"bank": assets.lookup_term_bank(query, limit=12),
             "lexicons": assets.lookup_lexicon([query], max_hits=4)}
+
+
+@router.get("/assets/term-packs")
+def list_term_packs(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    _require_local(request)
+    assets = ReadonlyAssetsGateway(settings)
+    store = TermPackStore(settings)
+    return {
+        "local_bank": assets.term_bank_summary(),
+        "packs": store.list_packs(),
+    }
+
+
+@router.post("/assets/term-packs/import")
+async def import_term_pack(
+    request: Request,
+    file: UploadFile = File(...),
+    name: str = Form(default=""),
+    version: str = Form(default=""),
+    description: str = Form(default=""),
+    author: str = Form(default=""),
+    source_url: str = Form(default=""),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    _require_local(request)
+    data = await file.read(MAX_PACK_BYTES + 1)
+    if len(data) > MAX_PACK_BYTES:
+        raise HTTPException(413, "词典包超过 8 MB 大小上限。")
+    try:
+        return TermPackStore(settings).import_bytes(
+            file.filename or "term-pack.json",
+            data,
+            name=name,
+            version=version,
+            description=description,
+            author=author,
+            source_url=source_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/assets/term-packs/install-url")
+def install_term_pack_url(
+    payload: TermPackUrlRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    _require_local(request)
+    try:
+        return TermPackStore(settings).install_or_sync_from_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/assets/term-packs/export-local")
+def export_local_term_pack(
+    payload: LocalTermPackExportRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    _require_local(request)
+    try:
+        pack = build_pack_from_local_bank(
+            settings,
+            name=payload.name,
+            version=payload.version,
+            description=payload.description,
+            author=payload.author,
+            source_url=payload.source_url,
+            include_names=payload.include_names,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    body = json.dumps(pack, ensure_ascii=False, indent=2)
+    fname = f"{pack['id']}-{pack['version']}.termpack.json"
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"termpack.json\"; filename*=UTF-8''{quote(fname)}"
+        },
+    )
+
+
+@router.post("/assets/term-packs/{pack_id}/sync")
+def sync_term_pack(
+    pack_id: str,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    _require_local(request)
+    try:
+        return TermPackStore(settings).sync_pack(pack_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.patch("/assets/term-packs/{pack_id}")
+def update_term_pack(
+    pack_id: str,
+    payload: TermPackUpdateRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    _require_local(request)
+    try:
+        return TermPackStore(settings).update_pack(
+            pack_id,
+            enabled=payload.enabled,
+            source_url=payload.source_url,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.delete("/assets/term-packs/{pack_id}")
+def delete_term_pack(
+    pack_id: str,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    _require_local(request)
+    try:
+        TermPackStore(settings).delete_pack(pack_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"deleted": True, "id": pack_id}
+
+
+@router.get("/assets/term-packs/{pack_id}/export")
+def export_term_pack(
+    pack_id: str,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    _require_local(request)
+    try:
+        pack = TermPackStore(settings).get_export_payload(pack_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    body = json.dumps(pack, ensure_ascii=False, indent=2)
+    ver = pack.get("version") or "latest"
+    fname = f"{pack['id']}-{ver}.termpack.json"
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"termpack.json\"; filename*=UTF-8''{quote(fname)}"
+        },
+    )
 
 
 @router.get("/assets/terms")

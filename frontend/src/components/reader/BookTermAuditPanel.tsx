@@ -194,6 +194,9 @@ export function BookTermAuditPanel({
             </button>
           ) : null}
         </div>
+        <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+          提示：零 AI 脚本校验仅按词表字面比对，会忽视语境与词性，请结合上下文判断。
+        </p>
       </div>
 
       {selectedEdition && selectedEdition.alignment_status === "none" ? (

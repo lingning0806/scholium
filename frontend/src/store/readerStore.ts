@@ -350,9 +350,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     set({ rightCollapsed });
     schedulePersist(get);
   },
-  setLeftWidth: (leftWidth) => set({ leftWidth: Math.max(210, Math.min(420, leftWidth)) }),
+  setLeftWidth: (leftWidth) => set({ leftWidth: Math.max(180, Math.min(480, leftWidth)) }),
   setRightWidth: (rightWidth) =>
-    set({ rightWidth: Math.max(300, Math.min(560, rightWidth)) }),
+    set({ rightWidth: Math.max(280, Math.min(680, rightWidth)) }),
   setActiveRightTab: (activeRightTab) => {
     set({ activeRightTab });
     schedulePersist(get);

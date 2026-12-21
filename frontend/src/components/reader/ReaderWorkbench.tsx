@@ -43,18 +43,35 @@ function ReadingTool({ label, short, icon: Icon, title, onClick }: {
   </button>;
 }
 
-function Divider({ side, value, limit, change }: {
-  side: "left" | "right"; value: number; limit: number; change: (n: number) => void;
+function Divider({ side, value, min, limit, change, onCollapse }: {
+  side: "left" | "right";
+  value: number;
+  min: number;
+  limit: number;
+  change: (n: number) => void;
+  onCollapse?: () => void;
 }) {
   const start = useRef({ x: 0, width: 0 });
+  const prevBodyRef = useRef<{ cursor: string; userSelect: string } | null>(null);
+  const [dragging, setDragging] = useState(false);
   const left = side === "left";
   const direction = left ? 1 : -1;
-  const resize = (n: number) => change(Math.min(limit, n));
+  const collapseThreshold = left ? 130 : 190;
+  const resize = (n: number) => change(Math.max(min, Math.min(limit, n)));
   const reset = () => change(left ? 276 : 396);
+  const endDrag = () => {
+    setDragging(false);
+    if (prevBodyRef.current) {
+      document.body.style.cursor = prevBodyRef.current.cursor;
+      document.body.style.userSelect = prevBodyRef.current.userSelect;
+      prevBodyRef.current = null;
+    }
+  };
+  useEffect(() => endDrag, []);
   return <div role="separator" aria-label={left ? "目录宽度" : "伴读宽度"} aria-orientation="vertical"
-    aria-valuenow={value} aria-valuemin={left ? 210 : 300} aria-valuemax={limit}
-    tabIndex={0} title="拖动或用方向键调整，双击恢复默认宽度"
-    className="w-1 cursor-col-resize hover:bg-[var(--accent-gold)] focus-visible:bg-[var(--accent-gold)] shrink-0 touch-none relative before:absolute before:-inset-x-1 before:inset-y-0 before:z-10"
+    aria-valuenow={value} aria-valuemin={min} aria-valuemax={limit}
+    tabIndex={0} title="拖动调整宽度，拖窄自动收起，双击恢复默认宽度"
+    className={`w-1 cursor-col-resize hover:bg-[var(--accent-gold)] focus-visible:bg-[var(--accent-gold)] shrink-0 touch-none relative transition-colors before:absolute before:-inset-x-1 before:inset-y-0 before:z-10 ${dragging ? "bg-[var(--accent-gold)]" : ""}`}
     onDoubleClick={reset}
     onKeyDown={e => {
       if (e.key === "Enter") reset();
@@ -66,12 +83,32 @@ function Divider({ side, value, limit, change }: {
     onPointerDown={e => {
       if (e.button !== 0) return;
       start.current = { x: e.clientX, width: value };
+      prevBodyRef.current = {
+        cursor: document.body.style.cursor,
+        userSelect: document.body.style.userSelect,
+      };
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      setDragging(true);
       e.currentTarget.setPointerCapture(e.pointerId);
     }}
     onPointerMove={e => {
-      if (e.currentTarget.hasPointerCapture(e.pointerId))
-        resize(Math.round(start.current.width + direction * (e.clientX - start.current.x)));
-    }}/>;
+      if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+      const raw = Math.round(start.current.width + direction * (e.clientX - start.current.x));
+      if (onCollapse && raw < collapseThreshold) {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+        change(start.current.width);
+        endDrag();
+        onCollapse();
+        return;
+      }
+      resize(raw);
+    }}
+    onPointerUp={endDrag}
+    onPointerCancel={endDrag}
+    onLostPointerCapture={endDrag}/>;
 }
 
 export function ReaderWorkbench() {
@@ -119,8 +156,8 @@ export function ReaderWorkbench() {
   useEffect(() => {
     const left = Number(readPreference("scholium.width.left"));
     const right = Number(readPreference("scholium.width.right"));
-    if (left >= 210 && left <= 420) setLeftWidth(left);
-    if (right >= 300 && right <= 560) setRightWidth(right);
+    if (left >= 180 && left <= 480) setLeftWidth(left);
+    if (right >= 280 && right <= 680) setRightWidth(right);
   }, [setLeftWidth, setRightWidth]);
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -131,7 +168,6 @@ export function ReaderWorkbench() {
   }, [leftWidth, rightWidth]);
 
   const [showToc, setShowToc] = useState(false);
-  const [leftTab, setLeftTab] = useState<"toc" | "chapter">("toc");
   const workbenchRef = useRef<HTMLDivElement | null>(null);
   const [original, setOriginal] = useState(() => readPreference("scholium.pdf.tone") === "original");
   const fitKey = "scholium.pdf.fit." + manifest?.book_id;
@@ -162,12 +198,11 @@ export function ReaderWorkbench() {
   const compact = width < 1120;
   const hideLeft = focus || leftCollapsed || (compact && !showToc);
   const hideRight = focus || rightCollapsed || (compact && !hideLeft);
-  const dockReflowLeft = !hideLeft && !stacked && (hideRight || leftTab === "chapter");
   const minimumDocument = Math.min(540, Math.floor(width / 2));
   const remaining = width - minimumDocument;
-  const tocLimit = Math.min(420, Math.max(210, remaining - (hideRight ? 4 : 360 + 8)));
+  const tocLimit = Math.min(480, Math.max(180, remaining - (hideRight ? 4 : 360 + 8)));
   const tocWidth = Math.min(leftWidth, tocLimit);
-  const sidebarLimit = Math.min(560, Math.max(300, remaining - (hideLeft ? 4 : tocWidth + 8)));
+  const sidebarLimit = Math.min(680, Math.max(280, remaining - (hideLeft ? 4 : tocWidth + 8)));
   const sidebarWidth = Math.min(rightWidth, sidebarLimit);
   const captureZoom = useRef<() => void>(null);
   const study = useRef<StudyHandle>(null);
@@ -548,9 +583,18 @@ export function ReaderWorkbench() {
         {!hideLeft ? (
           <>
             <div style={stacked ? {width:"100%", height:"30%"} : {width:tocWidth}} className="shrink-0 h-full min-w-0 overflow-hidden">
-              <TocSidebar onShowTerms={()=>setShowToc(false)} onTabChange={setLeftTab}/>
+              <TocSidebar onShowTerms={()=>setShowToc(false)}/>
             </div>
-            {!stacked && <Divider side="left" value={tocWidth} limit={tocLimit} change={setLeftWidth}/>}
+            {!stacked && (
+              <Divider
+                side="left"
+                value={tocWidth}
+                min={180}
+                limit={tocLimit}
+                change={setLeftWidth}
+                onCollapse={() => { setShowToc(false); setLeftCollapsed(true); }}
+              />
+            )}
           </>
         ) : null}
 
@@ -647,7 +691,6 @@ export function ReaderWorkbench() {
               bookId={manifest.book_id}
               slot="primary"
               editionId={activeEditionId}
-              dockLeft={dockReflowLeft}
               onSwitchToPdf={(pg) => {
                 const st = useReaderStore.getState();
                 const curDoc =
@@ -675,7 +718,16 @@ export function ReaderWorkbench() {
           )}
         </main>
 
-        {!stacked && !hideRight && <Divider side="right" value={sidebarWidth} limit={sidebarLimit} change={setRightWidth}/>}
+        {!stacked && !hideRight && (
+          <Divider
+            side="right"
+            value={sidebarWidth}
+            min={280}
+            limit={sidebarLimit}
+            change={setRightWidth}
+            onCollapse={() => setRightCollapsed(true)}
+          />
+        )}
         <div hidden={hideRight}
           style={stacked ? {width:"100%",height:"55%"} : {width:sidebarWidth}}
           className="shrink-0 h-full min-w-0 overflow-hidden">

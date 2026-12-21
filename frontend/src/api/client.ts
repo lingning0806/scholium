@@ -72,6 +72,27 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 type ImportResult = { book_id: string; already_exists: boolean; manifest: BookManifest };
 type ImportOptions = { profile: "auto" | "article" | "monograph"; title_override?: string };
 
+export type TermPackSummary = {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  updated_at: string;
+  source_url: string;
+  enabled: boolean;
+  entry_count: number;
+};
+
+export type TermPacksOverview = {
+  local_bank: {
+    available: boolean;
+    source_files: string[];
+    entry_count: number;
+  };
+  packs: TermPackSummary[];
+};
+
 export const offlineTrial = !!document.querySelector('meta[name="scholium-trial"][content="offline"]');
 export const localFileImport = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 
@@ -102,6 +123,66 @@ export const api = {
     apiJson<{ bank: { standard_zh: string; original_terms: string[]; notes: string; source_file: string }[];
       lexicons: { headword: string; lexicon_title: string; excerpt: string; pages: string }[] }>(
       "/assets/dictionary", { method: "POST", signal, body: JSON.stringify({ query }) }),
+  listTermPacks: () =>
+    apiJson<TermPacksOverview>("/assets/term-packs"),
+  importTermPack: async (
+    file: File,
+    meta?: { name?: string; version?: string; description?: string; author?: string; source_url?: string }
+  ): Promise<TermPackSummary> => {
+    const form = new FormData();
+    form.append("file", file);
+    if (meta?.name) form.append("name", meta.name);
+    if (meta?.version) form.append("version", meta.version);
+    if (meta?.description) form.append("description", meta.description);
+    if (meta?.author) form.append("author", meta.author);
+    if (meta?.source_url) form.append("source_url", meta.source_url);
+    const resp = await fetch(`${API_BASE}/assets/term-packs/import`, { method: "POST", body: form });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try { detail = (await resp.json()).detail || detail; } catch { /* ignore */ }
+      throw new Error(detail);
+    }
+    return (await resp.json()) as TermPackSummary;
+  },
+  installTermPackUrl: (url: string) =>
+    apiJson<TermPackSummary>("/assets/term-packs/install-url", {
+      method: "POST", body: JSON.stringify({ url }),
+    }),
+  syncTermPack: (packId: string) =>
+    apiJson<TermPackSummary & { previous_version?: string }>(
+      `/assets/term-packs/${encodeURIComponent(packId)}/sync`,
+      { method: "POST" }
+    ),
+  updateTermPack: (packId: string, patch: { enabled?: boolean; source_url?: string }) =>
+    apiJson<TermPackSummary>(`/assets/term-packs/${encodeURIComponent(packId)}`, {
+      method: "PATCH", body: JSON.stringify(patch),
+    }),
+  deleteTermPack: (packId: string) =>
+    apiJson<{ deleted: boolean; id: string }>(`/assets/term-packs/${encodeURIComponent(packId)}`, {
+      method: "DELETE",
+    }),
+  exportTermPackUrl: (packId: string) =>
+    `${API_BASE}/assets/term-packs/${encodeURIComponent(packId)}/export`,
+  exportLocalTermPack: async (payload: {
+    name: string;
+    version?: string;
+    description?: string;
+    author?: string;
+    source_url?: string;
+    include_names?: boolean;
+  }) => {
+    const resp = await fetch(`${API_BASE}/assets/term-packs/export-local`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try { detail = (await resp.json()).detail || detail; } catch { /* ignore */ }
+      throw new Error(detail);
+    }
+    return await resp.blob();
+  },
   listBooks: () => apiJson<LibraryBookItem[]>("/books"),
   readingSample: () => apiJson<ImportResult>("/books/reading-sample", { method: "POST" }),
   importBook: (payload: ImportOptions & { abs_path: string }) =>

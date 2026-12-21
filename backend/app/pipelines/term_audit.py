@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from app.config import Settings
 from app.pipelines.content_refresh import sync_edition_segments
 from app.schemas.segments import SegmentRecord
-from app.storage.assets_readonly import ReadonlyAssetsGateway
+from app.storage.assets_readonly import ReadonlyAssetsGateway, _normalize_lang
 from app.storage.pack_store import PackStore
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -30,6 +30,29 @@ class TermCandidate(BaseModel):
     source: Literal["book_glossary", "term_bank", "personal"]
     source_label: str
     notes: str = ""
+    lang: str = ""
+
+
+_DE_STOP = re.compile(r"\b(?:der|die|das|und|ist|nicht|für|eine|einer|einem|mit|von|zu|als|auch|sich|des|den|dem)\b|[äöüß]", re.IGNORECASE)
+_EN_STOP = re.compile(r"\b(?:the|and|of|is|that|with|for|to|in|are|which|this|from|not|would|why|or)\b", re.IGNORECASE)
+_FR_STOP = re.compile(r"\b(?:le|la|les|des|une|est|dans|pour|avec|que|qui|par|sur|pas|aux)\b|[éèêàçœ]", re.IGNORECASE)
+
+
+def _infer_foreign_lang(foreign_text: str, explicit_lang: str) -> str:
+    norm = _normalize_lang(explicit_lang)
+    if norm in ("de", "en", "fr"):
+        return norm
+    if not foreign_text.strip():
+        return ""
+    scores = {
+        "de": len(_DE_STOP.findall(foreign_text)),
+        "en": len(_EN_STOP.findall(foreign_text)),
+        "fr": len(_FR_STOP.findall(foreign_text)),
+    }
+    ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    if ranked[0][1] >= 2 and ranked[0][1] - ranked[1][1] >= 2:
+        return ranked[0][0]
+    return ""
 
 
 class TermAuditHit(BaseModel):
@@ -180,12 +203,20 @@ def collect_term_candidates(
     *,
     extra_terms: list[ExtraTermInput] | None = None,
     term_bank_limit: int = 30,
+    foreign_lang: str = "",
 ) -> list[TermCandidate]:
     """Collect deduplicated terminology candidates from book glossary, local term bank, and extra terms."""
     candidates: list[TermCandidate] = []
     seen_pairs: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
 
-    def _add(originals: list[str], zh_list: list[str], source: Literal["book_glossary", "term_bank", "personal"], label: str, notes: str = "") -> None:
+    def _add(
+        originals: list[str],
+        zh_list: list[str],
+        source: Literal["book_glossary", "term_bank", "personal"],
+        label: str,
+        notes: str = "",
+        lang: str = "",
+    ) -> None:
         if not originals or not zh_list:
             return
         sig = (tuple(o.casefold() for o in originals), tuple(zh_list))
@@ -199,6 +230,7 @@ def collect_term_candidates(
                 source=source,
                 source_label=label,
                 notes=notes,
+                lang=lang,
             )
         )
 
@@ -208,10 +240,16 @@ def collect_term_candidates(
         zh_list = _split_zh_variants(entry.standard_zh)
         _add(originals, zh_list, "book_glossary", "本书术语", entry.book_specific_sense or "")
 
-    # 2. Local curated philosophy term bank (read-only)
+    # 2. Local curated philosophy term bank (read-only, language-isolated)
+    resolved_lang = _infer_foreign_lang(foreign_text, foreign_lang)
     if foreign_text.strip():
         try:
-            hits = ReadonlyAssetsGateway(settings).lookup_term_bank(foreign_text, limit=term_bank_limit)
+            hits = ReadonlyAssetsGateway(settings).lookup_term_bank(
+                foreign_text,
+                limit=term_bank_limit,
+                language=resolved_lang,
+                strict_german_case=True,
+            )
         except Exception:
             hits = []
         for item in hits:
@@ -222,7 +260,14 @@ def collect_term_candidates(
             ]
             zh_list = _split_zh_variants(str(item.get("standard_zh", "")))
             src_file = str(item.get("source_file", "") or "主库")
-            _add(originals, zh_list, "term_bank", f"术语主库·{src_file}", str(item.get("notes", "") or ""))
+            _add(
+                originals,
+                zh_list,
+                "term_bank",
+                f"术语主库·{src_file}",
+                str(item.get("notes", "") or ""),
+                str(item.get("lang", "") or ""),
+            )
 
     # 3. Caller-supplied extra/personal terms
     for extra in extra_terms or []:
@@ -233,7 +278,7 @@ def collect_term_candidates(
     return candidates
 
 
-def _compile_foreign_pattern(term: str) -> re.Pattern[str]:
+def _compile_foreign_pattern(term: str, *, case_sensitive: bool = False) -> re.Pattern[str]:
     tokens = [t for t in term.strip().split() if t]
     if not tokens:
         return re.compile(r"(?!x)x")
@@ -250,9 +295,10 @@ def _compile_foreign_pattern(term: str) -> re.Pattern[str]:
         else:
             parts.append(escaped)
     expr = r"\s+".join(parts)
+    flags = 0 if case_sensitive else re.IGNORECASE
     return re.compile(
         rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ]){expr}(?![A-Za-zÀ-ÖØ-öø-ÿ])",
-        re.IGNORECASE,
+        flags,
     )
 
 
@@ -285,7 +331,8 @@ def audit_paragraph_terms(
     hits: list[TermAuditHit] = []
 
     for _, _, orig, cand in jobs:
-        pattern = _compile_foreign_pattern(orig)
+        is_de_noun = cand.lang == "de" and orig[:1].isupper()
+        pattern = _compile_foreign_pattern(orig, case_sensitive=is_de_noun)
         non_nested_match: re.Match[str] | None = None
         for m in pattern.finditer(foreign_text):
             s, e = m.span()
@@ -435,8 +482,9 @@ def audit_pair_terms(
     foreign_text, zh_text, direction = resolve_pair_texts(
         source_text, source_lang, target_text, target_lang
     )
+    dir_lang = direction.split("->", 1)[0] if "->" in direction else ""
     candidates = collect_term_candidates(
-        store, settings, book_id, foreign_text, extra_terms=extra_terms
+        store, settings, book_id, foreign_text, extra_terms=extra_terms, foreign_lang=dir_lang
     )
     audit = audit_paragraph_terms(foreign_text, zh_text, candidates, direction=direction)
     return foreign_text, zh_text, audit

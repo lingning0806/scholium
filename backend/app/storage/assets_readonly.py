@@ -11,7 +11,16 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from app.storage.local_files import is_placeholder
+from app.storage.term_packs import (
+    TermPackStore,
+    parse_md_memory_entries,
+    parse_tsv_entries,
+)
 from app.config import Settings
+
+_TERM_BANK_CACHE: dict[tuple, tuple[list[TermRecord], list[str], int]] = {}
+_TERM_BANK_CACHE_MAX = 16
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 _ROMAN_MAP = {
     "I": 1,
@@ -113,6 +122,50 @@ class TermRecord:
     standard_zh: str
     notes: str
     source_file: str
+    lang: str = ""
+
+
+_UNIVERSAL_LANGS = {"", "general", "la", "el", "grc", "multi", "all"}
+
+
+def _normalize_lang(raw: str | None) -> str:
+    s = (raw or "").strip().lower()
+    if not s:
+        return ""
+    if s.startswith("de") or "german" in s or "deutsch" in s:
+        return "de"
+    if s.startswith("en") or "english" in s:
+        return "en"
+    if s.startswith("fr") or "french" in s or "français" in s or "francais" in s:
+        return "fr"
+    if s.startswith("zh") or "chinese" in s:
+        return "zh"
+    if s in ("la", "latin"):
+        return "la"
+    if s in ("el", "grc", "greek"):
+        return "el"
+    if s in _UNIVERSAL_LANGS:
+        return "general"
+    return ""
+
+
+def _lang_from_filename(fname: str) -> str:
+    if "德语" in fname:
+        return "de"
+    if "英语" in fname:
+        return "en"
+    if "法语" in fname:
+        return "fr"
+    return ""
+
+
+def _lang_compatible(record_lang: str, target_lang: str) -> bool:
+    if not target_lang:
+        return True
+    rl = _normalize_lang(record_lang)
+    if rl in _UNIVERSAL_LANGS:
+        return True
+    return rl == target_lang
 
 
 @dataclass
@@ -196,93 +249,139 @@ class ReadonlyAssetsGateway:
 
     # === 1. 哲学多语术语与人名主库检索 ===
 
-    def _load_terms(self) -> list[TermRecord]:
-        if self._terms_cache is not None:
-            return self._terms_cache
-
-        records: list[TermRecord] = []
+    def _local_term_files(self) -> tuple[Path, list[str]]:
         term_dir = self.settings.term_bank_dir
         if not _safe_is_dir(term_dir):
-            self._terms_cache = []
-            return []
+            return term_dir, []
+        if _is_readable_local_file(term_dir / "术语单源.tsv"):
+            candidates = ["术语单源.tsv", "人名长期翻译记忆.md"]
+        else:
+            candidates = [
+                "德语术语长期翻译记忆.md",
+                "英语术语与人名长期翻译记忆.md",
+                "法语术语长期翻译记忆.md",
+                "人名长期翻译记忆.md",
+            ]
+        return term_dir, [f for f in candidates if _is_readable_local_file(term_dir / f)]
 
-        target_files = [
-            "德语术语长期翻译记忆.md",
-            "英语术语与人名长期翻译记忆.md",
-            "法语术语长期翻译记忆.md",
-            "人名长期翻译记忆.md",
-        ]
+    def _load_terms_with_meta(self) -> tuple[list[TermRecord], list[str], int]:
+        term_dir, target_files = self._local_term_files()
+        local_fp: list[tuple[str, int, int]] = []
         for fname in target_files:
-            fpath = term_dir / fname
-            if not _is_readable_local_file(fpath):
-                continue
             try:
-                lines = fpath.read_text(encoding="utf-8").splitlines()
+                st = os.lstat(term_dir / fname)
+                local_fp.append((fname, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+
+        pack_store: TermPackStore | None = None
+        pack_fp: tuple[tuple[str, int, int], ...] = ()
+        try:
+            pack_store = TermPackStore(self.settings)
+            pack_fp = pack_store.enabled_fingerprint()
+        except Exception:
+            pack_store = None
+            pack_fp = ()
+
+        cache_key = (str(term_dir), tuple(local_fp), pack_fp)
+        cached = _TERM_BANK_CACHE.get(cache_key)
+        if cached is not None:
+            self._terms_cache = cached[0]
+            return cached
+
+        records: list[TermRecord] = []
+        source_files: list[str] = []
+        for fname, _, _ in local_fp:
+            fpath = term_dir / fname
+            try:
+                text = fpath.read_text(encoding="utf-8")
             except Exception:
                 continue
-
-            for raw_line in lines:
-                line = raw_line.strip()
-                if not line:
-                    continue
-
-                # 表格行：| 原名 | 统一译名 | 变体与注意 |
-                if line.startswith("|") and line.endswith("|"):
-                    cells = [c.strip() for c in line.strip("|").split("|")]
-                    if (
-                        len(cells) >= 2
-                        and cells[0]
-                        and not cells[0].startswith("-")
-                        and cells[0] not in ("原名", "原文", "术语")
-                    ):
-                        originals = [
-                            x.strip(" `") for x in re.split(r"\s*/\s*", cells[0]) if x.strip(" `")
-                        ]
-                        zh = cells[1].strip()
-                        notes = cells[2].strip() if len(cells) > 2 else ""
-                        if originals and zh:
-                            records.append(
-                                TermRecord(
-                                    original_terms=originals,
-                                    standard_zh=zh,
-                                    notes=notes,
-                                    source_file=fname,
-                                )
+            parsed_entries: list[dict] = []
+            try:
+                if fname.endswith(".tsv"):
+                    parsed_entries = parse_tsv_entries(text)
+                else:
+                    parsed_entries = parse_md_memory_entries(text)
+            except Exception:
+                parsed_entries = []
+            if parsed_entries:
+                source_files.append(fname)
+                fallback_lang = _lang_from_filename(fname)
+                for item in parsed_entries:
+                    originals = item.get("forms") or []
+                    zh = str(item.get("zh") or "").strip()
+                    notes = str(item.get("gloss") or "").strip()
+                    rec_lang = _normalize_lang(str(item.get("lang") or "")) or fallback_lang
+                    if originals and zh:
+                        records.append(
+                            TermRecord(
+                                original_terms=originals,
+                                standard_zh=zh,
+                                notes=notes,
+                                source_file=fname,
+                                lang=rec_lang,
                             )
-                    continue
+                        )
+        local_entry_count = len(records)
 
-                # 列表行：- `term1` / `term2`：标准译名；附注
-                m = _LIST_ENTRY_RE.match(line)
-                if not m:
-                    continue
-                lhs, rhs = m.group(1).strip(), m.group(2).strip()
-                bt_terms = _BACKTICK_RE.findall(lhs)
-                if not bt_terms:
-                    continue
-                originals = [t.strip() for t in bt_terms if len(t.strip()) >= 2]
-                if not originals:
-                    continue
-                zh_head = re.split(r"[；;。]", rhs, maxsplit=1)[0].strip()
-                if not zh_head or len(zh_head) > 36:
-                    continue
-                records.append(
-                    TermRecord(
-                        original_terms=originals,
-                        standard_zh=zh_head,
-                        notes=rhs,
-                        source_file=fname,
+        if pack_store is not None:
+            for pack in pack_store.load_enabled_packs():
+                label = f"DLC·{pack.name}"
+                for item in pack.entries:
+                    if not isinstance(item, dict):
+                        continue
+                    zh = str(item.get("zh") or "").strip()
+                    forms = [str(f).strip() for f in (item.get("forms") or []) if str(f).strip()]
+                    gloss = str(item.get("gloss") or "").strip()
+                    rec_lang = _normalize_lang(str(item.get("lang") or ""))
+                    if not zh and not forms:
+                        continue
+                    records.append(
+                        TermRecord(
+                            original_terms=forms or [zh],
+                            standard_zh=zh or forms[0],
+                            notes=gloss,
+                            source_file=label,
+                            lang=rec_lang,
+                        )
                     )
-                )
 
+        if len(_TERM_BANK_CACHE) >= _TERM_BANK_CACHE_MAX:
+            _TERM_BANK_CACHE.pop(next(iter(_TERM_BANK_CACHE)), None)
+        bundle = (records, source_files, local_entry_count)
+        _TERM_BANK_CACHE[cache_key] = bundle
         self._terms_cache = records
-        return records
+        return bundle
 
-    def lookup_term_bank(self, text_or_query: str, limit: int = 12) -> list[dict]:
-        """在传入文本或查询词上匹配多语术语与人名标准译名。"""
+    def _load_terms(self) -> list[TermRecord]:
+        return self._load_terms_with_meta()[0]
+
+    def term_bank_summary(self) -> dict:
+        _, source_files, local_entry_count = self._load_terms_with_meta()
+        return {
+            "available": bool(source_files),
+            "source_files": source_files,
+            "entry_count": local_entry_count,
+        }
+
+    def lookup_term_bank(
+        self,
+        text_or_query: str,
+        limit: int = 12,
+        *,
+        language: str | None = None,
+        strict_german_case: bool = False,
+    ) -> list[dict]:
+        """在传入文本或查询词上匹配多语术语、人名主库及已启用词典 DLC。"""
         hay = text_or_query.strip()
         if not hay:
             return []
         hay_lower = hay.lower()
+        target_lang = _normalize_lang(language)
+        is_interactive = 2 <= len(hay) <= 40
+        has_cjk = bool(_CJK_RE.search(hay))
+        enforce_de_case = strict_german_case or not is_interactive
         records = self._load_terms()
         if not records:
             return []
@@ -291,25 +390,62 @@ class ReadonlyAssetsGateway:
         seen_zh_orig: set[str] = set()
 
         for rec in records:
+            if not _lang_compatible(rec.lang, target_lang):
+                continue
             matched_term: str | None = None
             score = 0
-            # 先查外文原词
+            source_bonus = (
+                10
+                if rec.source_file != "人名长期翻译记忆.md"
+                else 4
+            )
+            # 先查外文原词（词边界精确匹配；德语名词在审核/长文本模式下保留首字母大小写）
             for orig in sorted(rec.original_terms, key=len, reverse=True):
                 ol = orig.lower()
                 if len(ol) < 3:
                     continue
-                if re.search(rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ]){re.escape(ol)}(?![A-Za-zÀ-ÖØ-öø-ÿ])", hay_lower):
+                if enforce_de_case and rec.lang == "de" and orig[:1].isupper():
+                    pat = rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ]){re.escape(orig)}(?![A-Za-zÀ-ÖØ-öø-ÿ])"
+                    matched = re.search(pat, hay) is not None
+                else:
+                    pat = rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ]){re.escape(ol)}(?![A-Za-zÀ-ÖØ-öø-ÿ])"
+                    matched = re.search(pat, hay_lower) is not None
+                if matched:
                     matched_term = orig
-                    score = len(ol) * 3 + (10 if rec.source_file != "人名长期翻译记忆.md" else 4)
+                    exact_bonus = 60 if ol == hay_lower else 0
+                    score = exact_bonus + len(ol) * 3 + source_bonus
                     break
             # 再查中文译名（例如中文论文里直接出现「先验统觉」「理知世界」等）
             if matched_term is None:
-                zh_cands = [z.strip() for z in re.split(r"[／/、]", rec.standard_zh) if len(z.strip()) >= 2]
+                zh_cands = [z.strip() for z in re.split(r"[／/、；;]", rec.standard_zh) if len(z.strip()) >= 2]
                 for zh in sorted(zh_cands, key=len, reverse=True):
                     if len(zh) >= 2 and zh in hay:
                         matched_term = zh
-                        score = len(zh) * 2
+                        exact_bonus = 50 if zh == hay else 0
+                        score = exact_bonus + len(zh) * 2
                         break
+            # 交互式短查询补充：外文前缀/子串 & 中文包含匹配（分数低于精确命中）
+            if matched_term is None and is_interactive:
+                if has_cjk:
+                    if hay in rec.standard_zh:
+                        matched_term = hay
+                        score = max(1, 20 + len(hay) * 2 - len(rec.standard_zh))
+                else:
+                    best_sub = 0
+                    for orig in rec.original_terms:
+                        ol = orig.lower()
+                        if len(ol) < 2:
+                            continue
+                        if ol.startswith(hay_lower):
+                            cand_score = 32 + max(0, 12 - (len(ol) - len(hay_lower))) + (2 if source_bonus == 10 else 0)
+                        elif len(hay_lower) >= 3 and hay_lower in ol:
+                            cand_score = 18 + max(0, 8 - (len(ol) - len(hay_lower))) + (1 if source_bonus == 10 else 0)
+                        else:
+                            continue
+                        if cand_score > best_sub:
+                            best_sub = cand_score
+                            matched_term = orig
+                    score = best_sub
 
             if matched_term is None:
                 continue
@@ -328,6 +464,7 @@ class ReadonlyAssetsGateway:
                         "standard_zh": rec.standard_zh,
                         "notes": rec.notes[:220],
                         "source_file": rec.source_file,
+                        "lang": rec.lang,
                     },
                 )
             )

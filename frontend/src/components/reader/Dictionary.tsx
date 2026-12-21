@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
-import { api, localFileImport } from "../../api/client";
+import { api, localFileImport, type TermPacksOverview } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
 import type { SearchHit } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
@@ -129,30 +129,309 @@ function PersonalTerms({ query, select }: { query: string; select: (q: string) =
   </div>;
 }
 
-function Sources({ query, book }: { query: string; book: string }) {
+type AssetLookup = Awaited<ReturnType<typeof api.dictionaryAssets>>;
+
+function TermPacksPanel({ onChanged }: { onChanged: () => void }) {
+  const [overview, setOverview] = useState<TermPacksOverview>();
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [urlInput, setUrlInput] = useState("");
+  const [showExport, setShowExport] = useState(false);
+  const [expName, setExpName] = useState("哲学翻译词典");
+  const [expVersion, setExpVersion] = useState("");
+  const [expUrl, setExpUrl] = useState("");
+  const [expNames, setExpNames] = useState(false);
+
+  async function reload() {
+    try {
+      setOverview(await api.listTermPacks());
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "读取词典包失败。");
+    }
+  }
+  useEffect(() => {
+    if (localFileImport) void reload();
+  }, []);
+
+  if (!localFileImport) {
+    return <p className={muted + " p-3"}>词典包（DLC）管理仅在本机运行环境可用。</p>;
+  }
+
+  async function handleImport(file: File) {
+    setBusy(true);
+    setNotice("正在导入词典包…");
+    try {
+      const saved = await api.importTermPack(file);
+      await reload();
+      onChanged();
+      setNotice(`已导入「${saved.name}」v${saved.version}（${saved.entry_count} 条）。`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "导入失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleInstallUrl(e: React.FormEvent) {
+    e.preventDefault();
+    const url = urlInput.trim();
+    if (!url) return;
+    setBusy(true);
+    setNotice("正在从 HTTPS 链接拉取…");
+    try {
+      const saved = await api.installTermPackUrl(url);
+      setUrlInput("");
+      await reload();
+      onChanged();
+      setNotice(`已订阅安装「${saved.name}」v${saved.version}（${saved.entry_count} 条）。`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "订阅安装失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExportLocal(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setNotice("正在打包导出 DLC…");
+    try {
+      const blob = await api.exportLocalTermPack({
+        name: expName.trim() || "哲学翻译词典",
+        version: expVersion.trim(),
+        source_url: expUrl.trim(),
+        include_names: expNames,
+      });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      const ver = expVersion.trim() || "latest";
+      a.download = `${expName.trim() || "termpack"}-${ver}.termpack.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      setNotice("已导出可分享词典包 JSON（不含任何本机路径）。");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "打包导出失败。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const localBank = overview?.local_bank;
+  const packs = overview?.packs ?? [];
+
+  return (
+    <div className="space-y-3 p-3 text-xs">
+      <div className="border border-[var(--border-hairline)] rounded-sm p-2.5 space-y-2 bg-[var(--bg-elevated)]">
+        <div className="flex items-center justify-between gap-2">
+          <strong className="font-medium text-[var(--text-primary)]">本机挂载术语库</strong>
+          <span className={muted}>
+            {localBank
+              ? localBank.available
+                ? `${localBank.entry_count} 条`
+                : "未挂载"
+              : "读取中…"}
+          </span>
+        </div>
+        {localBank?.available && (
+          <p className={muted + " break-words"}>
+            来源：{localBank.source_files.join(" + ")}（改动后自动实时生效）
+          </p>
+        )}
+        {localBank?.available && (
+          <button type="button" className={link} onClick={() => setShowExport((v) => !v)}>
+            {showExport ? "收起打包导出" : "打包导出可分享 DLC"}
+          </button>
+        )}
+        {showExport && (
+          <form className="space-y-2 pt-1 border-t border-[var(--border-hairline)]" onSubmit={handleExportLocal}>
+            <input
+              className={field}
+              aria-label="词典包名称"
+              placeholder="词典包名称"
+              maxLength={200}
+              value={expName}
+              onChange={(e) => setExpName(e.target.value)}
+            />
+            <input
+              className={field}
+              aria-label="版本号"
+              placeholder="版本号（留空按今天日期，如 2026.12.22）"
+              maxLength={48}
+              value={expVersion}
+              onChange={(e) => setExpVersion(e.target.value)}
+            />
+            <input
+              className={field}
+              aria-label="可选同步链接"
+              placeholder="可选 HTTPS 同步链接（供他人一键更新）"
+              maxLength={500}
+              value={expUrl}
+              onChange={(e) => setExpUrl(e.target.value)}
+            />
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={expNames} onChange={(e) => setExpNames(e.target.checked)} />
+              <span>同时打包人名翻译记忆</span>
+            </label>
+            <button type="submit" className={link} disabled={busy}>下载 .termpack.json</button>
+          </form>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <strong className="font-medium text-[var(--text-primary)]">导入 / 订阅词典包 (DLC)</strong>
+          <label className={link}>
+            导入 JSON / TSV
+            <input
+              hidden
+              type="file"
+              accept=".json,.tsv"
+              aria-label="导入词典包"
+              disabled={busy}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void handleImport(file);
+              }}
+            />
+          </label>
+        </div>
+        <form className="flex gap-2" onSubmit={handleInstallUrl}>
+          <input
+            className={field}
+            aria-label="词典包 HTTPS 同步链接"
+            placeholder="粘贴 HTTPS .termpack.json 链接订阅…"
+            maxLength={500}
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+          />
+          <button type="submit" className={link + " shrink-0"} disabled={busy || !urlInput.trim()}>
+            订阅
+          </button>
+        </form>
+      </div>
+
+      {notice && <p role="status" className={muted + " break-words"}>{notice}</p>}
+
+      <div className="divide-y divide-[var(--border-hairline)]">
+        {!packs.length && (
+          <p className={muted + " py-2"}>尚未安装词典 DLC。导入 JSON / TSV 或粘贴 HTTPS 链接即可启用并参与查词与整书体检。</p>
+        )}
+        {packs.map((p) => (
+          <article key={p.id} className="py-2.5 space-y-1.5 break-words">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                aria-label={`启用 ${p.name}`}
+                checked={p.enabled}
+                disabled={busy}
+                onChange={async (e) => {
+                  setBusy(true);
+                  try {
+                    await api.updateTermPack(p.id, { enabled: e.target.checked });
+                    await reload();
+                    onChanged();
+                    setNotice(`已${e.target.checked ? "启用" : "停用"}「${p.name}」。`);
+                  } catch (err) {
+                    setNotice(err instanceof Error ? err.message : "切换状态失败。");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              />
+              <b className="font-editorial truncate">{p.name}</b>
+              <span className={muted + " ml-auto shrink-0"}>v{p.version || "—"} · {p.entry_count} 条</span>
+            </div>
+            {p.description && <p className={muted}>{p.description}</p>}
+            <div className="flex flex-wrap gap-3">
+              {p.source_url && (
+                <button
+                  type="button"
+                  className={link}
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setNotice(`正在同步「${p.name}」…`);
+                    try {
+                      const res = await api.syncTermPack(p.id);
+                      await reload();
+                      onChanged();
+                      setNotice(`已同步「${res.name}」（v${res.previous_version || "—"} → v${res.version}，${res.entry_count} 条）。`);
+                    } catch (err) {
+                      setNotice(err instanceof Error ? err.message : "同步失败。");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  同步更新
+                </button>
+              )}
+              <a className={link} href={api.exportTermPackUrl(p.id)}>导出</a>
+              <button
+                type="button"
+                className="text-xs cursor-pointer text-[var(--text-secondary)] hover:underline disabled:opacity-50"
+                disabled={busy}
+                onClick={async () => {
+                  if (!window.confirm(`卸载词典包「${p.name}」？`)) return;
+                  setBusy(true);
+                  try {
+                    await api.deleteTermPack(p.id);
+                    await reload();
+                    onChanged();
+                    setNotice(`已卸载「${p.name}」。`);
+                  } catch (err) {
+                    setNotice(err instanceof Error ? err.message : "卸载失败。");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                移除
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Sources({
+  query,
+  book,
+  assets,
+  assetsStatus,
+  onRefreshAssets,
+}: {
+  query: string;
+  book: string;
+  assets?: AssetLookup;
+  assetsStatus: string;
+  onRefreshAssets: () => void;
+}) {
   const jump = useReaderStore(s => s.jumpToPage);
   const [hits, setHits] = useState<SearchHit[]>();
-  const [assets, setAssets] = useState<Awaited<ReturnType<typeof api.dictionaryAssets>>>();
   const [status, setStatus] = useState("");
   const control = useRef<AbortController | null>(null);
   useEffect(()=>()=>control.current?.abort(), []);
-  async function search(inBook: boolean) {
+  async function searchBook() {
     const request = new AbortController();
     control.current = request;
-    setStatus("查询中…"); setAssets(undefined); setHits(undefined);
+    setStatus("查询中…"); setHits(undefined);
     try {
-      if (inBook) setHits(await api.searchBook(book, query));
-      else setAssets(await api.dictionaryAssets(query, request.signal));
+      setHits(await api.searchBook(book, query));
       setStatus("");
     } catch { if (!request.signal.aborted) setStatus("本次查询失败，可重试。"); }
   }
-  return <div className="space-y-2 text-xs">
-    <div className="flex gap-4">
-      <button className={link} type="button" disabled={status==="查询中…"} onClick={()=>void search(true)}>查本书用例</button>
-      {localFileImport && <button className={link} type="button" disabled={status==="查询中…"} onClick={()=>void search(false)}>查本机挂载词库</button>}
+  const combinedStatus = status || assetsStatus;
+  return <div className="space-y-2 text-xs pb-2">
+    <div className="flex flex-wrap gap-x-4 gap-y-1">
+      <button className={link} type="button" disabled={status==="查询中…"} onClick={()=>void searchBook()}>查本书用例</button>
+      {localFileImport && <button className={link} type="button" disabled={assetsStatus==="联查本机词库中…"} onClick={onRefreshAssets}>刷新本机词库</button>}
     </div>
-    <p role="status">{status}</p>
-    {hits && (!hits.length ? <p>本书可检索文字未命中。</p> : <div className="space-y-2 max-h-44 overflow-auto">
+    {combinedStatus && <p role="status" className={muted}>{combinedStatus}</p>}
+    {hits && (!hits.length ? <p className={muted}>本书可检索文字未命中。</p> : <div className="space-y-2 max-h-44 overflow-auto">
       {hits.map((h,i)=><button type="button" key={i} className="block w-full text-left cursor-pointer break-words" onClick={(e) =>
         jump(h.page_num, h.bbox ?? null, "primary", h.ocr && h.phrase ? {
           phrase: h.phrase, ocrRevision: h.ocr.revision, quality: h.ocr.quality, search: true,
@@ -161,11 +440,22 @@ function Sources({ query, book }: { query: string; book: string }) {
         <span className="line-clamp-2">{h.snippet}</span>
       </button>)}
     </div>)}
-    {assets && <div className="space-y-2 break-words max-h-52 overflow-auto">
-      {!assets.bank.length && !assets.lexicons.length && <p>本机词库未挂载或未命中。</p>}
-      {assets.bank.map((t,i)=><div key={i}><b>{t.standard_zh}</b> · {t.original_terms.join(" / ")}<p>{t.notes}</p><small>本机术语库 · {t.source_file}</small></div>)}
-      {assets.lexicons.map((t,i)=><div key={i}><b>{t.headword}</b> · {t.lexicon_title} {t.pages}<p>{t.excerpt || "仅有索引，未取得正文。"}</p></div>)}
-    </div>}
+    {assets && (assets.bank.length > 0 || assets.lexicons.length > 0) && (
+      <div className="space-y-2 break-words pt-1 border-t border-[var(--border-hairline)]">
+        {assets.bank.map((t,i)=><article key={`b-${i}`} className="space-y-0.5 text-sm">
+          <div className="flex gap-2 items-baseline justify-between">
+            <b className="font-editorial">{t.standard_zh}</b>
+            <span className={muted+" shrink-0"}>{t.source_file}</span>
+          </div>
+          <p className="font-term text-xs text-[var(--accent-gold)]">{t.original_terms.join(" · ")}</p>
+          {t.notes && <p className="text-xs leading-relaxed">{t.notes}</p>}
+        </article>)}
+        {assets.lexicons.map((t,i)=><article key={`l-${i}`} className="space-y-0.5 text-xs">
+          <div><b className="font-editorial">{t.headword}</b> · {t.lexicon_title} {t.pages}</div>
+          <p className={muted+" leading-relaxed"}>{t.excerpt || "仅有索引，未取得正文。"}</p>
+        </article>)}
+      </div>
+    )}
   </div>;
 }
 
@@ -173,37 +463,81 @@ export function Dictionary({ book }: { book: string }) {
   const { dictionaryQuery: raw, setDictionaryQuery: select, jumpToPage, prelude } = useReaderStore();
   const terms = personal(s=>s.terms);
   const q = raw.trim();
-  const [panelTab, setPanelTab] = useState<"search" | "manage" | "audit">("search");
+  const [panelTab, setPanelTab] = useState<"search" | "manage" | "packs" | "audit">("search");
   const results = lookup(q, terms, prelude?.glossary ?? []);
   const [limit, setLimit] = useState(40);
+  const [assets, setAssets] = useState<AssetLookup>();
+  const [assetsStatus, setAssetsStatus] = useState("");
+  const [packsRevision, setPacksRevision] = useState(0);
+  const [manualTick, setManualTick] = useState(0);
   useEffect(()=>setLimit(40),[q]);
   useEffect(()=>{ if (raw) setPanelTab("search"); },[raw]);
+  useEffect(() => {
+    if (!localFileImport || q.length < 2) {
+      setAssets(undefined);
+      setAssetsStatus("");
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setAssetsStatus("联查本机词库中…");
+      try {
+        const res = await api.dictionaryAssets(q, controller.signal);
+        if (!controller.signal.aborted) {
+          setAssets(res);
+          setAssetsStatus("");
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setAssets(undefined);
+          setAssetsStatus("本机词库联查失败，可点击重试。");
+        }
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [q, packsRevision, manualTick]);
+  const assetCount = (assets?.bank.length ?? 0) + (assets?.lexicons.length ?? 0);
+  const totalCount = results.length + assetCount;
   return <section aria-label="离线词典" className="min-h-0 flex-1 flex flex-col">
     <div className="px-3 pt-3 pb-1 space-y-2 text-sm border-b border-[var(--border-hairline)]">
       <input type="search" className={field} aria-label="检索术语" placeholder="输入中文、原词或别名…" value={raw} maxLength={100}
         onChange={e=>{select(e.target.value);setPanelTab("search");}}/>
-      <div className="flex items-center justify-between gap-2">
-        <span className={muted}>{q ? results.length + " 条匹配" : "星注简释 · " + basics.length + " 条"}</span>
-        <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <span className={muted}>{q ? totalCount + " 条匹配" : "星注简释 · " + basics.length + " 条"}</span>
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
           <button
             type="button"
             data-book-term-audit-tab="true"
-            className={link}
+            className={link + " whitespace-nowrap"}
             aria-expanded={panelTab === "audit"}
             onClick={() => setPanelTab((cur) => (cur === "audit" ? "search" : "audit"))}
           >
             {panelTab === "audit" ? "返回查词" : "整书体检"}
           </button>
-          <button type="button" className={link} aria-expanded={panelTab === "manage"} onClick={()=>setPanelTab(cur => cur === "manage" ? "search" : "manage")}>
+          {localFileImport && (
+            <button
+              type="button"
+              data-term-packs-tab="true"
+              className={link + " whitespace-nowrap"}
+              aria-expanded={panelTab === "packs"}
+              onClick={() => setPanelTab((cur) => (cur === "packs" ? "search" : "packs"))}
+            >
+              {panelTab === "packs" ? "返回查词" : "词典包"}
+            </button>
+          )}
+          <button type="button" className={link + " whitespace-nowrap"} aria-expanded={panelTab === "manage"} onClick={()=>setPanelTab(cur => cur === "manage" ? "search" : "manage")}>
             {panelTab === "manage" ? "返回查词" : "个人词库 · " + terms.length}
           </button>
         </div>
       </div>
     </div>
     <div key={panelTab === "search" ? raw : panelTab} className="flex-1 min-h-0 overflow-auto">
-      {panelTab === "audit" ? <BookTermAuditPanel bookId={book} personalTerms={terms} /> : panelTab === "manage" ? <PersonalTerms query={q} select={value=>{select(value);setPanelTab("search");}}/> : <div className="px-3 divide-y divide-[var(--border-hairline)]">
-        {q && <div className="pt-2"><Sources query={q} book={book}/></div>}
-        {!results.length && <p className={muted+" py-4"}>暂未收录。可换用原词、查本书用例或添加个人词条。</p>}
+      {panelTab === "audit" ? <BookTermAuditPanel bookId={book} personalTerms={terms} /> : panelTab === "packs" ? <TermPacksPanel onChanged={() => setPacksRevision((n) => n + 1)} /> : panelTab === "manage" ? <PersonalTerms query={q} select={value=>{select(value);setPanelTab("search");}}/> : <div className="px-3 divide-y divide-[var(--border-hairline)]">
+        {q && <div className="pt-2"><Sources query={q} book={book} assets={assets} assetsStatus={assetsStatus} onRefreshAssets={() => setManualTick((n) => n + 1)}/></div>}
+        {!results.length && !assetCount && assetsStatus !== "联查本机词库中…" && <p className={muted+" py-4"}>暂未收录。可换用原词、查本书用例或添加个人词条。</p>}
         {results.slice(0,limit).map((t,i)=><article key={i} className="py-3 space-y-1 text-sm break-words">
           <div className="flex gap-2 items-baseline justify-between">
             <b className="font-editorial">{t.zh}</b>
