@@ -191,6 +191,8 @@ let _saveTimer: ReturnType<typeof setTimeout> | null = null;
 let saving: Promise<void> | undefined;
 let _navSeq = 0;
 let _refreshEditionsSeq = 0;
+let _jumpNonce = 0;
+const nextJumpNonce = () => ++_jumpNonce;
 
 // A tab can go away before the normal scroll debounce fires.
 export function flushReadingState() {
@@ -448,7 +450,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         bbox,
         citation,
         sourceEl,
-        nonce: Date.now() + Math.random(),
+        nonce: nextJumpNonce(),
       },
     }));
     schedulePersist(get);
@@ -486,7 +488,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         bbox: citation?.search ? undefined : null,
         citation,
         sourceEl,
-        nonce: Date.now() + Math.random(),
+        nonce: nextJumpNonce(),
       },
     }));
     return true;
@@ -590,7 +592,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         docSlot: "primary",
         pageNum: mappedPage,
         bbox: null,
-        nonce: Date.now() + Math.random(),
+        nonce: nextJumpNonce(),
       },
     }));
     return true;
@@ -773,7 +775,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
               docSlot: "primary",
               pageNum: lastPage,
               resume: true,
-              nonce: Date.now(),
+              nonce: nextJumpNonce(),
             }
           : null,
     });

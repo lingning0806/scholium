@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from app.pipelines.ocr_reading import transcript
-from app.pipelines.page_ocr import read_cached, source
+from app.pipelines.page_ocr import PageOcr, cached_page_numbers, read_cached, source
 from app.schemas.bookpack import DocSlotInfo, EvidenceTier, OcrSource, PagesDocument
 from app.schemas.qa import CitationRef
 
@@ -18,21 +18,61 @@ RULES = (
 )
 
 
+def is_ocr_active_for_page(
+    doc: DocSlotInfo,
+    page_num: int,
+    record: PageOcr | None,
+    *,
+    has_native_blocks: bool = True,
+) -> bool:
+    """Single source of truth for whether a cached OCR record overrides a PDF page."""
+    if record is None or doc.source_type in ("epub", "markdown"):
+        return False
+    if not doc.has_text_layer or page_num in doc.textless_pages or not has_native_blocks:
+        return True
+    return bool(record.override_native or record.corrected)
+
+
+def active_ocr_revisions(
+    ocr_root: Path,
+    doc: DocSlotInfo,
+    pages_doc: PagesDocument | None = None,
+) -> dict[int, str]:
+    """Collect revisions only for OCR pages that are actually active for this edition."""
+    if doc.source_type in ("epub", "markdown"):
+        return {}
+    revs: dict[int, str] = {}
+    for pnum in cached_page_numbers(ocr_root, doc.sha256, doc.page_count):
+        rec = read_cached(ocr_root, doc.sha256, pnum)
+        has_native = (
+            bool(pages_doc.pages[pnum - 1].blocks)
+            if pages_doc is not None and 1 <= pnum <= len(pages_doc.pages)
+            else True
+        )
+        if rec is not None and is_ocr_active_for_page(doc, pnum, rec, has_native_blocks=has_native):
+            revs[pnum] = rec.revision
+    return revs
+
+
 def reading_copy(root: Path, doc: DocSlotInfo, native: PagesDocument,
                  expected: Sources | None = None, *, reviewed_only: bool = False) -> tuple[PagesDocument, Sources]:
     pages = list(native.pages)
     sources = {}
-    for n in doc.textless_pages if doc.has_text_layer else range(1, doc.page_count + 1):
+    for n in cached_page_numbers(root, doc.sha256, doc.page_count):
         if expected is not None and n not in expected:
             continue
         record = read_cached(root, doc.sha256, n)
-        if not record or record.quality == "low" or (reviewed_only and not record.corrected):
+        has_native = bool(pages[n - 1].blocks) if 1 <= n <= len(pages) else True
+        if not is_ocr_active_for_page(doc, n, record, has_native_blocks=has_native):
+            continue
+        assert record is not None
+        if record.quality == "low" or (reviewed_only and not record.corrected):
             continue
         meta = source(record)
         if expected is not None and expected[n].revision != meta.revision:
             continue
         row = transcript(record, doc.page_count).pages[0]
-        pages[n-1] = pages[n-1].model_copy(update={"text": row.text, "blocks": row.blocks})
+        pages[n - 1] = pages[n - 1].model_copy(update={"text": row.text, "blocks": row.blocks})
         sources[n] = meta
     return native.model_copy(update={"pages": pages}), sources
 
@@ -44,23 +84,19 @@ def materialize_ocr_pages(
     *,
     include_low: bool = True,
 ) -> tuple[PagesDocument, Sources]:
-    """Assemble an in-memory PagesDocument merging cached OCR pages without mutating pages.json."""
+    """Assemble an in-memory PagesDocument merging active OCR pages without mutating pages.json."""
     if doc.source_type in ("epub", "markdown"):
         return native, {}
     pages = list(native.pages)
     sources: Sources = {}
-    scanned = set(doc.textless_pages)
-    target_pages = (
-        range(1, doc.page_count + 1)
-        if not doc.has_text_layer
-        else [p.page_num for p in pages if p.page_num in scanned or not p.blocks]
-    )
-    for n in target_pages:
+    for n in cached_page_numbers(ocr_root, doc.sha256, doc.page_count):
         if not (1 <= n <= len(pages)):
             continue
         record = read_cached(ocr_root, doc.sha256, n)
-        if not record:
+        has_native = bool(pages[n - 1].blocks)
+        if not is_ocr_active_for_page(doc, n, record, has_native_blocks=has_native):
             continue
+        assert record is not None
         if not include_low and record.quality == "low":
             continue
         meta = source(record)

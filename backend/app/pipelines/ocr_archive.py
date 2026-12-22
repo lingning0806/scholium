@@ -46,9 +46,15 @@ def versions(root: Path, sha: str, page: int) -> dict[str, PageOcr]:
             if record.source_sha256 != sha or record.page_num != page:
                 continue
             key = version_id(record)
-            # Early two-stage builds serialized refinement=null even for plain OCR.
-            if path.stem == key or (record.refinement is None and
-                    hashlib.sha256(record.model_dump_json().encode()).hexdigest() == path.stem):
+            # Keep backward compatibility with legacy archive hashes (before refinement / override_native fields)
+            legacy_hashes = {key}
+            if record.refinement is None and not record.override_native:
+                legacy_hashes.add(hashlib.sha256(record.model_dump_json(exclude={"refinement", "override_native"}).encode()).hexdigest())
+                legacy_hashes.add(hashlib.sha256(record.model_dump_json(exclude={"override_native"}).encode()).hexdigest())
+                legacy_hashes.add(hashlib.sha256(record.model_dump_json().encode()).hexdigest())
+            elif record.refinement is None:
+                legacy_hashes.add(hashlib.sha256(record.model_dump_json().encode()).hexdigest())
+            if path.stem in legacy_hashes:
                 records[path.stem] = record
         except (ValueError, OSError):
             continue
@@ -110,7 +116,11 @@ def revise(root: Path, sha: str, page: int, expected: str, texts: list[str] | No
                 lines.append(original if text == original.text else
                              original.model_copy(update={"text": text, "words": []}))
             selected = prev.model_copy(update={
-                "corrected": True, "lines": lines, "created_at": now(), "parent_revision": prev.revision,
+                "corrected": True,
+                "override_native": prev.override_native,
+                "lines": lines,
+                "created_at": now(),
+                "parent_revision": prev.revision,
             })
         return _publish(root, prev, selected, choose=True)
 
@@ -124,6 +134,7 @@ def recognize_page(
     *,
     force: bool = False,
     batch: bool = False,
+    override_native: bool = False,
     edition_id: str = "primary",
 ) -> PageOcr:
     """Caller owns engine_slot. A concurrent manual correction always wins."""
@@ -133,7 +144,12 @@ def recognize_page(
     sha = doc.sha256
     pdf = check_source(manifest, edition_id=edition_id)
     prev = read_cached(root, sha, page)
-    if prev and not force and (batch or (prev.engine, prev.language) == (engine, language)):
+    if (
+        prev
+        and not force
+        and (batch or (prev.engine, prev.language) == (engine, language))
+        and (not override_native or prev.override_native)
+    ):
         return prev
     lines = page_ocr.recognize(pdf, page, engine, language, store.settings.tesseract_bin)
     if not lines:
@@ -148,6 +164,7 @@ def recognize_page(
         lines,
         pdf=pdf,
         prev=prev,
+        override_native=override_native,
     )
 
 
@@ -162,6 +179,7 @@ def publish_batch_record(
     *,
     pdf: Path | None = None,
     prev: PageOcr | None = None,
+    override_native: bool = False,
 ) -> PageOcr:
     """Publish recognized lines for any edition under archive_lock while honoring manual revisions."""
     root = store.ocr_root(manifest.book_id, edition_id)
@@ -180,6 +198,7 @@ def publish_batch_record(
         language=language,
         created_at=now(),
         lines=lines,
+        override_native=override_native,
     )
     with archive_lock:
         _, latest_res = store.resolve_edition(manifest.book_id, edition_id)

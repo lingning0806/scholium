@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Literal
 
 from app.citation_text import fold_text
+from app.ingest.printed_toc import TOC_HEADER_RE, TocLine, parse_printed_toc_page
 from app.ingest.reading_order import DOT_LEADER, line_bands, reading_columns
 from app.schemas.bookpack import InlineStyleSpan, PageBlock, PageData, ReflowBlock, ReflowPage
 
@@ -96,12 +97,25 @@ _MARGIN_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_DOTTED_MARGIN_RE = re.compile(r"^\d{1,4}\.$")
+_APPARATUS_ENTRY_RE = re.compile(r"(?:^|\s)\d{1,3}(?:[-–—]\d{1,3})?\s+[^\s\]]{1,24}\]")
+_APPARATUS_ENTRY_HEAD_RE = re.compile(r"^(\d{1,3})(?:[-–—](\d{1,3}))?\s+[^\]]{1,28}\]")
+_APPARATUS_INLINE_SPLIT_RE = re.compile(r"(?<=\S)\s+(?=\d{1,3}(?:[-–—]\d{1,3})?\s+[^\]]{1,28}\])")
+_NOTE_RULE_START_RE = re.compile(
+    r"^(?:\d{1,3}[.)\s]|\d{1,3}(?:[-–—]\d{1,3})?\s+[^\s\]]{1,24}\]|['\"»«⁰¹²³⁴⁵⁶⁷⁸⁹†*\u2460-\u2473])"
+)
+_INDENTED_NOTE_START_RE = re.compile(
+    r"^(?:['\"’]?\s*(?:\d{1,3}\s*)?[»«“\"])|^(?:[¹²³⁴⁵⁶⁷⁸⁹⁰†*\u2460-\u2473])"
+)
 _CHAPTER_RE = re.compile(
     r"^(?:第\s*[一二三四五六七八九十百零〇\d]+\s*[章篇节编部卷]|(?:Chapter|Part|Book|Kapitel|Teil)\s+"
     r"|§|[一二三四五六七八九十]+[、.]|[IVXLCDM]+[.、\s]|\d+(?:\.\d+)*[、.\s])",
     re.IGNORECASE,
 )
 _NUMBERED_SECTION_RE = re.compile(r"^\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\s+\S")
+_INDEPENDENT_HEADING_START_RE = re.compile(
+    r"^(?:[IVXLC]{1,5}\.\s+\S|[A-Z]\.\s+\S|\d{1,2}(?:\.\d{1,2})*\.?\s+\S|§\s*\d+)"
+)
 _EXPLICIT_HEADER_PREFIX_RE = re.compile(
     r"^(?:第\s*[一二三四五六七八九十百零〇\d]+\s*[章篇节编部卷]"
     r"|(?:Chapter|Part|Book|Kapitel|Teil)\s+(?:One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|[IVXLCDM]+|\d+)\b"
@@ -109,6 +123,14 @@ _EXPLICIT_HEADER_PREFIX_RE = re.compile(
     r"|导论|引言|序论|前言|导言|致谢|结论|结语)",
     re.IGNORECASE,
 )
+
+
+def _starts_independent_heading(text: str) -> bool:
+    """Return True when a heading line starts a new numbered/titled section rather than wrapping the previous one."""
+    s = text.strip()
+    if not s:
+        return False
+    return bool(_INDEPENDENT_HEADING_START_RE.match(s) or _EXPLICIT_HEADER_PREFIX_RE.match(s))
 _TOC_LINE_END_RE = re.compile(
     r"(?:,\s*(?:\d{1,4}|[ivxlcdm]{1,6}|SIS)|(?:\.\s*){4,}\s*(?:\d+|[ivxlcdm]+)|…{3,}\s*(?:\d+|[ivxlcdm]+)|\s\d{1,4})\s*$",
     re.IGNORECASE,
@@ -430,6 +452,16 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
         step = (y1 - y0) / len(parts)
         start, stop = 0, len(parts)
         has_leader = bool(DOT_LEADER.search(blk.text))
+        # Rescue wide merged blocks holding only left line numbers + right manuscript page markers (e.g. "25\n15.")
+        if (
+            not has_leader
+            and len(parts) <= 2
+            and (x1 - x0) >= 0.65
+            and all(_DOTTED_MARGIN_RE.fullmatch(p) or p.isdecimal() for p in parts)
+        ):
+            for i, part in enumerate(parts):
+                markers.append((y0 + i * step, y0 + (i + 1) * step, part))
+            continue
         if not has_leader and len(parts) > 1 and all(_MARGIN_RE.fullmatch(p) for p in parts):
             for i, part in enumerate(parts):
                 markers.append((y0 + i * step, y0 + (i + 1) * step, part))
@@ -458,6 +490,69 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
                         inline_styles=per_row_styles[i],
                     )
                 )
+            continue
+        # Preserve row-wise reading order inside multi-column critical apparatus blocks
+        if (
+            (blk.kind == "footnote" or y0 >= 0.72)
+            and bool(_APPARATUS_ENTRY_RE.search(blk.text))
+            and (len(rows) > 1 or bool(_APPARATUS_INLINE_SPLIT_RE.search(rows[0])))
+        ):
+            for i, part in enumerate(rows, start):
+                row_styles = per_row_styles[i]
+                split_points = [0] + [m.start() for m in _APPARATUS_INLINE_SPLIT_RE.finditer(part)]
+                split_ends = [m.end() for m in _APPARATUS_INLINE_SPLIT_RE.finditer(part)] + [len(part)]
+                if len(split_points) == 1:
+                    raw.append(
+                        _Line(
+                            blk.block_id,
+                            "footnote",
+                            part,
+                            x0,
+                            y0 + i * step,
+                            x1,
+                            y0 + (i + 1) * step,
+                            source_block_ids=(blk.block_id,),
+                            inline_styles=row_styles,
+                        )
+                    )
+                else:
+                    row_len = max(1, len(part))
+                    span_w = x1 - x0
+                    for seg_s, seg_e in zip(split_points, split_ends):
+                        raw_seg = part[seg_s:seg_e]
+                        lead_ws = len(raw_seg) - len(raw_seg.lstrip())
+                        seg_txt = raw_seg.strip()
+                        if not seg_txt:
+                            continue
+                        adj_s = seg_s + lead_ws
+                        adj_e = adj_s + len(seg_txt)
+                        seg_styles: list[InlineStyleSpan] = []
+                        for sp in row_styles:
+                            ov_s = max(adj_s, sp.start)
+                            ov_e = min(adj_e, sp.end)
+                            if ov_e > ov_s:
+                                seg_styles.append(
+                                    InlineStyleSpan(
+                                        start=ov_s - adj_s,
+                                        end=ov_e - adj_s,
+                                        style=sp.style,
+                                    )
+                                )
+                        seg_x0 = x0 + span_w * (adj_s / row_len)
+                        seg_x1 = x0 + span_w * (adj_e / row_len)
+                        raw.append(
+                            _Line(
+                                blk.block_id,
+                                "footnote",
+                                seg_txt,
+                                seg_x0,
+                                y0 + i * step,
+                                max(seg_x0 + 0.005, seg_x1),
+                                y0 + (i + 1) * step,
+                                source_block_ids=(blk.block_id,),
+                                inline_styles=tuple(seg_styles),
+                            )
+                        )
             continue
         txt, merged_styles = _join_styled_lines(list(zip(rows, kept_styles)))
         count = len(rows)
@@ -522,17 +617,41 @@ def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, 
     body_h, _, left, right, _ = _page_stats(basis)
     kept: list[_Line] = []
     has_leaders = any(DOT_LEADER.search(row.text) for row in raw)
+    # Precompute non-folio vertical extent for strict bottom folio filtering (y in [0.860, 0.905))
+    non_folio_rows = [
+        r
+        for r in raw
+        if not (r.y0 >= 0.860 and _is_roman_ocr_page_num(r.text) and r.width <= 0.12)
+        and not ((r.x1 <= 0.025 or r.x0 >= 0.975) and r.width <= 0.022 and len(r.text.strip()) <= 2)
+    ]
+    max_non_folio_y1 = max((r.y1 for r in non_folio_rows), default=0.0)
+
     for ln in raw:
+        txt_strip = ln.text.strip()
+        # Drop extreme gutter scan speck artifacts (e.g. "ί", "ι", "<", "1" at x < 0.02)
+        if (
+            (ln.x1 <= 0.025 or ln.x0 >= 0.975)
+            and ln.width <= 0.022
+            and len(txt_strip) <= 2
+            and not (txt_strip.isdigit() and len(txt_strip) >= 2)
+        ):
+            continue
         # 边码豁免：先于页眉/页脚坐标带过滤识别学术边码（AA/GA/GW/B131 等），防止靠近顶底缘被误删
         outside = ln.x0 >= right - 0.008 or ln.x1 <= left + 0.008
         small = (ln.x0 >= right or ln.x1 <= left) and ln.height <= body_h * 0.88
+        is_dotted_margin = bool(
+            outside and ln.width < 0.08 and _DOTTED_MARGIN_RE.fullmatch(txt_strip)
+        )
+        if is_dotted_margin:
+            markers.append((ln.y0, ln.y1, txt_strip))
+            continue
         if (
             outside
             and ln.width < 0.16
             and not DOT_LEADER.search(ln.text)
             and not (has_leaders and _PAGE_NUMBER_ONLY_RE.fullmatch(ln.text))
             and (
-                _MARGIN_RE.fullmatch(ln.text.strip())
+                _MARGIN_RE.fullmatch(txt_strip)
                 or (
                     small
                     and not _FOOTNOTE_PREFIX_RE.match(ln.text)
@@ -540,10 +659,19 @@ def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, 
                 )
             )
         ):
-            markers.append((ln.y0, ln.y1, ln.text.strip()))
+            markers.append((ln.y0, ln.y1, txt_strip))
             continue
         if ln.y0 >= 0.905 and (
             _is_roman_ocr_page_num(ln.text) or (len(ln.text) <= 28 and ln.height <= body_h * 1.05)
+        ):
+            continue
+        # Strict isolated bottom folio filter covering y~0.876–0.897 (e.g. "37", "62", "105", "VII", "V")
+        if (
+            ln.y0 >= 0.860
+            and _is_roman_ocr_page_num(ln.text)
+            and ln.width <= 0.12
+            and ln.height <= body_h * 1.15
+            and (ln.y0 - max_non_folio_y1) >= max(0.012, min(body_h * 0.75, 0.018))
         ):
             continue
         if (
@@ -586,7 +714,16 @@ def _physical_lines(column: list[_Line]) -> list[_Line]:
         current = band[0]
         for nxt in band[1:]:
             gap = nxt.x0 - current.x1
-            if current.sublines == nxt.sublines == 1 and gap >= -0.03 and (gap <= 0.045 or leader):
+            if (
+                current.sublines == nxt.sublines == 1
+                and gap >= -0.03
+                and (gap <= 0.045 or leader)
+                and not (
+                    current.kind == "footnote"
+                    and nxt.kind == "footnote"
+                    and _APPARATUS_ENTRY_HEAD_RE.match(nxt.text.strip())
+                )
+            ):
                 kind = current.kind if current.kind == nxt.kind else "paragraph"
                 text, joined_styles = _join_styled_lines(
                     [
@@ -626,9 +763,9 @@ def _detect_page_role(
     if copyright_hits >= 2 and len(kept_lines) <= 45:
         return "copyright"
 
-    # 2. TOC page (with or without dot leaders)
+    # 2. TOC page (with or without dot leaders; shared multi-lingual header & row-pair parser)
     has_toc_header = any(
-        ln.text.strip().lower() in ("contents", "table of contents", "目录", "目 录")
+        TOC_HEADER_RE.match(ln.text.strip())
         for ln in raw_lines[:4]
     )
     toc_end_hits = sum(1 for ln in kept_lines if _TOC_LINE_END_RE.search(ln.text))
@@ -638,6 +775,11 @@ def _detect_page_role(
         return "toc"
     if len(kept_lines) >= 4 and toc_end_hits / len(kept_lines) >= 0.50 and avg_len <= 75:
         return "toc"
+    if has_toc_header:
+        toc_lines = [TocLine(text=ln.text, bbox=(ln.x0, ln.y0, ln.x1, ln.y1)) for ln in raw_lines]
+        is_toc, _ = parse_printed_toc_page(toc_lines)
+        if is_toc:
+            return "toc"
 
     # 3. Abbreviations / Note on Sources page
     has_abbr_header = any(
@@ -676,6 +818,32 @@ def _detect_page_role(
     return "body"
 
 
+def _resolve_footnote_rule_y(
+    kept: list[_Line],
+    horizontal_rules: list[tuple[float, float, float]] | None,
+) -> float | None:
+    """Confirm a left-aligned horizontal divider rule actually introduces footnotes or apparatus."""
+    if not horizontal_rules or not kept:
+        return None
+    for ry, rx0, rx1 in sorted(horizontal_rules, key=lambda item: item[0]):
+        span = rx1 - rx0
+        if not (0.38 <= ry <= 0.84 and rx0 <= 0.25 and 0.05 <= span <= 0.45):
+            continue
+        below = [ln for ln in kept if ln.y0 >= ry - 0.005]
+        if not below:
+            continue
+        below.sort(key=lambda ln: (ln.y0, ln.x0))
+        first_pair = below[:2]
+        if any(
+            ln.kind == "footnote"
+            or bool(_APPARATUS_ENTRY_RE.search(ln.text))
+            or bool(_NOTE_RULE_START_RE.match(ln.text.strip()))
+            for ln in first_pair
+        ):
+            return ry
+    return None
+
+
 def _classify(
     kept: list[_Line],
     titles: set[str],
@@ -685,24 +853,48 @@ def _classify(
     *,
     is_ocr: bool = False,
     allow_large_heading: bool = True,
+    footnote_rule_y: float | None = None,
 ) -> list[str]:
     roles: list[str] = []
     in_notes = False
+    indented_note_x0: float | None = None
+    col_left = min((ln.x0 for ln in kept), default=0.0)
     for idx, ln in enumerate(kept):
         if DOT_LEADER.search(ln.text):
             roles.append("entry")
             in_notes = False
+            indented_note_x0 = None
+            continue
+        if footnote_rule_y is not None and ln.y0 >= footnote_rule_y - 0.005:
+            in_notes = True
+            roles.append("footnote")
             continue
         note_eligible = not ln.trimmed or bool(_FOOTNOTE_PREFIX_RE.match(ln.text))
         is_circled_or_sym_note = bool(re.match(r"^(?:[\u2460-\u2473]|[*\u2020\u2021])\s*\S", ln.text))
-        in_notes = (note_eligible and ln.kind == "footnote") or (
-            ln.y0 >= 0.45
-            and (
-                (note_eligible and ln.height <= body_h * 0.88 and bool(_FOOTNOTE_PREFIX_RE.match(ln.text)))
-                or (ln.y0 >= 0.68 and is_circled_or_sym_note and ln.height <= body_h * 1.15)
-                or (in_notes and note_eligible and (ln.height <= body_h * 0.92 or ln.kind == "footnote"))
-            )
+        # Continuous indented long footnote (e.g. Timaeus p.45 Greek/German note spanning y=0.43..0.74)
+        starts_indented_note = (
+            ln.y0 >= 0.40
+            and (ln.x0 - col_left) >= 0.015
+            and bool(_INDENTED_NOTE_START_RE.match(ln.text.strip()))
         )
+        if starts_indented_note:
+            indented_note_x0 = ln.x0
+            in_notes = True
+        elif indented_note_x0 is not None:
+            if ln.x0 >= indented_note_x0 - 0.012:
+                in_notes = True
+            else:
+                indented_note_x0 = None
+                in_notes = False
+        else:
+            in_notes = (note_eligible and ln.kind == "footnote") or (
+                ln.y0 >= 0.45
+                and (
+                    (note_eligible and ln.height <= body_h * 0.88 and bool(_FOOTNOTE_PREFIX_RE.match(ln.text)))
+                    or (ln.y0 >= 0.68 and is_circled_or_sym_note and ln.height <= body_h * 1.15)
+                    or (in_notes and note_eligible and (ln.height <= body_h * 0.92 or ln.kind == "footnote"))
+                )
+            )
         if in_notes:
             roles.append("footnote")
             continue
@@ -815,6 +1007,8 @@ def _expand_multiline_headings(
         j = i + 1
         while j < n and (j - i) <= 2:
             if roles[j] == "heading":
+                if _starts_independent_heading(kept[j].text):
+                    break
                 if abs(kept[j].y0 - kept[j - 1].y1) <= max(line_gap * 2.5, body_h * 2.2):
                     heading_group[j] = group_counter
                     j += 1
@@ -865,7 +1059,7 @@ def _group_toc_column(kept: list[_Line], left_fn: Callable[[float], float]) -> l
     cur_lines: list[_Line] = []
     for idx, ln in enumerate(kept):
         txt = ln.text.strip()
-        if idx == 0 and txt.lower() in ("contents", "table of contents", "目录", "目 录"):
+        if idx == 0 and TOC_HEADER_RE.match(txt):
             groups.append(("heading", [ln]))
             continue
         if not cur_lines:
@@ -919,12 +1113,155 @@ def _group_abbreviations_column(kept: list[_Line]) -> list[tuple[str, list[_Line
     return groups
 
 
+def _extract_table_regions(
+    kept: list[_Line],
+    page_role: PageRole,
+    page_blocks_by_id: dict[str, PageBlock],
+) -> tuple[list[ReflowBlock], list[_Line]]:
+    """Detect structured multi-column concordance/abbreviation tables before column/heading heuristics.
+
+    Strictly gated (>=3 columns, or >=5 rows of compact 2-column short terms) so ordinary
+    2-column academic papers are never misclassified as tables.
+    """
+    if page_role in ("toc", "copyright") or len(kept) < 4:
+        return [], kept
+
+    # Partition vertically using wide prose/heading barriers (width >= 0.50)
+    ordered = sorted(kept, key=lambda ln: (ln.y0, ln.x0))
+    zones: list[list[_Line]] = []
+    cur_zone: list[_Line] = []
+    for ln in ordered:
+        txt_s = ln.text.strip()
+        is_real_heading_barrier = (
+            ln.kind == "heading"
+            and len(txt_s) >= 8
+            and bool(re.search(r"[A-Za-zÄÖÜäöüß\u4e00-\u9fff]{5,}", txt_s))
+            and not re.match(r"^(?:Tim|Men|Grg|Phd|Phlb|R)\s+\d", txt_s, re.IGNORECASE)
+        )
+        is_barrier = ln.width >= 0.50 or is_real_heading_barrier
+        if is_barrier:
+            if cur_zone:
+                zones.append(cur_zone)
+                cur_zone = []
+        else:
+            cur_zone.append(ln)
+    if cur_zone:
+        zones.append(cur_zone)
+
+    consumed_ids: set[int] = set()
+    tables: list[ReflowBlock] = []
+
+    for zone in zones:
+        if len(zone) < 3:
+            continue
+        # Expand narrow multi-line column blocks into per-row cell _Line items
+        cells: list[_Line] = []
+        for ln in zone:
+            orig_blk = page_blocks_by_id.get(ln.block_id)
+            if (
+                orig_blk is not None
+                and ln.width <= 0.36
+                and "\n" in orig_blk.text
+                and not _ends_sentence(orig_blk.text)
+            ):
+                sub_rows = [" ".join(s.split()) for s in orig_blk.text.splitlines() if s.strip()]
+                lengths = sorted(len(s) for s in sub_rows)
+                if (
+                    len(sub_rows) >= 2
+                    and max(lengths) <= 34
+                    and lengths[len(lengths) // 2] <= 22
+                ):
+                    step = (ln.y1 - ln.y0) / len(sub_rows)
+                    for i, s in enumerate(sub_rows):
+                        cells.append(
+                            _Line(
+                                ln.block_id,
+                                "paragraph",
+                                s,
+                                ln.x0,
+                                ln.y0 + i * step,
+                                ln.x1,
+                                ln.y0 + (i + 1) * step,
+                                source_block_ids=ln.all_block_ids,
+                            )
+                        )
+                    continue
+            cells.append(ln)
+
+        if len(cells) < 8:
+            continue
+        bands = line_bands(cells, lambda c: c.box, 1)
+        multi_bands = [b for b in bands if len(b) >= 2]
+        if len(multi_bands) < 3:
+            continue
+
+        all_cell_texts = [c.text.strip() for b in bands for c in b if c.text.strip()]
+        short_cells = sum(
+            1 for t in all_cell_texts if len(t) <= 32 and len(t.split()) <= 5
+        )
+        if short_cells / max(1, len(all_cell_texts)) < 0.85:
+            continue
+
+        # Cluster column slots from x0 positions across multi-cell rows
+        xs = sorted(c.x0 for b in multi_bands for c in b)
+        col_clusters: list[list[float]] = []
+        for x in xs:
+            if not col_clusters or (x - col_clusters[-1][-1]) > 0.045:
+                col_clusters.append([x])
+            else:
+                col_clusters[-1].append(x)
+        col_anchors = [sum(cl) / len(cl) for cl in col_clusters]
+        num_cols = len(col_anchors)
+
+        med_cell_len = sorted(len(t) for t in all_cell_texts)[len(all_cell_texts) // 2]
+        is_valid_table = num_cols >= 3 or (
+            num_cols == 2
+            and len(multi_bands) >= 5
+            and med_cell_len <= 16
+            and not any(_ends_sentence(t) and len(t) >= 25 for t in all_cell_texts)
+        )
+        if not is_valid_table:
+            continue
+
+        # Build aligned row matrix
+        rows: list[list[str]] = []
+        for b in bands:
+            row = [""] * num_cols
+            for c in sorted(b, key=lambda item: item.x0):
+                ci = min(range(num_cols), key=lambda k: abs(col_anchors[k] - c.x0))
+                row[ci] = f"{row[ci]} {c.text.strip()}".strip() if row[ci] else c.text.strip()
+            if any(row):
+                rows.append(row)
+
+        if len(rows) < 3:
+            continue
+
+        for ln in zone:
+            consumed_ids.add(id(ln))
+        src_ids = list(dict.fromkeys(bid for ln in zone for bid in ln.all_block_ids if bid))
+        tables.append(
+            ReflowBlock(
+                block_id="table-tmp",
+                kind="table",
+                text="\n".join(" | ".join(r) for r in rows),
+                bbox=_union_bbox(zone),
+                level=0,
+                source_block_ids=src_ids,
+                table_rows=rows,
+            )
+        )
+
+    remaining = [ln for ln in kept if id(ln) not in consumed_ids]
+    return tables, remaining
+
+
 def _group_column(
     kept: list[_Line],
     titles: set[str],
     *,
     is_ocr: bool = False,
     page_role: PageRole = "body",
+    footnote_rule_y: float | None = None,
 ) -> list[tuple[str, list[_Line]]]:
     body_h, mad_h, body_x0, body_x1, line_gap = _page_stats(kept)
     left_fn, right_fn = _fit_column_baselines(kept, body_x0, body_x1)
@@ -943,6 +1280,7 @@ def _group_column(
         body_x1 - body_x0,
         is_ocr=is_ocr,
         allow_large_heading=allow_large_heading,
+        footnote_rule_y=footnote_rule_y,
     )
     heading_groups = _expand_multiline_headings(kept, roles, body_h, line_gap, left_fn)
 
@@ -1016,6 +1354,8 @@ def _group_column(
                 )
                 if same_hgrp:
                     split = False
+                elif _starts_independent_heading(cur_ln.text):
+                    split = True
                 else:
                     split = gap > max(line_gap * 1.5, body_h * 0.85) or (
                         not is_ocr and abs(cur_ln.height - prev_ln.height) > body_h * 0.15
@@ -1060,6 +1400,7 @@ def build_reflow_page(
     prev_ended_role: str = "body",
     source: str = "native",
     ocr_revision: str | None = None,
+    horizontal_rules: list[tuple[float, float, float]] | None = None,
 ) -> tuple[ReflowPage, bool]:
     """Reconstruct semantic reading blocks for one PDF/OCR page without altering source data."""
 
@@ -1070,8 +1411,12 @@ def build_reflow_page(
     is_ocr = source in ("ocr_machine", "ocr_reviewed")
     page_role: PageRole = _detect_page_role(page, raw, kept) if kept else "body"
 
+    page_blocks_by_id = {b.block_id: b for b in page.blocks}
+    table_blocks, non_table_kept = _extract_table_regions(kept, page_role, page_blocks_by_id)
+    footnote_rule_y = _resolve_footnote_rule_y(non_table_kept, horizontal_rules)
+
     groups: list[tuple[str, list[_Line]]] = []
-    columns = reading_columns(kept, 1, lambda ln: ln.box, lambda ln: ln.text)
+    columns = reading_columns(non_table_kept, 1, lambda ln: ln.box, lambda ln: ln.text)
     for column in columns:
         if column:
             groups.extend(
@@ -1080,13 +1425,14 @@ def build_reflow_page(
                     titles,
                     is_ocr=is_ocr,
                     page_role=page_role,
+                    footnote_rule_y=footnote_rule_y,
                 )
             )
 
     left_fn: Callable[[float], float] = lambda _y: 0.0
-    if kept:
-        _, _, bx0, bx1, _ = _page_stats(kept)
-        left_fn, _ = _fit_column_baselines(kept, bx0, bx1)
+    if non_table_kept:
+        _, _, bx0, bx1, _ = _page_stats(non_table_kept)
+        left_fn, _ = _fit_column_baselines(non_table_kept, bx0, bx1)
 
     out_blocks: list[ReflowBlock] = []
     ends_mid_sentence = False
@@ -1127,7 +1473,9 @@ def build_reflow_page(
                 level=2 if kind == "heading" else 0,
                 continued_from_prev=continued,
                 source_block_ids=src_ids,
-                inline_styles=[] if kind == "heading" else grp_styles,
+                inline_styles=[sp for sp in grp_styles if sp.style in ("sup", "sub")]
+                if kind == "heading"
+                else grp_styles,
             )
         )
         if role != "footnote":
@@ -1136,14 +1484,141 @@ def build_reflow_page(
             else:
                 ends_mid_sentence = role in ("body", "quote") and not _ends_sentence(text)
 
+    if table_blocks:
+        # Preserve original PDF headings situated above tables even if stripping tables skewed body_h
+        first_table_y0 = min(tb.bbox[1] for tb in table_blocks)
+        for blk in out_blocks:
+            if (
+                blk.kind == "paragraph"
+                and blk.bbox[1] < first_table_y0
+                and len(blk.text) <= 95
+                and not _ends_sentence(blk.text)
+                and blk.source_block_ids
+                and all(
+                    (src_b := page_blocks_by_id.get(sid)) is not None and src_b.kind == "heading"
+                    for sid in blk.source_block_ids
+                )
+            ):
+                blk.kind = "heading"
+                blk.level = 2
+                blk.inline_styles = [sp for sp in blk.inline_styles if sp.style in ("sup", "sub")]
+        out_blocks.extend(table_blocks)
+        out_blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+        for i, blk in enumerate(out_blocks, start=1):
+            blk.block_id = f"p{page.page_num}-r{i}"
+
+    # Assign heading hierarchy: promote a non-numbered parent title directly preceding a numbered subheading.
+    for i in range(len(out_blocks) - 1):
+        cur_blk = out_blocks[i]
+        nxt_blk = out_blocks[i + 1]
+        if (
+            cur_blk.kind == "heading"
+            and nxt_blk.kind == "heading"
+            and not _starts_independent_heading(cur_blk.text)
+            and _starts_independent_heading(nxt_blk.text)
+        ):
+            cur_blk.level = 1
+            nxt_blk.level = 2
+
+    # Recover superscript footnote markers glued to the end of headings when a matching page footnote exists.
+    page_fn_labels: set[str] = set()
+    for blk in out_blocks:
+        if blk.kind != "footnote":
+            continue
+        m_fn = re.match(r"^\s*(\d{1,2})(?:[.)、]|\s+\S)", blk.text)
+        if m_fn:
+            page_fn_labels.add(str(int(m_fn.group(1))))
+    if page_fn_labels:
+        for blk in out_blocks:
+            if blk.kind != "heading":
+                continue
+            m_sup = re.search(r"(?<=[^\W\d_]{3})(\d{1,2})\s*$", blk.text)
+            if not m_sup:
+                continue
+            lbl = str(int(m_sup.group(1)))
+            if lbl not in page_fn_labels:
+                continue
+            s, e = m_sup.start(1), m_sup.end(1)
+            if not any(sp.style == "sup" and sp.start <= s and sp.end >= e for sp in blk.inline_styles):
+                blk.inline_styles = [*blk.inline_styles, InlineStyleSpan(start=s, end=e, style="sup")]
+
+    # Sort multi-entry critical apparatus footnotes by leading line number to undo old-OCR vertical jitter
+    apparatus_indices = [
+        i
+        for i, blk in enumerate(out_blocks)
+        if blk.kind == "footnote" and blk.bbox[1] >= 0.70 and _APPARATUS_ENTRY_HEAD_RE.match(blk.text.strip())
+    ]
+    if len(apparatus_indices) >= 3:
+        first_idx = apparatus_indices[0]
+        last_idx = apparatus_indices[-1]
+        if last_idx - first_idx + 1 >= len(apparatus_indices):
+            slice_blks = out_blocks[first_idx : last_idx + 1]
+            numbered: list[tuple[int, int, ReflowBlock]] = []
+            orphans: list[ReflowBlock] = []
+            for blk in slice_blks:
+                m = _APPARATUS_ENTRY_HEAD_RE.match(blk.text.strip())
+                if m:
+                    s_num = int(m.group(1))
+                    e_num = int(m.group(2)) if m.group(2) else s_num
+                    numbered.append((s_num, e_num, blk))
+                else:
+                    orphans.append(blk)
+
+            orphans.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+            unattached: list[ReflowBlock] = []
+            for orphan in orphans:
+                o_mid = (orphan.bbox[1] + orphan.bbox[3]) / 2.0
+                above_items = [
+                    (o_mid - ((item[2].bbox[1] + item[2].bbox[3]) / 2.0), item)
+                    for item in numbered
+                    if ((item[2].bbox[1] + item[2].bbox[3]) / 2.0) < o_mid - 0.005
+                ]
+                if not above_items:
+                    unattached.append(orphan)
+                    continue
+                min_gap = min(gap for gap, _ in above_items)
+                prev_row = [item for gap, item in above_items if gap <= min_gap + 0.014]
+                _, _, parent = max(prev_row, key=lambda item: (item[0], item[2].bbox[2]))
+                offset = len(parent.text) + 1
+                parent.text = f"{parent.text} {orphan.text}"
+                if orphan.inline_styles:
+                    merged_styles = list(parent.inline_styles)
+                    merged_styles.extend(
+                        InlineStyleSpan(start=sp.start + offset, end=sp.end + offset, style=sp.style)
+                        for sp in orphan.inline_styles
+                    )
+                    merged_styles.sort(key=lambda sp: (sp.start, sp.end, sp.style))
+                    parent.inline_styles = merged_styles
+                if orphan.source_block_ids:
+                    parent.source_block_ids = list(
+                        dict.fromkeys([*parent.source_block_ids, *orphan.source_block_ids])
+                    )
+                parent.bbox = [
+                    min(parent.bbox[0], orphan.bbox[0]),
+                    min(parent.bbox[1], orphan.bbox[1]),
+                    max(parent.bbox[2], orphan.bbox[2]),
+                    max(parent.bbox[3], orphan.bbox[3]),
+                ]
+
+            numbered.sort(key=lambda item: (item[0], item[1], item[2].bbox[1], item[2].bbox[0]))
+            out_blocks[first_idx : last_idx + 1] = [item[2] for item in numbered] + unattached
+            for i, blk in enumerate(out_blocks, start=1):
+                blk.block_id = f"p{page.page_num}-r{i}"
+
     seen_per_block: set[tuple[int, str]] = set()
-    if markers and groups:
-        spans = sorted((ln.y0, ln.y1, i) for i, (_, group) in enumerate(groups) for ln in group)
+    if markers and out_blocks:
+        spans = [
+            (blk.bbox[1], blk.bbox[3], i, blk.kind == "footnote")
+            for i, blk in enumerate(out_blocks)
+            if len(blk.bbox) >= 4
+        ]
         for y0, y1, marker in sorted(markers, key=lambda item: (item[0] + item[1]) / 2):
             mid = (y0 + y1) / 2
             overlapping = [s for s in spans if s[0] <= y1 and s[1] >= y0]
             if overlapping:
-                _, _, index = min(overlapping, key=lambda s: abs((s[0] + s[1]) / 2 - mid))
+                non_fn = [s for s in overlapping if not s[3]]
+                pool = non_fn if non_fn else overlapping
+                _, _, index, _ = min(pool, key=lambda s: abs((s[0] + s[1]) / 2 - mid))
             else:
                 above = max((s for s in spans if s[1] < y0), key=lambda s: s[1], default=None)
                 below = min((s for s in spans if s[0] > y1), key=lambda s: s[0], default=None)

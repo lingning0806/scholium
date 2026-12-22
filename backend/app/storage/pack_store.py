@@ -9,6 +9,7 @@ import tempfile
 import time
 import zipfile
 import zlib
+from collections import OrderedDict
 from threading import Lock
 from pathlib import PureWindowsPath
 from dataclasses import dataclass
@@ -241,10 +242,14 @@ class PackStore:
 
     SUBDIRS = ("primary", "companion", "prelude", "marginalia", "workspace")
 
+    _PAGES_CACHE_MAX = 8
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self.root = settings.resolved_data_dir()
         self.index_path = self.root / "library_index.json"
+        self._pages_cache_lock = Lock()
+        self._pages_cache: OrderedDict[tuple[str, int, int, str, int, bool], PagesDocument] = OrderedDict()
 
     def local_source(self, digest: str, suffix: str = ".pdf") -> Path:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -312,6 +317,7 @@ class PackStore:
         files = _snapshot(pdir, removing=True)
         if pdir / "manifest.json" not in files or self.get_manifest(book_id).book_id != book_id:
             raise BackupConflict("书包清单与目录不符，请先确认备份。")
+        self._evict_pages_cache(prefix=str(pdir) + os.sep)
         shutil.rmtree(pdir)
         self.rebuild_index()
 
@@ -448,13 +454,74 @@ class PackStore:
             return TocDocument(doc_slot=slot)
         return TocDocument.model_validate_json(path.read_text(encoding="utf-8"))
 
+    def _evict_pages_cache(self, *, path_str: str | None = None, prefix: str | None = None) -> None:
+        with self._pages_cache_lock:
+            stale = [
+                key
+                for key in self._pages_cache
+                if (path_str is not None and key[0] == path_str)
+                or (prefix is not None and key[0].startswith(prefix))
+            ]
+            for key in stale:
+                self._pages_cache.pop(key, None)
+
     def save_pages(
         self, book_id: str, pages_doc: PagesDocument, slot: str = "primary"
     ) -> None:
         self.ensure_pack_layout(book_id)
         if pages_doc.extractor_version is not None:
             pages_doc.payload_sha256 = payload_digest(pages_doc)
-        atomic_write_json(self.edition_dir(book_id, slot) / "pages.json", pages_doc)
+        target = self.edition_dir(book_id, slot) / "pages.json"
+        atomic_write_json(target, pages_doc)
+        self._evict_pages_cache(path_str=str(target))
+
+    def get_pages_readonly(self, book_id: str, slot: str = "primary") -> PagesDocument:
+        """Read-only cached variant of get_pages(). Callers MUST NOT mutate the returned document."""
+        path = self.edition_dir(book_id, slot) / "pages.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到 {slot}/pages.json: {book_id}")
+        st = path.stat()
+        if is_placeholder(st):
+            raise FileNotFoundError("逐页文本尚未下载到本机")
+        manifest = self.get_manifest(book_id)
+        source_doc: DocSlotInfo | None = None
+        if slot == "primary":
+            source_doc = manifest.primary_doc
+        elif slot == "companion":
+            source_doc = manifest.companion_doc
+        else:
+            for ed in manifest.editions:
+                if ed.edition_id == slot:
+                    source_doc = ed.doc
+                    break
+        cache_key = (
+            str(path),
+            st.st_mtime_ns,
+            st.st_size,
+            source_doc.sha256 if source_doc is not None else "",
+            source_doc.page_count if source_doc is not None else -1,
+            source_doc.has_text_layer if source_doc is not None else True,
+        )
+        with self._pages_cache_lock:
+            cached = self._pages_cache.get(cache_key)
+            if cached is not None:
+                self._pages_cache.move_to_end(cache_key)
+                return cached
+        document = PagesDocument.model_validate_json(path.read_bytes())
+        if source_doc is not None:
+            validate_pages(
+                document,
+                source_doc.sha256,
+                source_doc.page_count,
+                has_text=source_doc.has_text_layer,
+                expected_slot=slot,
+            )
+        with self._pages_cache_lock:
+            self._pages_cache[cache_key] = document
+            self._pages_cache.move_to_end(cache_key)
+            while len(self._pages_cache) > self._PAGES_CACHE_MAX:
+                self._pages_cache.popitem(last=False)
+        return document
 
     def get_pages(self, book_id: str, slot: str = "primary") -> PagesDocument:
         path = self.edition_dir(book_id, slot) / "pages.json"

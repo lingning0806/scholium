@@ -8,13 +8,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.citation_text import fold_text
+from app.ingest.page_geometry import detect_horizontal_rules
 from app.ingest.reflow import (
     build_epub_reflow_page,
     build_reflow_page,
     join_hyphenated_text,
 )
 from app.ingest.toc_filter import effective_toc, flatten_toc_nodes, toc_structure_digest
-from app.pipelines.ocr_book import transcript
+from app.pipelines.ocr_book import is_ocr_active_for_page, transcript
 from app.pipelines.page_ocr import read_cached, source as ocr_source
 from app.schemas.bookpack import (
     PAGE_EXTRACTION_VERSION,
@@ -207,13 +208,12 @@ def resolve_reflow_pages(
 
     def _resolve_one(page_num: int) -> tuple[PageData, str, str | None]:
         raw = pages_doc.pages[page_num - 1]
-        if (
-            not is_structured
-            and resolved_ocr_root is not None
-            and (not doc_info.has_text_layer or page_num in scanned or not raw.blocks)
-        ):
+        if not is_structured and resolved_ocr_root is not None:
             rec = read_cached(resolved_ocr_root, doc_info.sha256, page_num)
-            if rec is not None:
+            if is_ocr_active_for_page(
+                doc_info, page_num, rec, has_native_blocks=bool(raw.blocks)
+            ):
+                assert rec is not None
                 meta = ocr_source(rec)
                 tr_page = transcript(rec, total).pages[0]
                 src = "ocr_reviewed" if meta.quality == "reviewed" else "ocr_machine"
@@ -228,6 +228,12 @@ def resolve_reflow_pages(
             return raw, "scan_only", None
         return raw, "native", None
 
+    pdf_geom_path = (
+        doc_info.abs_path
+        if (not is_structured and doc_info.source_type == "pdf" and doc_info.abs_path)
+        else None
+    )
+
     prev_mid = False
     prev_role = "body"
     if not is_structured and safe_start > 1:
@@ -237,6 +243,7 @@ def resolve_reflow_pages(
             toc_titles_on_page=titles_by_page.get(safe_start - 1),
             source=prev_src,
             ocr_revision=prev_rev,
+            horizontal_rules=detect_horizontal_rules(pdf_geom_path, safe_start - 1) if pdf_geom_path else None,
         )
         prev_role = next((b.kind for b in reversed(prev_rp.blocks) if b.kind != "footnote"), "body")
 
@@ -266,6 +273,7 @@ def resolve_reflow_pages(
                 prev_ended_role=prev_role,
                 source=src,
                 ocr_revision=rev,
+                horizontal_rules=detect_horizontal_rules(pdf_geom_path, pnum) if pdf_geom_path else None,
             )
             prev_role = next((b.kind for b in reversed(reflowed.blocks) if b.kind != "footnote"), "body")
         out_pages.append(reflowed)

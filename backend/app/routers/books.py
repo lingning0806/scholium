@@ -41,6 +41,7 @@ from app.ingest.markdown_extractor import (
     validate_and_decode_markdown_bytes,
 )
 from app.ingest.notes_resolver import resolve_page_notes
+from app.ingest.page_geometry import detect_horizontal_rules_batch
 from app.ingest.pdf_extractor import extract_pdf_book
 from app.ingest.reflow import build_epub_reflow_page, build_reflow_page
 from app.ingest.segments import (
@@ -54,7 +55,7 @@ from app.pipelines.content_refresh import (
     expected_segments_revision,
     mark_stale_alignments,
 )
-from app.pipelines.ocr_book import transcript
+from app.pipelines.ocr_book import is_ocr_active_for_page, transcript
 from app.pipelines.page_ocr import read_cached
 from app.schemas.bookpack import (
     BookManifest,
@@ -682,7 +683,7 @@ def get_page(
         if edition is not None:
             _, resolved = store.resolve_edition(book_id, edition, slot=slot)
             target_slot = resolved.edition_id
-        pages_doc = store.get_pages(book_id, slot=target_slot)
+        pages_doc = store.get_pages_readonly(book_id, slot=target_slot)
     except InvalidEditionId as exc:
         raise HTTPException(422, str(exc)) from exc
     except ValueError as exc:
@@ -716,7 +717,7 @@ def get_reflow_pages(
             manifest = store.get_manifest(book_id)
             target_slot = slot
             doc_info = manifest.primary_doc if slot == "primary" else manifest.companion_doc
-        pages_doc = store.get_pages(book_id, slot=target_slot)
+        pages_doc = store.get_pages_readonly(book_id, slot=target_slot)
         toc = store.get_toc(book_id, slot=target_slot)
     except InvalidEditionId as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -828,9 +829,12 @@ def get_reflow_pages(
         raw = pages_doc.pages[page_num - 1]
         if raw.page_num != page_num:
             raise HTTPException(409, "逐页文本页序异常")
-        if not is_structured and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
+        if not is_structured and doc_info:
             rec = read_cached(ocr_root, doc_info.sha256, page_num)
-            if rec is not None:
+            if is_ocr_active_for_page(
+                doc_info, page_num, rec, has_native_blocks=bool(raw.blocks)
+            ):
+                assert rec is not None
                 meta = source(rec)
                 tr_page = transcript(rec, total).pages[0]
                 src = "ocr_reviewed" if meta.quality == "reviewed" else "ocr_machine"
@@ -842,6 +846,16 @@ def get_reflow_pages(
             return raw, "scan_only", None
         return raw, "native", None
 
+    pdf_geom_path = (
+        doc_info.abs_path
+        if (doc_info is not None and not is_structured and doc_info.source_type == "pdf" and doc_info.abs_path)
+        else None
+    )
+    rules_by_page: dict[int, list[tuple[float, float, float]]] = {}
+    if pdf_geom_path:
+        rule_pages = list(range(max(1, safe_start - 1), safe_end + 1))
+        rules_by_page = detect_horizontal_rules_batch(pdf_geom_path, rule_pages)
+
     prev_mid = False
     prev_role = "body"
     if not is_structured and safe_start > 1:
@@ -851,6 +865,7 @@ def get_reflow_pages(
             toc_titles_on_page=titles_by_page.get(safe_start - 1),
             source=prev_src,
             ocr_revision=prev_rev,
+            horizontal_rules=rules_by_page.get(safe_start - 1) if pdf_geom_path else None,
         )
         prev_role = next((b.kind for b in reversed(prev_rp.blocks) if b.kind != "footnote"), "body")
 
@@ -883,6 +898,7 @@ def get_reflow_pages(
                 prev_ended_role=prev_role,
                 source=src,
                 ocr_revision=rev,
+                horizontal_rules=rules_by_page.get(pnum) if pdf_geom_path else None,
             )
             prev_role = next((b.kind for b in reversed(reflowed.blocks) if b.kind != "footnote"), "body")
         _attach_segments(pnum, reflowed)
@@ -920,7 +936,7 @@ def search_book(
             manifest = store.get_manifest(book_id)
             target_slot = slot
             doc = manifest.primary_doc if slot == "primary" else (manifest.companion_doc or manifest.primary_doc)
-        pages_doc = store.get_pages(book_id, slot=target_slot)
+        pages_doc = store.get_pages_readonly(book_id, slot=target_slot)
     except InvalidEditionId as exc:
         raise HTTPException(422, str(exc)) from exc
     except FileNotFoundError as exc:
@@ -964,17 +980,21 @@ def search_book(
         ):
             active_search_page = overlay_search_doc.pages[page.page_num - 1]
             using_overlay_page = True
-        if not using_overlay_page and doc.source_type not in ("epub", "markdown") and needle and (not doc.has_text_layer or page.page_num in scanned):
-            hit = match_page(root, doc.sha256, page.page_num, needle)
-            if hit:
-                record, snippet, box = hit
-                hits.append(SearchHit(page_num=page.page_num, page_label=page.page_label,
-                                      chapter_node_id=page.chapter_node_id, phrase=query,
-                                      snippet=snippet, bbox=box, ocr=source(record),
-                                      source_kind="pdf"))
-                if len(hits) >= limit:
-                    return hits
-            continue
+        if not using_overlay_page and doc.source_type not in ("epub", "markdown") and needle:
+            cached_ocr_rec = read_cached(root, doc.sha256, page.page_num)
+            if is_ocr_active_for_page(
+                doc, page.page_num, cached_ocr_rec, has_native_blocks=bool(active_search_page.blocks)
+            ) or not doc.has_text_layer or page.page_num in scanned:
+                hit = match_page(root, doc.sha256, page.page_num, needle)
+                if hit:
+                    record, snippet, box = hit
+                    hits.append(SearchHit(page_num=page.page_num, page_label=page.page_label,
+                                          chapter_node_id=page.chapter_node_id, phrase=query,
+                                          snippet=snippet, bbox=box, ocr=source(record),
+                                          source_kind="pdf"))
+                    if len(hits) >= limit:
+                        return hits
+                continue
         for blk in active_search_page.blocks:
             if blk.kind == "header_footer":
                 continue

@@ -22,6 +22,7 @@ class RequestOcr(BaseModel):
     engine: Engine
     language: str = Field(min_length=1, max_length=90)
     force: bool = False
+    override_native: bool = False
 
 
 @router.get("/system/ocr")
@@ -70,8 +71,15 @@ def run(
     if not engine_slot.acquire(blocking=False):
         raise HTTPException(409, "另有页面正在识别，请稍后再试。")
     try:
-        return recognize_page(
-            store, manifest, page_num, req.engine, req.language, force=req.force, edition_id=eid
+        updated = recognize_page(
+            store,
+            manifest,
+            page_num,
+            req.engine,
+            req.language,
+            force=req.force,
+            override_native=req.override_native,
+            edition_id=eid,
         )
     except RepairConflict as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -81,6 +89,17 @@ def run(
         raise HTTPException(422, "页面识别或保存失败，已有结果未替换。") from exc
     finally:
         engine_slot.release()
+    if req.override_native:
+        try:
+            refresh_after_ocr_change(store, book_id, eid, auto_local_realign=False)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "双层 PDF OCR 覆盖后派生刷新失败: book=%s edition=%s page=%s",
+                book_id,
+                eid,
+                page_num,
+            )
+    return updated
 
 
 class RevisionRequest(BaseModel):
@@ -210,6 +229,7 @@ class BatchRequest(BaseModel):
     start_page: int | None = Field(default=None, ge=1)
     end_page: int | None = Field(default=None, ge=1)
     auto_align: bool = False
+    override_text_layer: bool = False
 
 
 def get_jobs(request: Request) -> OcrJobs:
@@ -241,6 +261,7 @@ def change(book_id: str, req: BatchRequest, jobs: OcrJobs = Depends(get_jobs)):
             start_page=req.start_page,
             end_page=req.end_page,
             auto_align=req.auto_align,
+            override_text_layer=req.override_text_layer,
         )
     except RepairConflict as exc:
         raise HTTPException(409, str(exc)) from exc

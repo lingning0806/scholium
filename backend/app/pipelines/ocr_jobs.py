@@ -38,6 +38,7 @@ class Batch(BaseModel):
     start_page: int | None = None
     end_page: int | None = None
     auto_align: bool = False
+    override_text_layer: bool = False
     state: Literal["running", "paused", "finished"] = "running"
     cursor: int = 0
     skipped: int = 0
@@ -144,6 +145,7 @@ class OcrJobs:
         start_page: int | None = None,
         end_page: int | None = None,
         auto_align: bool = False,
+        override_text_layer: bool = False,
     ):
         prelim_key = _job_key(book, edition_id or "primary")
         with self.lock:
@@ -177,7 +179,12 @@ class OcrJobs:
             if action in ("start", "retry"):
                 if self.active == key or (old and old.state != "finished"):
                     raise RepairConflict("本书任务尚未结束。")
-                all_scan_pages = doc.textless_pages if doc.has_text_layer else list(range(1, doc.page_count + 1))
+                eff_override = old.override_text_layer if (action == "retry" and old) else override_text_layer
+                all_scan_pages = (
+                    list(range(1, doc.page_count + 1))
+                    if (eff_override or not doc.has_text_layer)
+                    else doc.textless_pages
+                )
                 native = doc.page_count - len(all_scan_pages)
                 eff_start = old.start_page if (action == "retry" and old) else start_page
                 eff_end = old.end_page if (action == "retry" and old) else end_page
@@ -207,6 +214,7 @@ class OcrJobs:
                     start_page=eff_start,
                     end_page=eff_end,
                     auto_align=eff_auto and target_eid != "primary",
+                    override_text_layer=eff_override,
                 )
             else:
                 if not old or old.state != ("running" if action == "pause" else "paused"):
@@ -282,7 +290,11 @@ class OcrJobs:
             if (
                 doc.sha256 != job.sha
                 or not 1 <= page <= doc.page_count
-                or (doc.has_text_layer and page not in doc.textless_pages)
+                or (
+                    not job.override_text_layer
+                    and doc.has_text_layer
+                    and page not in doc.textless_pages
+                )
             ):
                 raise RepairConflict("书包或页序已变化，请检查原件。")
             pdf = check_source(manifest, edition_id=job.edition_id)
@@ -297,14 +309,15 @@ class OcrJobs:
                     and page_ocr.recognize is page_ocr._DEFAULT_RECOGNIZE
                 )
                 first_rec = read_cached(ocr_root, job.sha, page)
-                if first_rec is not None:
+                if first_rec is not None and (not job.override_text_layer or first_rec.override_native):
                     cached = True
                     low = first_rec.quality == "low"
                     outcomes.append((page, True, low, ""))
                 elif use_vision_batch:
                     chunk_pages: list[int] = []
                     for pg in job.pages[job.cursor : job.cursor + 8]:
-                        if read_cached(ocr_root, job.sha, pg) is not None:
+                        ex_rec = read_cached(ocr_root, job.sha, pg)
+                        if ex_rec is not None and (not job.override_text_layer or ex_rec.override_native):
                             break
                         chunk_pages.append(pg)
                     batch_res = recognize_batch_vision(pdf, chunk_pages, batch_size=8)
@@ -314,6 +327,9 @@ class OcrJobs:
                             outcomes.append((pg, False, False, str(item)))
                         elif item:
                             try:
+                                pub_kwargs = {"pdf": pdf}
+                                if job.override_text_layer:
+                                    pub_kwargs["override_native"] = True
                                 rec = publish_batch_record(
                                     self.store,
                                     manifest,
@@ -322,7 +338,7 @@ class OcrJobs:
                                     job.engine,
                                     job.language,
                                     item,
-                                    pdf=pdf,
+                                    **pub_kwargs,
                                 )
                                 outcomes.append((pg, False, rec.quality == "low", ""))
                             except RepairConflict as exc:
@@ -342,6 +358,7 @@ class OcrJobs:
                         job.engine,
                         job.language,
                         batch=True,
+                        override_native=job.override_text_layer,
                         edition_id=job.edition_id,
                     )
                     outcomes.append((page, False, rec.quality == "low", ""))

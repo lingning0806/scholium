@@ -97,17 +97,27 @@ export function TocSidebar({
     } : undefined, sourceEl);
   };
 
-  const currentHasTextLayer = useMemo(() => {
+  const currentDocMeta = useMemo(() => {
     if (activeEditionId === "primary") {
-      return manifest?.primary_doc.has_text_layer ?? true;
+      return {
+        hasTextLayer: manifest?.primary_doc.has_text_layer ?? true,
+        sourceType: manifest?.primary_doc.source_type ?? "pdf",
+        tocSource: manifest?.primary_doc.toc_source ?? "pdf_outline",
+      };
     }
     const edSummary = editions.find(e => e.edition_id === activeEditionId);
-    if (edSummary && edSummary.has_text_layer !== undefined) {
-      return edSummary.has_text_layer;
-    }
     const edManifest = manifest?.editions?.find(e => e.edition_id === activeEditionId);
-    return edManifest?.doc.has_text_layer ?? true;
+    return {
+      hasTextLayer: edSummary?.has_text_layer ?? edManifest?.doc.has_text_layer ?? true,
+      sourceType: edSummary?.source_type ?? edManifest?.doc.source_type ?? "pdf",
+      tocSource: edManifest?.doc.toc_source ?? "pdf_outline",
+    };
   }, [activeEditionId, manifest, editions]);
+  const currentHasTextLayer = currentDocMeta.hasTextLayer;
+  const showScanTocFallback =
+    currentDocMeta.sourceType === "pdf" &&
+    nodes.length > 0 &&
+    (currentDocMeta.tocSource === "heuristic" || currentDocMeta.tocSource === "ocr_headings");
 
   async function handleReparse(scanTocOcr = false) {
     if (!activeBookId || reparsing) return;
@@ -135,7 +145,7 @@ export function TocSidebar({
 
   return <aside aria-label="章节导航"
     className="h-full min-w-0 flex flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-elevated)]">
-    <div className="flex items-center border-b border-[var(--border-hairline)] px-2 gap-2 shrink-0">
+    <div className="relative flex items-center border-b border-[var(--border-hairline)] px-2 gap-2 shrink-0">
       <div role="tablist" aria-label="阅读导航" className="flex flex-1 text-xs"
         onKeyDown={e=>{
           if (!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
@@ -151,12 +161,18 @@ export function TocSidebar({
             {id==="toc" ? "目录" : "本章导读"}
           </button>)}
       </div>
-      {tab==="toc" && <button type="button" onClick={()=>void handleReparse()}
-        disabled={reparsing || !activeBookId} aria-label="重新识别章节目录"
-        title="不修改原 PDF，重新识别章节目录"
-        className="p-1.5 rounded-sm cursor-pointer disabled:opacity-40 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
-        <RefreshCw size={13} className={reparsing ? "animate-spin" : ""}/>
-      </button>}
+      {tab==="toc" && <>
+        <button type="button" onClick={()=>void handleReparse()}
+          disabled={reparsing || !activeBookId} aria-label="重新识别章节目录"
+          aria-describedby="toc-reparse-tip"
+          className="peer p-1.5 rounded-sm cursor-pointer disabled:opacity-40 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+          <RefreshCw size={13} className={reparsing ? "animate-spin" : ""}/>
+        </button>
+        <span id="toc-reparse-tip" role="tooltip"
+          className="pointer-events-none absolute right-2 top-full mt-1 z-30 max-w-[calc(100%-1rem)] rounded-sm bg-[var(--text-primary)] px-2 py-1 text-[11px] leading-snug text-[var(--bg-elevated)] shadow-[var(--shadow-card-hover)] opacity-0 -translate-y-0.5 transition-[opacity,transform] duration-150 delay-75 motion-reduce:transition-none motion-reduce:translate-y-0 peer-hover:opacity-100 peer-hover:translate-y-0 peer-focus-visible:opacity-100 peer-focus-visible:translate-y-0">
+          重新识别章节目录（不修改原 PDF）
+        </span>
+      </>}
     </div>
     {reparseHint && <p role="status" className="text-xs break-words p-2">{reparseHint}</p>}
     <div ref={list} id="nav-panel-toc" role="tabpanel" aria-labelledby="nav-tab-toc"
@@ -174,6 +190,19 @@ export function TocSidebar({
           <span className="font-index text-[11px] shrink-0">{node.start_page}</span>
         </button>;
       })}
+      {showScanTocFallback && (
+        <div className="px-3 pt-2 mt-1 border-t border-[var(--border-hairline)] text-[11px] text-[var(--text-secondary)]">
+          <button
+            type="button"
+            data-scan-ocr-toc-fallback="true"
+            disabled={reparsing || !activeBookId}
+            onClick={() => void handleReparse(true)}
+            className="underline cursor-pointer hover:text-[var(--accent-gold)] disabled:opacity-50"
+          >
+            {scanningOcrToc ? "正在扫描目录页…" : "目录识别不准？扫描前部目录页重建"}
+          </button>
+        </div>
+      )}
       {!nodes.length && (
         <div className="px-3 py-2 space-y-2 text-xs text-[var(--text-secondary)]">
           <p>

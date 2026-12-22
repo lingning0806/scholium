@@ -44,6 +44,7 @@ class DocSlotInfo(BaseModel):
     avg_chars_per_page: float = 0.0
     toc_source: Literal[
         "pdf_outline",
+        "printed_toc",
         "heuristic",
         "markdown_headings",
         "epub_toc",

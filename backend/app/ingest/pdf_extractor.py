@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 
+from app.ingest.printed_toc import TocLine, build_printed_toc_from_pages
 from app.ingest.reading_order import line_bands, reading_columns
 from app.ingest.reflow import join_hyphenated_text
 from app.ingest.toc_filter import is_scanner_junk_toc
@@ -63,8 +64,16 @@ _L2_MULTI_NUM_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?[\s\u3000]+.{2,70}$")
 _L2_SECTION_SIGN_RE = re.compile(r"^§\s*\d+.*$")
 _L2_ARABIC_RE = re.compile(r"^\d+[、.][\s\u3000]+.{2,60}$")
 _NOISE_HEADING_RE = re.compile(
-    r"(?:译者按|译\s*[（(]?trans\.?|trans\.|作者简介|Author|\*\*|^\*+$|^摘要$|^Abstract$|^关键词|^Keywords|收稿日期|基金项目|中图分类号|文献标识码|DOI\s*[:：])",
+    r"(?:译者按|译\s*[（(]?trans\.?|trans\.|作者简介|Author|\*\*|^\*+$|^摘要$|^Abstract$|^关键词|^Keywords|收稿日期|基金项目|中图分类号|文献标识码|DOI\s*[:：]|"
+    r"^(?:1[5-9]\d\d|20\d\d)[.\s]|(?:->|→|-►|►)|Siehe\s+Erkl\.\s*Anm\.|Erkl\.\s*Anm\.\s*zu\b|\bS\.\s*\d+\s*[-–—]\s*\d+|^\d+\.\d+\s+(?:Siehe|Vgl\.|Cf\.|See\s+))",
     re.IGNORECASE,
+)
+_REAL_WORD_3_RE = re.compile(r"[^\W\d_]{3,}", re.UNICODE)
+_ROMAN_PREFIX_SPLIT_RE = re.compile(
+    r"^(?:I\.|(?:II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV)[.\s\u3000]+)[\s\u3000]*(.+)$"
+)
+_CONCORDANCE_TAIL_RE = re.compile(
+    r"^(?:[IVXLCDM\d\s,\-–—fJ.;:()\[\]]+)$"
 )
 
 
@@ -344,11 +353,16 @@ def _detect_heading_level(text: str) -> int | None:
     if _NOISE_HEADING_RE.search(flat):
         return None
 
+    if _L1_ROMAN_RE.match(flat):
+        rm = _ROMAN_PREFIX_SPLIT_RE.match(flat)
+        tail = rm.group(1).strip() if rm else ""
+        if tail and not _CONCORDANCE_TAIL_RE.fullmatch(tail) and _REAL_WORD_3_RE.search(tail):
+            return 1
+        return None
     if (
         _L1_CN_NUM_RE.match(flat)
         or _L1_CN_CHAPTER_RE.match(flat)
         or _L1_WEST_CHAPTER_RE.match(flat)
-        or _L1_ROMAN_RE.match(flat)
         or _L1_FIXED_SECTION_RE.match(flat)
     ):
         return 1
@@ -604,6 +618,7 @@ def extract_pdf_book(
 
         # 第一遍抽取原始块并按字符权重估算全书正文基准字号与主字体
         raw_pages_blocks: list[tuple[int, str, float, float, list[dict]]] = []
+        raw_toc_lines_by_page: dict[int, list[TocLine]] = {}
         size_pairs: list[tuple[float, int]] = []
         font_weights: dict[str, int] = {}
         total_non_ws_chars = 0
@@ -616,6 +631,31 @@ def extract_pdf_book(
             w, h = float(rect.width), float(rect.height)
             label = (page.get_label() or "").strip() or str(page_idx + 1)
             page_dict = page.get_text("dict", flags=flags, sort=True)
+
+            # Collect lightweight normalized raw lines for printed TOC detection & offset verification
+            if w > 0 and h > 0:
+                page_toc_lines: list[TocLine] = []
+                for raw_b in page_dict.get("blocks", []):
+                    if raw_b.get("type", 0) != 0:
+                        continue
+                    for raw_l in raw_b.get("lines", []):
+                        l_txt = "".join(s.get("text", "") for s in raw_l.get("spans", [])).strip()
+                        if not l_txt:
+                            continue
+                        lx0, ly0, lx1, ly1 = raw_l.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                        page_toc_lines.append(
+                            TocLine(
+                                text=l_txt,
+                                bbox=(
+                                    max(0.0, min(1.0, lx0 / w)),
+                                    max(0.0, min(1.0, ly0 / h)),
+                                    max(0.0, min(1.0, lx1 / w)),
+                                    max(0.0, min(1.0, ly1 / h)),
+                                ),
+                            )
+                        )
+                if page_toc_lines:
+                    raw_toc_lines_by_page[page_idx + 1] = page_toc_lines
 
             text_blocks: list[dict] = []
             chunks = (part for raw in page_dict.get("blocks", [])
@@ -705,16 +745,42 @@ def extract_pdf_book(
             toc_nodes = []
             raw_toc = []
         if not toc_nodes:
-            toc_nodes, structured_cnt = _build_heuristic_toc(pages, block_levels)
-            toc_source = "heuristic" if toc_nodes else "pdf_outline"
-            # 对无文字层纯扫描 PDF 不生成人工 `第 1 节 (p.1–15)` 合成切分，保持空目录由后续真实章节驱动
-            if not any(p.text.strip() for p in pages) and structured_cnt == 0:
-                toc_nodes = []
+            printed_toc_doc, _, printed_verified = build_printed_toc_from_pages(
+                raw_toc_lines_by_page,
+                page_count,
+                doc_slot="primary",
+                detect_heading_level_fn=_detect_heading_level,
+                build_toc_tree_fn=_build_toc_tree,
+                scan_limit=25,
+                require_verified_offset=True,
+            )
+            if printed_verified and len(flatten_toc(printed_toc_doc.nodes)) >= 2:
+                toc_nodes = printed_toc_doc.nodes
+                toc_source = "printed_toc"
+            else:
+                toc_nodes, structured_cnt = _build_heuristic_toc(pages, block_levels)
+                toc_source = "heuristic" if toc_nodes else "pdf_outline"
+                # 对无文字层纯扫描 PDF 不生成人工 `第 1 节 (p.1–15)` 合成切分，保持空目录由后续真实章节驱动
+                if not any(p.text.strip() for p in pages) and structured_cnt == 0:
+                    toc_nodes = []
         elif len(raw_toc) <= 2 and page_count >= 15:
-            heuristic_nodes, structured_cnt = _build_heuristic_toc(pages, block_levels)
-            if structured_cnt >= 3:
-                toc_nodes = heuristic_nodes
-                toc_source = "heuristic"
+            printed_toc_doc, _, printed_verified = build_printed_toc_from_pages(
+                raw_toc_lines_by_page,
+                page_count,
+                doc_slot="primary",
+                detect_heading_level_fn=_detect_heading_level,
+                build_toc_tree_fn=_build_toc_tree,
+                scan_limit=25,
+                require_verified_offset=True,
+            )
+            if printed_verified and len(flatten_toc(printed_toc_doc.nodes)) >= 2:
+                toc_nodes = printed_toc_doc.nodes
+                toc_source = "printed_toc"
+            else:
+                heuristic_nodes, structured_cnt = _build_heuristic_toc(pages, block_levels)
+                if structured_cnt >= 3:
+                    toc_nodes = heuristic_nodes
+                    toc_source = "heuristic"
 
         assign_chapter_ids(pages, toc_nodes)
         empty_pages = [p.page_num for p in pages if not p.text.strip()]

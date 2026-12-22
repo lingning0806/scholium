@@ -43,9 +43,14 @@
 - [ ] **扫描件 OCR 后重排与目录重建加固**
   - [x] 修复 `ocr_toc.py` 中 `_ROMAN_NUM_RE` 全角字符 Bug，支持前言罗马数字 + 正文阿拉伯数字双段页码偏移估计。
   - [x] 补强 `reflow.py` 页眉 / 页脚装饰性页码过滤（`- 12 -` / `— 12 —` / `· 12 ·` / `第 12 页` / `p. 12`），保留正文区引用不受影响。
+  - [x] **A1 印刷目录重建**：抽离零循环依赖共享模块 `ingest/printed_toc.py`（自适应缩进聚类、水平非重叠守卫、双段众数偏移票选、无标题目录防误报）；无书签 PDF 优先解析印刷目录（`toc_source="printed_toc"`）；加固启发式目录过滤对照表/年份书目/交叉引用噪声；`rebuild_ocr_toc` 同步更新 `pages.json` 的 `chapter_node_id`；`TocSidebar.tsx` 为 `heuristic` / `ocr_headings` 目录增加显式扫描前部目录页重建入口。
+  - [x] **A2 考订版重排加固**：新增 `ingest/page_geometry.py` 轻量只读水平线检测（矢量 `get_drawings()` + 72 DPI 灰度投影与上下留白守卫）；补强宽幅粘连边码块救援、右侧带点原稿页码豁免、装订边单字噪点清除、`y∈[0.860,0.905)` 严格底栏页脚过滤、连续缩进长脚注保整及校勘记行号重排。
+  - [x] **A3 多列学术对照表保护**：在分栏与标题启发式之前识别多列对照表/缩略语表，复用 `ReflowBlock.table_rows`（清零表内伪 `heading`/`quote`），`ReflowPane.tsx` 支持无表头续页表格渲染。
+  - [x] **A4 双层扫描件统一有效来源**：`PageOcr` 增加向后兼容 `override_native`；以 `ocr_book.is_ocr_active_for_page` / `active_ocr_revisions` 统一重排、段落、搜索、QA 与 `content_refresh.py` 的 revision 口径；单页与批量 OCR（`override_text_layer`）支持双层扫描 PDF 显式指定页范围重扫。
+  - [x] **重排远跳 P0 与标题层次 P2 收口（`v0.1.0-alpha.6`）**：以 DOM 元素锚点重构 `ReflowPane` 补页/跳页滚动定位（消除跨远页落到窗口末尾、短页偏移与手动滚动拉回），并分离总标题与独立编号小节标题、保留标题末尾上标脚注联动。
   - [ ] 使用 2–3 本 400–600 页真实复杂扫描专著完成人工全量长测（多栏、密脚注、中/英/德混排）。
-  - [ ] 扫描 PDF 边界补齐评估：带劣质旧隐藏 OCR 层的双层扫描 PDF、页级定向 OCR（局部缺文本层）、双页拼扫（2-up）拆页。
-  - [ ] 可选异步版面 Sidecar 接入（`{pack}/ocr/layout/{page}.json` + `layout.v1` 旁路 Schema，仅用户显式按页/范围触发，绝不改动 `pages.json`）。
+  - [ ] 双页拼扫（2-up）拆页与古希腊多调字符（如 Tesseract `deu+grc`）对照评估。
+  - [ ] 可选异步版面 Sidecar 接入（`{pack}/ocr/layout/{page}.json` + `layout.v1` 旁路 Schema，仅用户显式按页/范围触发，首版仅作派生预览、绝不改动 `pages.json` 或自动覆盖锚点）。
 - [ ] **重排、注记与语境问答加固**
   - 巩固「注释 → 返回正文」跨页定位兼容，补充无内置 PDF 链接的常见注号形态识别与轻提示。
   - 前端内联注记与选区离线几何回归加固（中文 IME `isComposing` 防误关 `Escape`、焦点切换像素稳定、跨页选区 offset 脱离 DOM 存活）。
@@ -88,9 +93,11 @@
 | 参考仓库 | 协议 | 可借鉴设计 / 实测结论 | 边界与避坑红线 |
 | --- | --- | --- | --- |
 | `dracohu2025-cloud/infinite-reader` | Apache-2.0 | 离线无后端 Chromium 几何回归（IME `isComposing` 防误关、跨页选区 offset 存活）；DeepSeek 流式/末轮防工具协议泄露；问答前 flush 笔记并优先注入文字笔记；EPUB「只增排版元数据、绝不改原始 offset」零漂移约束。 | 仅吸收工程约束与测试思路，不引入重型花哨视觉功能。 |
-| `opendatalab/MinerU`（v4.4.6） | — | `MiddleJson` Schema 2.0 统一块级中间结构（`[0,1]` 归一化 bbox、`continues_prev`、页眉页脚 `render_hidden` 与边界豁免标签）。 | 依赖 `torch` / `transformers` / `llama-cpp` 过重且断词正则仅覆盖 ASCII，**绝不内嵌星注主环境**；德文断词坚持走星注原生 L1。 |
-| `datalab-to/marker`（v2.2.1） | 代码开源（权重需留意各自许可） | 已移除 `torch`，`--mode fast` 基于 `indra-ocr` ONNX；Apple Silicon 实测热启动 `<0.85s/页`、峰值 RSS `<900 MB`，适合双栏与复杂版式旁路识别。 | 后续仅以**独立隔离 venv 外部异步 Sidecar CLI** 按需挂载（绝不装入星注主 venv）；实测 v2.2.1 `--strip_existing_ocr` 存在上游 `get_pos` 崩溃 Bug，**严禁依赖该参数**。 |
-| `PDFMathTranslate` / `PDFMathTranslate-next` / `BabelDOC` | **AGPL-3.0** | 了解「解析 → 翻译（跳过公式/标号）→ 原位回填」管线与防溢出思路。 | **许可证强传染红线**：严禁拷贝源码或内嵌库；且 `BabelDOC` 拒扫高占比扫描件、白框回填破坏纸面纹理，星注坚持原生无损「原图叠译」半透明对照层。 |
+| `opendatalab/MinerU`（v4.4.6） | 自定义许可（含额外商业与署名条件） | 借鉴中间结构归一化坐标、`continues_prev` 与版面分类思路。 | Darwin ARM64 安装路径额外拉取 `mineru[torch]` 且依赖 `mineru-llama-cpp`（其他平台存在 ONNX 路径），**绝不内嵌星注主环境**；德文断词坚持走星注原生 L1。 |
+| `datalab-to/marker`（v2.2.1） | 代码 Apache-2.0（模型权重另计） | `pyproject.toml` 未直接声明 `torch`，`--mode fast` 使用进程内 `indra-ocr` ONNX；3 页纯图热跑约 `0.77s/页`、峰值约 `1.0 GB`；复杂四列对照表识别强。 | 仅以**独立隔离 venv 外部异步 Sidecar** 作派生预览；实测 `p.45` 考订边码正文被误判为大表、`p.113` 存在 `IV→1V` 与 `Men` 跨格错位（文献定位需人工核验）；实测 `--strip_existing_ocr` 存在上游 `get_pos` 崩溃 Bug，**严禁依赖该参数**。 |
+| `PDFMathTranslate` / `PDFMathTranslate-next` / `BabelDOC` | **AGPL-3.0** | 了解「解析 → 翻译（跳过公式/标号）→ 原位回填」管线与防溢出思路。 | **许可证强传染红线**：严禁拷贝源码或内嵌库；`BabelDOC` 对重扫描件存在条件性拒绝或 OCR 绕行且白框回填破坏纸面纹理，星注坚持原生无损「原图叠译」半透明对照层。 |
+
+> **待核验许可项**：`backend/pyproject.toml` 当前已依赖 `PyMuPDF`（官方提供 AGPL-3.0 与商业双许可），公开发行前须单独复核商业授权与发行合规状态。
 
 ---
 

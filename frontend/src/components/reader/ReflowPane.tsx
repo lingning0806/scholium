@@ -512,6 +512,75 @@ function renderMarkedText(
 
 const CJK_RE = /[\u4e00-\u9fff]/;
 
+interface ViewportAnchor {
+  pageNum: number;
+  blockId?: string;
+  relTop: number;
+}
+
+function computeVisiblePage(container: HTMLElement): number | null {
+  const cRect = container.getBoundingClientRect();
+  const sections = container.querySelectorAll<HTMLElement>("[data-reflow-page]");
+  if (!sections.length) return null;
+  let bestPage: number | null = null;
+  let bestPx = -1;
+  let bestDist = Infinity;
+  for (const sec of sections) {
+    const pg = Number(sec.dataset.reflowPage);
+    if (!pg) continue;
+    const r = sec.getBoundingClientRect();
+    const vis = Math.max(0, Math.min(r.bottom, cRect.bottom) - Math.max(r.top, cRect.top));
+    const dist = Math.abs(r.top - (cRect.top + 32));
+    if (vis > bestPx + 4 || (Math.abs(vis - bestPx) <= 4 && dist < bestDist)) {
+      bestPx = vis;
+      bestDist = dist;
+      bestPage = pg;
+    }
+  }
+  return bestPage;
+}
+
+function captureViewportAnchor(container: HTMLElement): ViewportAnchor | null {
+  const cRect = container.getBoundingClientRect();
+  const pageNum = computeVisiblePage(container);
+  if (!pageNum) return null;
+  const sec = container.querySelector<HTMLElement>(`[data-reflow-page="${pageNum}"]`);
+  if (!sec) return null;
+  const sRect = sec.getBoundingClientRect();
+  if (sRect.top - cRect.top >= -24) {
+    return { pageNum, relTop: sRect.top - cRect.top };
+  }
+  const blocks = sec.querySelectorAll<HTMLElement>("[data-block-id]");
+  for (const blk of blocks) {
+    const bRect = blk.getBoundingClientRect();
+    if (bRect.bottom > cRect.top + 4 && blk.dataset.blockId) {
+      return { pageNum, blockId: blk.dataset.blockId, relTop: bRect.top - cRect.top };
+    }
+  }
+  return { pageNum, relTop: sRect.top - cRect.top };
+}
+
+function getFirstDomPageNum(container: HTMLElement): number | null {
+  const first = container.querySelector<HTMLElement>("[data-reflow-page]");
+  if (!first) return null;
+  const pg = Number(first.dataset.reflowPage);
+  return pg > 0 ? pg : null;
+}
+
+function canHorizontallyScrollOnly(target: EventTarget | null, stopAt: HTMLElement): boolean {
+  let node = target instanceof Element ? target : null;
+  while (node && node !== stopAt) {
+    if (node instanceof HTMLElement && node.scrollWidth > node.clientWidth + 1) {
+      const style = getComputedStyle(node);
+      if (style.overflowX === "auto" || style.overflowX === "scroll") {
+        return true;
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 export function ReflowPane({
   study,
   bookId,
@@ -581,10 +650,13 @@ export function ReflowPane({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cacheRef = useRef<Map<number, ReflowPage>>(new Map());
-  const visibleRef = useRef<Record<number, number>>({});
   const suppressObserverUntil = useRef<number>(0);
-  const prependAnchorRef = useRef<{ prevHeight: number } | null>(null);
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const viewportAnchorRef = useRef<ViewportAnchor | null>(null);
   const parallelScrollAnchorRef = useRef<{ segmentId: string; prevTop: number } | null>(null);
+  const scrollSyncRafRef = useRef<number | null>(null);
+  const userScrolledNonceRef = useRef<number>(0);
+  const activeJumpRef = useRef<typeof pendingJump>(null);
 
   const initialCenter = paneState.currentPage || 1;
   const [windowRange, setWindowRange] = useState<[number, number]>(() => [
@@ -669,12 +741,45 @@ export function ReflowPane({
 
   const handledJumpRef = useRef<number>(0);
   const mountedAnchorRef = useRef(false);
+  const priorityJumpRef = useRef<{ page: number; needNext: boolean } | null>(null);
+  const pendingShortJumpRef = useRef<{ nonce: number; pageNum: number; desiredTop: number } | null>(null);
+  activeJumpRef.current = activeJump;
+
+  const applyProgrammaticScroll = useCallback((el: HTMLElement, deltaY: number, suppressMs: number) => {
+    programmaticScrollUntilRef.current = performance.now() + 120;
+    suppressObserverUntil.current = Math.max(suppressObserverUntil.current, Date.now() + suppressMs);
+    el.scrollTop += deltaY;
+  }, []);
+
+  const syncVisiblePageNow = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const best = computeVisiblePage(el);
+    if (!best) return;
+    const cur = useReaderStore.getState().panes[slot]?.currentPage || 1;
+    if (best !== cur) setCurrentPage(slot, best);
+  }, [slot, setCurrentPage]);
+
+  const markUserScrollIntent = useCallback(() => {
+    suppressObserverUntil.current = 0;
+    pendingShortJumpRef.current = null;
+    const jump = activeJumpRef.current;
+    if (jump && handledJumpRef.current !== jump.nonce) {
+      userScrolledNonceRef.current = jump.nonce;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (scrollSyncRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollSyncRafRef.current);
+      scrollSyncRafRef.current = null;
+    }
+  }, []);
 
   // Reset cache cleanly on book or edition switch.
   useEffect(() => {
     clearHoverTimers();
     cacheRef.current = new Map();
-    visibleRef.current = {};
     setPages([]);
     setParallelStateData({ key: "", map: {}, error: null, covered: null, total: null });
     setPopover(null);
@@ -683,10 +788,13 @@ export function ReflowPane({
     setNotePopover(null);
     setTermPopover(null);
     setLoadError(null);
-    prependAnchorRef.current = null;
+    viewportAnchorRef.current = null;
     parallelScrollAnchorRef.current = null;
     mountedAnchorRef.current = false;
     handledJumpRef.current = 0;
+    userScrolledNonceRef.current = 0;
+    priorityJumpRef.current = null;
+    pendingShortJumpRef.current = null;
     const cur = useReaderStore.getState().panes[slot]?.currentPage || 1;
     const start = Math.max(1, cur - 2);
     const end = Math.min(pageCount, cur + 8);
@@ -721,6 +829,21 @@ export function ReflowPane({
       for (const n of cacheRef.current.keys()) {
         if (n < clampedStart || n > clampedEnd) cacheRef.current.delete(n);
       }
+      // Element-level viewport anchoring: only capture when genuinely prepending pages above the current view
+      // and no jump is still awaiting initial positioning. Appending pages below never shifts the anchor.
+      const curJump = activeJumpRef.current;
+      const hasUnhandledJump = Boolean(
+        curJump &&
+        handledJumpRef.current !== curJump.nonce &&
+        userScrolledNonceRef.current !== curJump.nonce
+      );
+      const container = containerRef.current;
+      if (!hasUnhandledJump && container && list.length > 0) {
+        const firstDomPage = getFirstDomPageNum(container);
+        if (firstDomPage !== null && list[0].page_num < firstDomPage) {
+          viewportAnchorRef.current = captureViewportAnchor(container);
+        }
+      }
       setPages(list);
     };
 
@@ -739,10 +862,39 @@ export function ReflowPane({
     setLoadError(null);
 
     const fetchBatches = async () => {
-      for (let i = 0; i < missing.length;) {
-        const cur = missing[i++];
+      const prio = priorityJumpRef.current;
+      priorityJumpRef.current = null;
+      const fetchedSet = new Set<number>();
+
+      if (prio && prio.page >= clampedStart && prio.page <= clampedEnd && missing.length > 2) {
+        const prioEnd = prio.needNext ? Math.min(pageCount, prio.page + 1) : prio.page;
+        if (missing.includes(prio.page)) {
+          const prioFetched = await api.getReflowPages(
+            bookId,
+            prio.page,
+            prioEnd,
+            slot,
+            controller.signal,
+            editionId !== "primary" ? editionId : undefined
+          );
+          if (controller.signal.aborted) return;
+          for (const pg of prioFetched) {
+            cacheRef.current.set(pg.page_num, pg);
+            fetchedSet.add(pg.page_num);
+          }
+          if (!controller.signal.aborted) {
+            materialize();
+            setLoading(false);
+          }
+        }
+      }
+
+      const remaining = fetchedSet.size ? missing.filter((p) => !fetchedSet.has(p)) : missing;
+      if (!remaining.length) return;
+      for (let i = 0; i < remaining.length;) {
+        const cur = remaining[i++];
         let batchEnd = cur;
-        while (missing[i] === batchEnd + 1 && batchEnd - cur < 29) batchEnd = missing[i++];
+        while (remaining[i] === batchEnd + 1 && batchEnd - cur < 29) batchEnd = remaining[i++];
         const fetched = await api.getReflowPages(
           bookId,
           cur,
@@ -764,7 +916,7 @@ export function ReflowPane({
     void fetchBatches()
       .catch((err) => {
         if (!controller.signal.aborted) {
-          prependAnchorRef.current = null;
+          viewportAnchorRef.current = null;
           setLoadError(err instanceof Error ? err.message : "重排内容加载失败");
         }
       })
@@ -847,17 +999,105 @@ export function ReflowPane({
     parallelLoading ||
     (Boolean(canCompare && compareEditionId && pages.length) && parallelStateData.key !== currentPairKey);
 
-  // Keep scroll steady when prepending earlier pages or toggling parallel cards.
+  // Unified pre-paint positioning: jumps, element-level prepend anchoring, initial mount, and parallel toggle.
   useLayoutEffect(() => {
-    const anchor = prependAnchorRef.current;
     const el = containerRef.current;
-    if (anchor && el) {
-      const diff = el.scrollHeight - anchor.prevHeight;
-      if (diff > 0) {
-        el.scrollTop += diff;
+
+    if (activeJump && handledJumpRef.current !== activeJump.nonce) {
+      if (userScrolledNonceRef.current === activeJump.nonce) {
+        handledJumpRef.current = activeJump.nonce;
+        viewportAnchorRef.current = null;
+        pendingShortJumpRef.current = null;
+      } else {
+        const target = Math.max(1, Math.min(pageCount, activeJump.pageNum));
+        const [wStart, wEnd] = windowRange;
+        if (
+          target < wStart ||
+          target > wEnd ||
+          (activeJump.citation?.segments && target === wEnd && wEnd < pageCount)
+        ) {
+          viewportAnchorRef.current = null;
+          pendingShortJumpRef.current = null;
+          suppressObserverUntil.current = Date.now() + 600;
+          priorityJumpRef.current = {
+            page: target,
+            needNext: Boolean(activeJump.citation?.segments),
+          };
+          setWindowRange([Math.max(1, target - 2), Math.min(pageCount, target + 8)]);
+          return;
+        }
+        if (el) {
+          const section = el.querySelector<HTMLElement>(`[data-reflow-page="${target}"]`);
+          const needNextReady =
+            !activeJump.citation?.segments ||
+            target >= pageCount ||
+            Boolean(el.querySelector(`[data-reflow-page="${target + 1}"]`));
+          if (section && needNextReady) {
+            viewportAnchorRef.current = null;
+            handledJumpRef.current = activeJump.nonce;
+            mountedAnchorRef.current = true;
+            const mark = section.querySelector<HTMLElement>('[data-reflow-citation="true"]');
+            const anchorEl = mark ?? section;
+            const cRect = el.getBoundingClientRect();
+            const aRect = anchorEl.getBoundingClientRect();
+            const desiredTop = mark ? el.clientHeight * 0.35 : 12;
+            const delta = aRect.top - cRect.top - desiredTop;
+            applyProgrammaticScroll(el, delta, 450);
+            const actualRelTop = anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top;
+            if (Math.abs(actualRelTop - desiredTop) > 8 && !mark) {
+              pendingShortJumpRef.current = { nonce: activeJump.nonce, pageNum: target, desiredTop };
+            } else {
+              pendingShortJumpRef.current = null;
+            }
+            const cur = useReaderStore.getState().panes[slot]?.currentPage || 1;
+            if (cur !== target) setCurrentPage(slot, target);
+          }
+        }
       }
-      prependAnchorRef.current = null;
+    } else if (
+      pendingShortJumpRef.current &&
+      activeJump &&
+      pendingShortJumpRef.current.nonce === activeJump.nonce &&
+      userScrolledNonceRef.current !== activeJump.nonce &&
+      el
+    ) {
+      const sj = pendingShortJumpRef.current;
+      const section = el.querySelector<HTMLElement>(`[data-reflow-page="${sj.pageNum}"]`);
+      if (section) {
+        const delta = (section.getBoundingClientRect().top - el.getBoundingClientRect().top) - sj.desiredTop;
+        if (Math.abs(delta) > 1) {
+          applyProgrammaticScroll(el, delta, 450);
+        }
+        const actualRelTop = section.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        if (Math.abs(actualRelTop - sj.desiredTop) <= 8 || pages.length >= windowRange[1] - windowRange[0] + 1) {
+          pendingShortJumpRef.current = null;
+        }
+        const cur = useReaderStore.getState().panes[slot]?.currentPage || 1;
+        if (cur !== sj.pageNum) setCurrentPage(slot, sj.pageNum);
+      }
+      viewportAnchorRef.current = null;
+    } else if (viewportAnchorRef.current && el) {
+      const anchor = viewportAnchorRef.current;
+      const targetEl = anchor.blockId
+        ? el.querySelector<HTMLElement>(`[data-reflow-page="${anchor.pageNum}"] [data-block-id="${anchor.blockId}"]`) ??
+          el.querySelector<HTMLElement>(`[data-reflow-page="${anchor.pageNum}"]`)
+        : el.querySelector<HTMLElement>(`[data-reflow-page="${anchor.pageNum}"]`);
+      if (targetEl) {
+        const delta = (targetEl.getBoundingClientRect().top - el.getBoundingClientRect().top) - anchor.relTop;
+        if (Math.abs(delta) > 0.5) {
+          applyProgrammaticScroll(el, delta, 250);
+        }
+      }
+      viewportAnchorRef.current = null;
+    } else if (!mountedAnchorRef.current && pages.length && !activeJump && el) {
+      const target = el.querySelector<HTMLElement>(`[data-reflow-page="${initialCenter}"]`);
+      if (target) {
+        mountedAnchorRef.current = true;
+        const delta = target.getBoundingClientRect().top - el.getBoundingClientRect().top - 12;
+        applyProgrammaticScroll(el, delta, 400);
+      }
     }
+
     const segAnchor = parallelScrollAnchorRef.current;
     if (segAnchor && el) {
       const targetEl = el.querySelector<HTMLElement>(
@@ -866,94 +1106,28 @@ export function ReflowPane({
       if (targetEl) {
         const diff = targetEl.getBoundingClientRect().top - segAnchor.prevTop;
         if (Math.abs(diff) > 1) {
-          suppressObserverUntil.current = Date.now() + 250;
-          el.scrollTop += diff;
+          applyProgrammaticScroll(el, diff, 250);
         }
       }
       parallelScrollAnchorRef.current = null;
     }
-  }, [pages, parallelStates, interleavedMode, parallelStateData]);
+  }, [activeJump, pages, windowRange, pageCount, initialCenter, parallelStates, interleavedMode, parallelStateData, slot, setCurrentPage, applyProgrammaticScroll]);
 
-  // Handle jumps from TOC, page box, search, or prelude citations.
-  useEffect(() => {
-    if (!activeJump || handledJumpRef.current === activeJump.nonce) return;
-    const target = Math.max(1, Math.min(pageCount, activeJump.pageNum));
-    const [wStart, wEnd] = windowRange;
-    if (target < wStart || target > wEnd ||
-        (activeJump.citation?.segments && target === wEnd && wEnd < pageCount)) {
-      prependAnchorRef.current = null;
-      suppressObserverUntil.current = Date.now() + 600;
-      setWindowRange([Math.max(1, target - 2), Math.min(pageCount, target + 8)]);
-      return;
-    }
-
-    const container = containerRef.current;
-    if (!container) return;
-    const section = container.querySelector<HTMLElement>(`[data-reflow-page="${target}"]`);
-    if (!section) return;
-    if (activeJump.citation?.segments && target < pageCount &&
-        !container.querySelector(`[data-reflow-page="${target + 1}"]`)) return;
-
-    handledJumpRef.current = activeJump.nonce;
-    mountedAnchorRef.current = true;
-    suppressObserverUntil.current = Date.now() + 500;
-    const mark = section.querySelector<HTMLElement>('[data-reflow-citation="true"]');
-    const anchorEl = mark ?? section;
-    const cRect = container.getBoundingClientRect();
-    const aRect = anchorEl.getBoundingClientRect();
-    const delta = mark
-      ? aRect.top - cRect.top - container.clientHeight * 0.35
-      : aRect.top - cRect.top - 12;
-    container.scrollBy({ top: delta, behavior: "instant" });
-  }, [activeJump, pages, windowRange, pageCount]);
-
-  // Scroll to currentPage on initial switch into reflow mode.
-  useEffect(() => {
-    if (mountedAnchorRef.current || !pages.length || activeJump) return;
-    const container = containerRef.current;
-    const target = container?.querySelector<HTMLElement>(
-      `[data-reflow-page="${initialCenter}"]`
-    );
-    if (!container || !target) return;
-    mountedAnchorRef.current = true;
-    suppressObserverUntil.current = Date.now() + 400;
-    const cRect = container.getBoundingClientRect();
-    const tRect = target.getBoundingClientRect();
-    container.scrollBy({ top: tRect.top - cRect.top - 12, behavior: "instant" });
-  }, [pages, initialCenter, activeJump]);
-
-  // Track visible page ratios to keep TOC, page box, and progress synced.
+  // Track visible page by maximum visible pixel height to keep TOC, page box, and progress synced.
   useEffect(() => {
     const container = containerRef.current;
     if (!container || !pages.length) return;
-    visibleRef.current = {};
     const obs = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const pg = Number((entry.target as HTMLElement).dataset.reflowPage);
-          if (!pg) continue;
-          if (entry.isIntersecting) {
-            visibleRef.current[pg] = entry.intersectionRatio;
-          } else {
-            delete visibleRef.current[pg];
-          }
-        }
+      () => {
         if (Date.now() < suppressObserverUntil.current) return;
-        const cur = useReaderStore.getState().panes[slot]?.currentPage || 1;
-        let best = cur;
-        for (const [k, ratio] of Object.entries(visibleRef.current)) {
-          if (ratio > (visibleRef.current[best] ?? 0)) {
-            best = Number(k);
-          }
-        }
-        if (best !== cur) setCurrentPage(slot, best);
+        syncVisiblePageNow();
       },
       { root: container, threshold: [0, 0.15, 0.4, 0.7] }
     );
     const sections = container.querySelectorAll<HTMLElement>("[data-reflow-page]");
     sections.forEach((sec) => obs.observe(sec));
     return () => obs.disconnect();
-  }, [pages, slot, setCurrentPage]);
+  }, [pages, syncVisiblePageNow]);
 
   const highlightsByPage = useMemo(() => {
     const map: Record<number, HighlightItem[]> = {};
@@ -1157,9 +1331,6 @@ export function ReflowPane({
 
   const loadEarlier = useCallback(() => {
     if (windowRange[0] <= 1 || loading) return;
-    if (containerRef.current) {
-      prependAnchorRef.current = { prevHeight: containerRef.current.scrollHeight };
-    }
     setWindowRange(([s, e]) => [Math.max(1, s - 10), e]);
   }, [windowRange, loading]);
 
@@ -1418,6 +1589,14 @@ export function ReflowPane({
 
       <div
         ref={containerRef}
+        onWheel={(e) => {
+          if (Math.abs(e.deltaY) >= Math.abs(e.deltaX) && Math.abs(e.deltaY) > 0) {
+            if (!canHorizontallyScrollOnly(e.target, e.currentTarget) || Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              markUserScrollIntent();
+            }
+          }
+        }}
+        onTouchMove={() => markUserScrollIntent()}
         onScroll={(e) => {
           if (e.target !== e.currentTarget) return;
           if (popover) setPopover(null);
@@ -1425,6 +1604,15 @@ export function ReflowPane({
           if (termPopover) setTermPopover(null);
           if (highlightToast) setHighlightToast(null);
           if (inlineNote?.mode === "inspect" && !inlineNoteDirty) setInlineNote(null);
+          if (performance.now() > programmaticScrollUntilRef.current) {
+            markUserScrollIntent();
+            if (scrollSyncRafRef.current === null) {
+              scrollSyncRafRef.current = window.requestAnimationFrame(() => {
+                scrollSyncRafRef.current = null;
+                syncVisiblePageNow();
+              });
+            }
+          }
         }}
         onMouseUp={handleMouseUp}
         className="reflow-desk relative min-h-0 flex-1 overflow-auto"
@@ -1609,10 +1797,18 @@ export function ReflowPane({
                     );
                   } else if (blk.kind === "table" && blk.table_rows?.length) {
                     const [headRow, ...bodyRows] = blk.table_rows;
+                    const nonEmptyHead = (headRow ?? []).filter(c => c.trim().length > 0);
+                    const dataLikeHeadCount = nonEmptyHead.filter(c =>
+                      /^(?:\d{1,4}(?:[,.\s–—-]|$)|(?:IX|IV|V|VI|VII|VIII|X|Tim|Men|Grg|Phd|Phlb)\s+\d)/i.test(c.trim())
+                    ).length;
+                    const hasHeaderRow =
+                      bodyRows.length > 0 &&
+                      nonEmptyHead.length > 0 &&
+                      dataLikeHeadCount / nonEmptyHead.length <= 0.5;
                     renderedEl = (
                       <div key={blk.block_id} {...commonProps} className="reflow-table-wrap">
                         <table className="reflow-table">
-                          {bodyRows.length > 0 && headRow ? (
+                          {hasHeaderRow && headRow ? (
                             <thead>
                               <tr>
                                 {headRow.map((cell, ci) => (
@@ -1622,7 +1818,7 @@ export function ReflowPane({
                             </thead>
                           ) : null}
                           <tbody>
-                            {(bodyRows.length > 0 ? bodyRows : blk.table_rows).map((row, ri) => (
+                            {(hasHeaderRow ? bodyRows : blk.table_rows).map((row, ri) => (
                               <tr key={ri}>
                                 {row.map((cell, ci) => (
                                   <td key={ci}>{cell}</td>

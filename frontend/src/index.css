@@ -548,17 +548,23 @@ button:focus-visible, summary:focus-visible {
 
 .reflow-table {
   width: 100%;
+  table-layout: auto;
   border-collapse: collapse;
   font-size: 0.88em;
   line-height: 1.55;
+  font-variant-numeric: tabular-nums;
 }
 
 .reflow-table th,
 .reflow-table td {
-  padding: 0.45em 0.7em;
+  padding: 0.42em 0.65em;
   border: 1px solid var(--border-hairline);
   text-align: left;
   vertical-align: top;
+  overflow-wrap: normal;
+  word-break: normal;
+  hyphens: none;
+  min-width: 4.5em;
 }
 
 .reflow-table th {
@@ -682,6 +688,11 @@ button:focus-visible, summary:focus-visible {
 .reflow-noteref:hover,
 .reflow-noteref[aria-expanded="true"] {
   background: var(--accent-vermilion-soft);
+}
+
+.reflow-noteref sup {
+  font-size: 1em;
+  vertical-align: baseline;
 }
 
 .reflow-noteback {

@@ -69,6 +69,7 @@ class PageOcr(BaseModel):
     created_at: str
     lines: list[OcrLine] = Field(min_length=1)
     corrected: bool = False
+    override_native: bool = False
     parent_revision: str | None = None
     refinement: OcrRefinement | None = None
 

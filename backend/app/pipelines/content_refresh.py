@@ -13,6 +13,7 @@ from app.pipelines.alignment_engine import (
     realign_local_window,
 )
 from app.pipelines.citation_index import CitationIndex
+from app.pipelines.ocr_book import is_ocr_active_for_page
 from app.pipelines.page_ocr import cached_page_numbers, read_cached
 from app.schemas.alignment import AlignmentFile
 from app.schemas.bookpack import BookManifest, DocSlotInfo, TocDocument
@@ -34,10 +35,19 @@ def ocr_revisions_for_doc(
     if doc_info.reflow_overlay is not None and not doc_info.reflow_overlay.page_mapped:
         return {}
     ocr_root = store.ocr_root(book_id, edition_id)
+    try:
+        pages_doc = store.get_pages(book_id, slot=edition_id)
+    except (FileNotFoundError, ValueError):
+        pages_doc = None
     revs: dict[int, str] = {}
     for pnum in cached_page_numbers(ocr_root, doc_info.sha256, doc_info.page_count):
         rec = read_cached(ocr_root, doc_info.sha256, pnum)
-        if rec is not None:
+        has_native = (
+            bool(pages_doc.pages[pnum - 1].blocks)
+            if pages_doc is not None and 1 <= pnum <= len(pages_doc.pages)
+            else True
+        )
+        if rec is not None and is_ocr_active_for_page(doc_info, pnum, rec, has_native_blocks=has_native):
             revs[pnum] = rec.revision
     return revs
 

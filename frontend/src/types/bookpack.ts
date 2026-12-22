@@ -31,6 +31,7 @@ export interface DocSlotInfo {
   avg_chars_per_page: number;
   toc_source:
     | "pdf_outline"
+    | "printed_toc"
     | "heuristic"
     | "markdown_headings"
     | "epub_toc"
