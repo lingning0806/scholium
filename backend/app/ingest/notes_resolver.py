@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import re
 
+from app.ingest.reflow import join_hyphenated_text
 from app.schemas.bookpack import (
     InlineNoteItem,
     PagesDocument,
@@ -37,18 +38,21 @@ _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]$")
 _CJK_LEAD_RE = re.compile(r"^[\u4e00-\u9fff]")
 
 
+# Symbol/letter footnote definitions (page-bottom footnotes only, e.g. "* note", "† note", "a) note").
+_SYMBOL_LETTER_DEF_RE = re.compile(
+    r"^\s*(?:([*\u2020\u2021]{1,2})|([a-z])\s*[.)])\s+(.+)$",
+    re.DOTALL,
+)
+
+# Superscript inline marker candidate whitelist: 1..300, *, †, ‡, or single lowercase letter.
+_SUP_NUM_RE = re.compile(r"^\d{1,3}$")
+_SUP_SYM_RE = re.compile(r"^[*\u2020\u2021]{1,2}$")
+_SUP_LETTER_RE = re.compile(r"^[a-z]$")
+
+
 def _join_note_text(prev: str, nxt: str) -> str:
-    left = prev.rstrip()
-    right = nxt.lstrip()
-    if not left:
-        return right
-    if not right:
-        return left
-    if left.endswith("-") and right[:1].isascii() and right[:1].isalpha():
-        return left[:-1] + right
-    if _CJK_CHAR_RE.search(left) and _CJK_LEAD_RE.search(right):
-        return left + right
-    return left + " " + right
+    merged, _, _ = join_hyphenated_text(prev, nxt)
+    return merged
 
 
 def _extract_inline_markers(blocks: list[ReflowBlock]) -> list[tuple[str, str]]:
@@ -76,10 +80,42 @@ def _extract_inline_markers(blocks: list[ReflowBlock]) -> list[tuple[str, str]]:
     return refs
 
 
+def _extract_sup_markers(blocks: list[ReflowBlock]) -> list[tuple[str, str, str, int, int]]:
+    """Extract superscript footnote marker candidates with exact code-point spans."""
+    out: list[tuple[str, str, str, int, int]] = []
+    for blk in blocks:
+        if blk.kind == "footnote" or not blk.inline_styles:
+            continue
+        for sp in blk.inline_styles:
+            if sp.style != "sup":
+                continue
+            s = max(0, sp.start)
+            e = min(len(blk.text), sp.end)
+            if e <= s:
+                continue
+            seg = blk.text[s:e]
+            raw = seg.strip()
+            if not raw:
+                continue
+            lead_ws = len(seg) - len(seg.lstrip())
+            trail_ws = len(seg) - len(seg.rstrip())
+            cs = s + lead_ws
+            ce = e - trail_ws
+            if _SUP_NUM_RE.fullmatch(raw):
+                val = int(raw)
+                if 1 <= val <= 300:
+                    out.append((str(val), raw, blk.block_id, cs, ce))
+            elif _SUP_SYM_RE.fullmatch(raw) or _SUP_LETTER_RE.fullmatch(raw):
+                out.append((raw, raw, blk.block_id, cs, ce))
+    return out
+
+
 def _parse_note_entries(
     segments: list[tuple[int, str]],
+    *,
+    allow_symbol_letter: bool = False,
 ) -> dict[str, tuple[str, int]]:
-    """Parse sequential numbered entries from (page_num, block_text) tuples."""
+    """Parse sequential numbered (and optionally symbol/letter) entries from (page_num, block_text) tuples."""
     entries: dict[str, tuple[str, int]] = {}
     current_label: str | None = None
     current_page = 1
@@ -123,6 +159,17 @@ def _parse_note_entries(
                     current_text = body
                     last_num = num
                     continue
+            if allow_symbol_letter:
+                sm = _SYMBOL_LETTER_DEF_RE.match(line)
+                if sm:
+                    lbl = sm.group(1) or sm.group(2)
+                    body = (sm.group(3) or "").strip()
+                    if lbl and body:
+                        flush()
+                        current_label = lbl
+                        current_page = pg_num
+                        current_text = body
+                        continue
             if current_label is not None:
                 current_text = _join_note_text(current_text, line)
 
@@ -406,16 +453,20 @@ def resolve_page_notes(
                 return backrefs
 
     markers = _extract_inline_markers(reflow_blocks)
-    if not markers:
+    sup_candidates = _extract_sup_markers(reflow_blocks)
+    if not markers and not sup_candidates:
         return []
 
     page_footnotes = _parse_note_entries(
-        [(page_num, blk.text) for blk in reflow_blocks if blk.kind == "footnote"]
+        [(page_num, blk.text) for blk in reflow_blocks if blk.kind == "footnote"],
+        allow_symbol_letter=True,
     )
 
     resolved: list[InlineNoteItem] = []
     missing: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
     for label, raw_marker in markers:
+        seen_labels.add(label)
         hit = page_footnotes.get(label)
         if hit:
             resolved.append(
@@ -430,7 +481,8 @@ def resolve_page_notes(
         else:
             missing.append((label, raw_marker))
 
-    if missing and toc.nodes:
+    endnote_map: dict[str, tuple[str, int]] = {}
+    if (missing or sup_candidates) and toc.nodes:
         notes_node = _find_notes_section(toc.nodes, page_num)
         if notes_node is not None:
             endnote_map = _cached_section_notes(
@@ -454,6 +506,49 @@ def resolve_page_notes(
                         )
                     )
 
+    # Secondary channel: exact superscript spans matched ONLY when a real footnote/endnote definition exists.
+    seen_sup_keys: set[tuple[str, str, int, int]] = set()
+    for label, raw_marker, blk_id, cs, ce in sup_candidates:
+        if label in seen_labels:
+            continue
+        sk = (label, blk_id, cs, ce)
+        if sk in seen_sup_keys:
+            continue
+        hit_pf = page_footnotes.get(label)
+        if hit_pf:
+            seen_sup_keys.add(sk)
+            seen_labels.add(label)
+            resolved.append(
+                InlineNoteItem(
+                    label=label,
+                    raw_marker=raw_marker,
+                    text=hit_pf[0],
+                    source="page_footnote",
+                    target_page=page_num,
+                    block_id=blk_id,
+                    char_start=cs,
+                    char_end=ce,
+                )
+            )
+            continue
+        hit_en = endnote_map.get(label) if label.isdigit() else None
+        if hit_en:
+            seen_sup_keys.add(sk)
+            seen_labels.add(label)
+            resolved.append(
+                InlineNoteItem(
+                    label=label,
+                    raw_marker=raw_marker,
+                    text=hit_en[0],
+                    source="chapter_endnote",
+                    target_page=hit_en[1],
+                    block_id=blk_id,
+                    char_start=cs,
+                    char_end=ce,
+                )
+            )
+
     order = {lbl: idx for idx, (lbl, _) in enumerate(markers)}
-    resolved.sort(key=lambda item: order.get(item.label, 9999))
+    sup_order = {lbl: len(markers) + idx for idx, (lbl, _, _, _, _) in enumerate(sup_candidates)}
+    resolved.sort(key=lambda item: order.get(item.label, sup_order.get(item.label, 9999)))
     return resolved

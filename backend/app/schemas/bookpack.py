@@ -237,6 +237,8 @@ class InlineNoteItem(BaseModel):
     target_page: int
     block_id: str | None = None
     body_marker: str | None = None
+    char_start: int | None = None
+    char_end: int | None = None
 
 
 class ReflowPage(BaseModel):

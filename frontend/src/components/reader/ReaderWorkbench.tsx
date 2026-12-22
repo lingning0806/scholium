@@ -283,6 +283,11 @@ export function ReaderWorkbench() {
   const [searchError, setSearchError] = useState("");
   const [searching, setSearching] = useState(false);
   const [editionModalOpen, setEditionModalOpen] = useState(false);
+  const [pdfBilingualOverlay, setPdfBilingualOverlay] = useState(false);
+
+  useEffect(() => {
+    setPdfBilingualOverlay(false);
+  }, [manifest?.book_id, activeEditionId, compareEditionId]);
 
   useEffect(() => {
     searchSeqRef.current += 1;
@@ -540,6 +545,32 @@ export function ReaderWorkbench() {
                 </select>
               ) : null}
             </>
+          ) : effectiveMode === "pdf" &&
+            compareCandidates.length > 0 &&
+            compareEditionId &&
+            compareSummary?.alignment_status === "ready" ? (
+            <button
+              type="button"
+              aria-label="原图叠译"
+              aria-pressed={pdfBilingualOverlay}
+              title={
+                pdfBilingualOverlay
+                  ? "关闭原版 PDF 透明双语叠层"
+                  : `在原版 PDF 页面上叠加 ${compareSummary?.short_label ?? ""} 对照译文胶囊（不遮挡原图与划词）`
+              }
+              onClick={() => setPdfBilingualOverlay((v) => !v)}
+              className="inline-flex items-center gap-1 border px-2 py-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                borderColor: pdfBilingualOverlay ? "var(--accent-gold)" : "transparent",
+                backgroundColor: pdfBilingualOverlay ? "var(--accent-gold-soft)" : undefined,
+                color: pdfBilingualOverlay ? "var(--accent-gold)" : "var(--text-secondary)",
+              }}
+            >
+              <Columns2 size={14} />
+              <span className="tool-name">
+                <span className="tool-extra">原图</span>叠译
+              </span>
+            </button>
           ) : null}
           <button
             type="button"
@@ -780,6 +811,7 @@ export function ReaderWorkbench() {
               onShowSidebar={() => { setShowToc(false); setFocus(false); }}
               onScale={setScale}
               tone={original ? "original" : theme}
+              bilingualOverlay={pdfBilingualOverlay}
             />
           )}
         </main>

@@ -51,6 +51,17 @@ interface HighlightToastState {
   below: boolean;
 }
 
+interface PdfOverlayItem {
+  segmentId: string;
+  bbox: number[];
+  text: string;
+  shortLabel: string;
+  targetEditionId: string;
+  targetPage: number | null;
+  confidence: number;
+  lowConfidence: boolean;
+}
+
 interface PdfPageCanvasProps {
   scanBook: string | null;
   editionId: string;
@@ -68,6 +79,8 @@ interface PdfPageCanvasProps {
   onLayer?: (layer: HTMLDivElement | null) => void;
   pulseBbox: number[] | null;
   pulseWholePage: boolean;
+  bilingualItems?: PdfOverlayItem[];
+  onJumpParallel?: (editionId: string, pageNum: number) => void;
   onReportVisible: (pageNum: number, ratio: number) => void;
   onTextSelected: (popover: PopoverState) => void;
   onInspectHighlight: (hl: HighlightItem, rect: DOMRect) => void;
@@ -94,10 +107,13 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
   onLayer,
   pulseBbox,
   pulseWholePage,
+  bilingualItems,
+  onJumpParallel,
   onReportVisible,
   onTextSelected,
   onInspectHighlight,
 }: PdfPageCanvasProps) {
+  const [openOverlayId, setOpenOverlayId] = useState<string | null>(null);
   const { record } = usePageOcr(isVisibleWindow ? scanBook : null, pageNum, editionId);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -425,6 +441,84 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
             }}
           />
         ) : null}
+
+        {/* 原图透明双语叠层（默认仅显示边角胶囊，点击展开半透明对照译文，绝不阻挡划词） */}
+        {bilingualItems?.map((item) => {
+          const isOpen = openOverlayId === item.segmentId;
+          const topPct = Math.max(0, Math.min(96, item.bbox[1] * 100));
+          const leftPct = Math.max(2, Math.min(90, item.bbox[0] * 100));
+          const widthPct = Math.max(24, Math.min(96 - leftPct, (item.bbox[2] - item.bbox[0]) * 100));
+          const cardTopPct = Math.min(78, Math.max(4, item.bbox[3] * 100 + 0.6));
+          return (
+            <div key={item.segmentId} data-pdf-bilingual-segment={item.segmentId}>
+              <button
+                type="button"
+                aria-expanded={isOpen}
+                aria-label={`${isOpen ? "收起" : "展开"} ${item.shortLabel} 叠译`}
+                title={isOpen ? "收起对照译文" : `点击展开 ${item.shortLabel} 对照译文`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenOverlayId((cur) => (cur === item.segmentId ? null : item.segmentId));
+                }}
+                className="pointer-events-auto absolute px-1.5 py-0.5 rounded-[3px] border text-[9.5px] font-index leading-none shadow-xs cursor-pointer transition-opacity opacity-80 hover:opacity-100"
+                style={{
+                  left: `max(2px, calc(${item.bbox[0] * 100}% - 26px))`,
+                  top: `${topPct}%`,
+                  borderColor: item.lowConfidence ? "var(--accent-vermilion)" : "var(--accent-gold)",
+                  backgroundColor: isOpen ? "var(--accent-gold)" : "var(--bg-elevated)",
+                  color: isOpen ? "var(--bg-canvas)" : item.lowConfidence ? "var(--accent-vermilion)" : "var(--accent-gold)",
+                }}
+              >
+                {item.shortLabel}
+              </button>
+              {isOpen ? (
+                <div
+                  data-pdf-bilingual-card="true"
+                  onClick={(e) => e.stopPropagation()}
+                  className="pointer-events-auto absolute z-30 rounded-md border p-2.5 shadow-md text-[11.5px] leading-relaxed overflow-y-auto max-h-[34%]"
+                  style={{
+                    left: `${leftPct}%`,
+                    top: `${cardTopPct}%`,
+                    width: `${widthPct}%`,
+                    minWidth: "180px",
+                    borderColor: item.lowConfidence ? "var(--accent-vermilion)" : "var(--accent-gold)",
+                    backgroundColor: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+                    backdropFilter: "blur(6px)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1 text-[10px] font-index" style={{ color: "var(--text-muted)" }}>
+                    <span>
+                      {item.shortLabel}
+                      {item.targetPage ? ` p.${item.targetPage}` : ""}
+                      {item.lowConfidence ? " · 低置信" : ` · ${Math.round(item.confidence * 100)}%`}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {item.targetPage && onJumpParallel ? (
+                        <button
+                          type="button"
+                          onClick={() => onJumpParallel(item.targetEditionId, item.targetPage!)}
+                          className="cursor-pointer hover:underline"
+                          style={{ color: "var(--accent-gold)" }}
+                        >
+                          跳转
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => setOpenOverlayId(null)}
+                        className="cursor-pointer hover:underline"
+                      >
+                        收起
+                      </button>
+                    </div>
+                  </div>
+                  <p className="whitespace-pre-wrap select-text">{item.text}</p>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
 
       {/* 页码角标 */}
@@ -442,7 +536,7 @@ export function PdfPane({
   bookId,
   slot = "primary",
   editionId = "primary",
-  fit, tone, onScale, captureZoom, onShowSidebar, study,
+  fit, tone, onScale, captureZoom, onShowSidebar, study, bilingualOverlay = false,
 }: {
   study: { current: StudyHandle | null };
   captureZoom: Ref<() => void>;
@@ -453,6 +547,7 @@ export function PdfPane({
   bookId: string;
   slot?: DocSlot;
   editionId?: string;
+  bilingualOverlay?: boolean;
 }) {
   const {
     manifest,
@@ -462,6 +557,9 @@ export function PdfPane({
     jumpReturn,
     setJumpReturn,
     jumpToPage,
+    jumpToEditionPage,
+    compareEditionId,
+    parallelRevision,
     setCurrentPage,
     setActiveSelection,
     setDictionaryQuery,
@@ -815,6 +913,75 @@ export function PdfPane({
   }, [pdfDoc, visibleMap, setCurrentPage, slot]);
 
   const visibleAnchor = paneState.currentPage;
+  const [overlayByPage, setOverlayByPage] = useState<Record<number, PdfOverlayItem[]>>({});
+  const loadedOverlayPagesRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    loadedOverlayPagesRef.current = new Set();
+    setOverlayByPage({});
+  }, [bookId, editionId, compareEditionId, parallelRevision, contentRevision, bilingualOverlay]);
+
+  useEffect(() => {
+    if (!bilingualOverlay || !compareEditionId || !pdfDoc || slot !== "primary") return;
+    const from = Math.max(1, visibleAnchor - 1);
+    const to = Math.min(pageCount, visibleAnchor + 1);
+    const missing: number[] = [];
+    for (let pg = from; pg <= to; pg++) {
+      if (!loadedOverlayPagesRef.current.has(pg)) missing.push(pg);
+    }
+    if (!missing.length) return;
+    const reqStart = missing[0];
+    const reqEnd = missing[missing.length - 1];
+    missing.forEach((pg) => loadedOverlayPagesRef.current.add(pg));
+    let cancelled = false;
+    const controller = new AbortController();
+    void Promise.all([
+      api.getReflowPages(bookId, reqStart, reqEnd, slot, controller.signal, editionId !== "primary" ? editionId : undefined),
+      api.getParallelSegments(bookId, compareEditionId, reqStart, reqEnd, editionId),
+    ])
+      .then(([rfPages, parResp]) => {
+        if (cancelled) return;
+        const matchBySeg = new Map<string, typeof parResp.matches[number]>();
+        for (const m of parResp.matches) {
+          if ((m.status === "matched" || m.status === "low_confidence") && m.combined_text.trim()) {
+            matchBySeg.set(m.source_segment_id, m);
+          }
+        }
+        const nextEntries: Record<number, PdfOverlayItem[]> = {};
+        for (const rp of rfPages) {
+          const items: PdfOverlayItem[] = [];
+          const seenSeg = new Set<string>();
+          for (const blk of rp.blocks) {
+            if (!blk.segment_id || seenSeg.has(blk.segment_id) || blk.bbox.length !== 4) continue;
+            const m = matchBySeg.get(blk.segment_id);
+            if (!m) continue;
+            seenSeg.add(blk.segment_id);
+            const firstTarget = m.target_segments[0];
+            items.push({
+              segmentId: blk.segment_id,
+              bbox: blk.bbox,
+              text: m.combined_text.trim(),
+              shortLabel: parResp.target_short_label || "译",
+              targetEditionId: compareEditionId,
+              targetPage: firstTarget?.start_page ?? null,
+              confidence: m.confidence,
+              lowConfidence: m.status === "low_confidence" || Boolean(m.ocr_low_confidence),
+            });
+          }
+          nextEntries[rp.page_num] = items;
+        }
+        setOverlayByPage((prev) => ({ ...prev, ...nextEntries }));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          missing.forEach((pg) => loadedOverlayPagesRef.current.delete(pg));
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [bilingualOverlay, compareEditionId, pdfDoc, slot, bookId, editionId, visibleAnchor, pageCount, parallelRevision, contentRevision]);
   const pageNumbers = useMemo(
     () => Array.from({ length: pageCount }, (_, i) => i + 1),
     [pageCount]
@@ -1060,6 +1227,8 @@ export function PdfPane({
             pulseWholePage={Boolean(
               !selected && activePulse && activePulse.pageNum === pg && !activePulse.bbox
             )}
+            bilingualItems={bilingualOverlay ? overlayByPage[pg] : undefined}
+            onJumpParallel={(targetEd, targetPg) => void jumpToEditionPage(targetEd, targetPg)}
             onReportVisible={handleReportVisible}
             onTextSelected={setPopover}
             onInspectHighlight={handleInspectHighlight}

@@ -146,6 +146,20 @@ function collectBlockSpans(
       continue;
     }
     if (kind === "footnote") continue;
+    if (note.char_start != null && note.char_end != null) {
+      if (note.block_id && note.block_id !== blockId) continue;
+      const cpTable = buildCodePointToUtf16Table(text);
+      const [s, e] = mapCodePointRange(text.length, note.char_start, note.char_end, cpTable);
+      if (e > s && s >= 0 && e <= text.length) {
+        candidates.push({
+          start: s,
+          end: e,
+          kind: "noteref",
+          note,
+        });
+      }
+      continue;
+    }
     let from = 0;
     while (from < text.length) {
       const idx = text.indexOf(note.raw_marker, from);

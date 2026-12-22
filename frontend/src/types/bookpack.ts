@@ -317,6 +317,8 @@ export interface InlineNoteItem {
   target_page: number;
   block_id?: string | null;
   body_marker?: string | null;
+  char_start?: number | null;
+  char_end?: number | null;
 }
 
 export interface ReflowPage {

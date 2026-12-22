@@ -24,9 +24,13 @@ _ABBREV_END_RE = re.compile(
     re.IGNORECASE,
 )
 _DECIMAL_END_RE = re.compile(r"\d\.\d{1,2}\s*$")
-_ASCII_HYPHEN_WORD_END_RE = re.compile(r"([A-Za-z]+)-$")
-_ASCII_WORD_START_RE = re.compile(r"^[A-Za-z]")
-_ASCII_LOWER_START_RE = re.compile(r"^[a-z]")
+_HYPHEN_CHARS = "-\u00ad\u2010\u2011\u00ac"
+_UNICODE_HYPHEN_WORD_END_RE = re.compile(rf"([^\W\d_]+)[{_HYPHEN_CHARS}]$")
+_SOFT_HYPHEN_END_RE = re.compile(r"\u00ad$")
+_GERMAN_SUSPENDED_CONJ_RE = re.compile(
+    r"^(?:und|oder|bzw\.?|sowie|wie|resp\.?|als)(?:\b|$)",
+    re.IGNORECASE,
+)
 _COMPOUND_HYPHEN_PREFIXES = frozenset(
     {
         "two",
@@ -52,6 +56,25 @@ _COMPOUND_HYPHEN_PREFIXES = frozenset(
         "pre",
         "post",
         "trans",
+        # 常见德文硬复合前缀
+        "subjekt",
+        "objekt",
+        "nicht",
+        "vor",
+        "nach",
+        "ur",
+        "ost",
+        "west",
+        "nord",
+        "süd",
+        "sued",
+        "grund",
+        "haupt",
+        "neben",
+        "einzel",
+        "gesamt",
+        "doppel",
+        "halb",
     }
 )
 _FOOTNOTE_PREFIX_RE = re.compile(
@@ -64,7 +87,13 @@ _ROMAN_OCR_HEADER_RE = re.compile(
 )
 
 _MARGIN_RE = re.compile(
-    r"(?:原\s*\d+(?:\s*[/\-–—]\s*\d+)?|[AB](?:\d{1,4}[ivxlcdm]*|[ivxlcdm]+)(?:\s*/\s*[AB](?:\d{1,4}[ivxlcdm]*|[ivxlcdm]+))?|[ivxlcdm]+)",
+    r"(?:"
+    r"(?:AA|Ak\.?|GA|GW|SW|TWA|HW|KSA|Hua|KrV|KpV|KU)\s*(?:[IVXLCDM]+|\d{1,2})(?:[/.,:\s-]+\d{1,4}[a-z]?)*"
+    r"|原\s*\d+(?:\s*[/\-–—]\s*\d+)?"
+    r"|[AB]\s*(?:\d{1,4}[ivxlcdm]*|[ivxlcdm]+)(?:\s*/\s*[AB]\s*(?:\d{1,4}[ivxlcdm]*|[ivxlcdm]+))?"
+    r"|\d{2,4}[a-e]\d?"
+    r"|[ivxlcdm]+"
+    r")",
     re.IGNORECASE,
 )
 _CHAPTER_RE = re.compile(
@@ -141,18 +170,30 @@ def _norm_title(text: str) -> str:
 
 
 def join_hyphenated_text(left: str, right: str) -> tuple[str, int, bool]:
-    """Join two physical lines/fragments safely, preserving real compound hyphens."""
+    """Join two physical lines/fragments safely, supporting German umlauts/soft hyphens/suspended compounds."""
     a = left.rstrip()
     b = right.lstrip()
     if not a:
         return b, 0, False
     if not b:
         return a, len(a), False
-    m = _ASCII_HYPHEN_WORD_END_RE.search(a)
-    if m and _ASCII_WORD_START_RE.match(b):
-        prefix = m.group(1).lower()
-        # Preserve hyphen for true English compounds (e.g., two-aspect, anti-realism, self-conscious)
-        if prefix in _COMPOUND_HYPHEN_PREFIXES or not _ASCII_LOWER_START_RE.match(b):
+    # Soft hyphen (U+00AD) is always an invisible break hint -> strip & join directly.
+    if _SOFT_HYPHEN_END_RE.search(a) and b[0].isalpha():
+        base = a[:-1]
+        return base + b, len(base), True
+    m = _UNICODE_HYPHEN_WORD_END_RE.search(a)
+    if m and b[0].isalpha():
+        word = m.group(1)
+        # German suspended hyphen compound (e.g., "Vor-" + "und Nachsatz") -> keep hyphen + space.
+        if _GERMAN_SUSPENDED_CONJ_RE.match(b):
+            return f"{a} {b}", len(a) + 1, False
+        prefix = word.lower()
+        # Preserve hyphen for acronyms, hard compound prefixes, and capitalized continuations (e.g., Subjekt-Objekt, Kant-Forschung).
+        if (
+            (len(word) >= 2 and word.isupper())
+            or prefix in _COMPOUND_HYPHEN_PREFIXES
+            or not b[0].islower()
+        ):
             return a + b, len(a), False
         base = a[:-1]
         return base + b, len(base), True
@@ -482,6 +523,25 @@ def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, 
     kept: list[_Line] = []
     has_leaders = any(DOT_LEADER.search(row.text) for row in raw)
     for ln in raw:
+        # 边码豁免：先于页眉/页脚坐标带过滤识别学术边码（AA/GA/GW/B131 等），防止靠近顶底缘被误删
+        outside = ln.x0 >= right - 0.008 or ln.x1 <= left + 0.008
+        small = (ln.x0 >= right or ln.x1 <= left) and ln.height <= body_h * 0.88
+        if (
+            outside
+            and ln.width < 0.16
+            and not DOT_LEADER.search(ln.text)
+            and not (has_leaders and _PAGE_NUMBER_ONLY_RE.fullmatch(ln.text))
+            and (
+                _MARGIN_RE.fullmatch(ln.text.strip())
+                or (
+                    small
+                    and not _FOOTNOTE_PREFIX_RE.match(ln.text)
+                    and not re.search(r"[()（）〔〕\[\]:：]", ln.text)
+                )
+            )
+        ):
+            markers.append((ln.y0, ln.y1, ln.text.strip()))
+            continue
         if ln.y0 >= 0.905 and (
             _is_roman_ocr_page_num(ln.text) or (len(ln.text) <= 28 and ln.height <= body_h * 1.05)
         ):
@@ -501,23 +561,17 @@ def _clean_lines(raw: list[_Line], titles: set[str], markers: list[tuple[float, 
             )
         ):
             continue
-        outside = ln.x0 >= right - 0.008 or ln.x1 <= left + 0.008
-        small = (ln.x0 >= right or ln.x1 <= left) and ln.height <= body_h * 0.88
         if (
-            outside
-            and ln.width < 0.14
-            and not DOT_LEADER.search(ln.text)
-            and not (has_leaders and _PAGE_NUMBER_ONLY_RE.fullmatch(ln.text))
-            and (
-                _MARGIN_RE.fullmatch(ln.text)
-                or (
-                    small
-                    and not _FOOTNOTE_PREFIX_RE.match(ln.text)
-                    and not re.search(r"[()（）〔〕\[\]:：]", ln.text)
-                )
-            )
+            ln.y0 <= 0.068
+            and ln.y1 <= 0.098
+            and ln.sublines <= 2
+            and ln.width <= 0.14
+            and len(ln.text) <= 24
+            and ln.height <= body_h * 1.25
+            and not _ends_sentence(ln.text)
+            and not _CHAPTER_RE.match(ln.text)
+            and not _toc_hit(ln.text, titles)
         ):
-            markers.append((ln.y0, ln.y1, ln.text))
             continue
         if ln.trimmed and ln.x0 < right and ln.x1 > left:
             ln = replace(ln, x0=max(left, ln.x0), x1=min(right, ln.x1))
@@ -534,27 +588,13 @@ def _physical_lines(column: list[_Line]) -> list[_Line]:
             gap = nxt.x0 - current.x1
             if current.sublines == nxt.sublines == 1 and gap >= -0.03 and (gap <= 0.045 or leader):
                 kind = current.kind if current.kind == nxt.kind else "paragraph"
-                if current.text.endswith("-"):
-                    text = current.text + nxt.text
-                    merged_styles = (
-                        *current.inline_styles,
-                        *(
-                            InlineStyleSpan(
-                                start=sp.start + len(current.text),
-                                end=sp.end + len(current.text),
-                                style=sp.style,
-                            )
-                            for sp in nxt.inline_styles
-                        ),
-                    )
-                else:
-                    text, joined_styles = _join_styled_lines(
-                        [
-                            (current.text, current.inline_styles),
-                            (nxt.text, nxt.inline_styles),
-                        ]
-                    )
-                    merged_styles = tuple(joined_styles)
+                text, joined_styles = _join_styled_lines(
+                    [
+                        (current.text, current.inline_styles),
+                        (nxt.text, nxt.inline_styles),
+                    ]
+                )
+                merged_styles = tuple(joined_styles)
                 merged_ids = tuple(dict.fromkeys([*current.all_block_ids, *nxt.all_block_ids]))
                 current = _Line(
                     current.block_id,
@@ -906,17 +946,24 @@ def _group_column(
     )
     heading_groups = _expand_multiline_headings(kept, roles, body_h, line_gap, left_fn)
 
+    col_width = max(0.05, body_x1 - body_x0)
+    max_quote_indent = min(0.24, col_width * 0.38)
+    min_quote_width = min(0.12, col_width * 0.32)
     quote_gap = max(line_gap * 1.65, body_h * 0.9)
     quote_starts: set[int] = set()
     i = 0
     while i < len(kept):
-        if roles[i] != "body" or (kept[i].x0 - left_fn(kept[i].mid)) < 0.032:
+        first_rel = kept[i].x0 - left_fn(kept[i].mid)
+        if roles[i] != "body" or not (0.032 <= first_rel <= max_quote_indent):
             i += 1
             continue
         j = i + 1
-        rel_vals = [kept[i].x0 - left_fn(kept[i].mid)]
-        while j < len(kept) and roles[j] == "body" and (kept[j].x0 - left_fn(kept[j].mid)) >= 0.032:
-            rel_vals.append(kept[j].x0 - left_fn(kept[j].mid))
+        rel_vals = [first_rel]
+        while j < len(kept) and roles[j] == "body":
+            cur_rel = kept[j].x0 - left_fn(kept[j].mid)
+            if not (0.032 <= cur_rel <= max_quote_indent):
+                break
+            rel_vals.append(cur_rel)
             gap = kept[j].y0 - kept[j - 1].y1
             if max(rel_vals) - min(rel_vals) > 0.035 or not -body_h * 0.45 <= gap <= quote_gap:
                 break
@@ -940,6 +987,7 @@ def _group_column(
             and _ends_sentence(kept[i].text)
             and (right_fn(kept[i].mid) - kept[i].x1) >= 0.14
         )
+        wide_enough = end > i and max(ln.width for ln in kept[i:end]) >= min_quote_width
         introduced = (
             count == 1
             and i > 0
@@ -947,7 +995,7 @@ def _group_column(
             and bool(re.search(r"[:：]\s*$", kept[i - 1].text))
             and (right_fn(kept[i].mid) - kept[i].x1) >= 0.04
         )
-        if (count >= 2 and not short_pair) or introduced:
+        if (count >= 2 and not short_pair and wide_enough) or introduced:
             quote_starts.add(i)
             roles[i:end] = ["quote"] * (end - i)
         i = j
@@ -1088,12 +1136,10 @@ def build_reflow_page(
             else:
                 ends_mid_sentence = role in ("body", "quote") and not _ends_sentence(text)
 
-    seen: set[str] = set()
+    seen_per_block: set[tuple[int, str]] = set()
     if markers and groups:
         spans = sorted((ln.y0, ln.y1, i) for i, (_, group) in enumerate(groups) for ln in group)
         for y0, y1, marker in sorted(markers, key=lambda item: (item[0] + item[1]) / 2):
-            if marker in seen:
-                continue
             mid = (y0 + y1) / 2
             overlapping = [s for s in spans if s[0] <= y1 and s[1] >= y0]
             if overlapping:
@@ -1105,8 +1151,11 @@ def build_reflow_page(
                     index = below[2] if (below[0] - y1) <= (y0 - above[1]) + 0.005 else above[2]
                 else:
                     index = (below or above)[2]  # type: ignore[index]
+            key = (index, marker)
+            if key in seen_per_block:
+                continue
             out_blocks[index].margin_markers.append(marker)
-            seen.add(marker)
+            seen_per_block.add(key)
 
     return (
         ReflowPage(

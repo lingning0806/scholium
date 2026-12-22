@@ -9,6 +9,7 @@ from pathlib import Path
 import pymupdf as fitz
 
 from app.ingest.reading_order import line_bands, reading_columns
+from app.ingest.reflow import join_hyphenated_text
 from app.ingest.toc_filter import is_scanner_junk_toc
 from app.schemas.bookpack import (
     BlockKind,
@@ -275,30 +276,32 @@ def _extract_block_features(
                     trimmed_styles.append(InlineStyleSpan(start=s, end=e, style=st.style))
             lines_out.append((joined, trimmed_styles))
 
-    # 轻量修复西文行尾连字符断词并同步映射行内样式偏移
+    # 修复西文/德文行尾连字符断词并保护硬复合词与悬空连字符，同时精确映射行内样式偏移
     merged_lines: list[tuple[str, list[InlineStyleSpan]]] = []
     for ln_txt, ln_styles in lines_out:
-        if (
-            merged_lines
-            and merged_lines[-1][0].endswith("-")
-            and len(merged_lines[-1][0]) >= 2
-            and merged_lines[-1][0][-2].isalpha()
-            and ln_txt[:1].isalpha()
-        ):
+        if merged_lines:
             prev_txt, prev_styles = merged_lines[-1]
-            cut = len(prev_txt) - 1
-            new_prev_styles = [
-                InlineStyleSpan(start=st.start, end=min(st.end, cut), style=st.style)
-                for st in prev_styles
-                if st.start < cut
-            ]
-            shifted_cur = [
-                InlineStyleSpan(start=st.start + cut, end=st.end + cut, style=st.style)
-                for st in ln_styles
-            ]
-            merged_lines[-1] = (prev_txt[:-1] + ln_txt, new_prev_styles + shifted_cur)
-        else:
-            merged_lines.append((ln_txt, ln_styles))
+            prev_r = prev_txt.rstrip()
+            if prev_r and prev_r[-1] in "-\u00ad\u2010\u2011\u00ac" and ln_txt[:1].isalpha():
+                joined, right_offset, stripped = join_hyphenated_text(prev_txt, ln_txt)
+                cut = len(prev_r) - 1 if stripped else len(prev_r)
+                new_prev_styles = [
+                    InlineStyleSpan(start=st.start, end=min(st.end, cut), style=st.style)
+                    for st in prev_styles
+                    if st.start < cut
+                ]
+                lead_trim = len(ln_txt) - len(ln_txt.lstrip())
+                shifted_cur: list[InlineStyleSpan] = []
+                for st in ln_styles:
+                    s = max(0, st.start - lead_trim) + right_offset
+                    e = max(0, st.end - lead_trim) + right_offset
+                    if e > s and s < len(joined):
+                        shifted_cur.append(
+                            InlineStyleSpan(start=s, end=min(e, len(joined)), style=st.style)
+                        )
+                merged_lines[-1] = (joined, new_prev_styles + shifted_cur)
+                continue
+        merged_lines.append((ln_txt, ln_styles))
 
     out_parts: list[str] = []
     all_styles: list[InlineStyleSpan] = []
