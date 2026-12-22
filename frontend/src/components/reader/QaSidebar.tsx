@@ -280,6 +280,7 @@ export function QaSidebar() {
   );
   const noText =
     activeDoc?.source_type !== "epub" &&
+    activeDoc?.source_type !== "markdown" &&
     (activeDoc?.has_text_layer === false || !!activeDoc?.textless_pages?.includes(panes.primary.currentPage));
   const { record: pageOcr } = usePageOcr(noText ? activeBookId : null, panes.primary.currentPage, activeEditionId);
   const ocrRevision = activeSelection ? activeSelection.ocr_revision ?? undefined : pageOcr?.revision;
@@ -290,8 +291,8 @@ export function QaSidebar() {
     selectionEdition
   );
   const focusOcr = activeSelection ? selectionOcr : pageOcr;
-  const low = activeDoc?.source_type !== "epub" && focusOcr?.quality === "low";
-  const needOcr = activeDoc?.source_type !== "epub" && (low || (noText && !activeSelection && !ocrRevision));
+  const low = activeDoc?.source_type !== "epub" && activeDoc?.source_type !== "markdown" && focusOcr?.quality === "low";
+  const needOcr = activeDoc?.source_type !== "epub" && activeDoc?.source_type !== "markdown" && (low || (noText && !activeSelection && !ocrRevision));
   const [reviewedOnly, setReviewedOnly] = useState(false);
   const [includeOcr, setIncludeOcr] = useState(false);
   useEffect(() => setIncludeOcr(false), [activeBookId, activeThreadId]);

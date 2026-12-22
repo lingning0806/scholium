@@ -21,6 +21,8 @@ from starlette.requests import ClientDisconnect
 from app.config import Settings, get_settings
 from app.ingest.book_import import _publish_pdf, local_digest
 from app.ingest.epub_extractor import extract_epub_book
+from app.ingest.markdown_extractor import extract_markdown_book, validate_and_decode_markdown_bytes
+from app.storage.local_files import is_inside_bookpack, reject_symlink_path
 from app.ingest.pdf_extractor import extract_pdf_book
 from app.ingest.segments import build_segments_document, compute_source_revision
 from app.ingest.toc_filter import effective_toc, toc_structure_digest
@@ -117,7 +119,7 @@ def _edition_summary(
     ocr_root = store.ocr_root(book_id, entry.edition_id)
     ocr_pages = (
         cached_page_numbers(ocr_root, entry.doc.sha256, entry.doc.page_count)
-        if entry.doc.source_type != "epub"
+        if entry.doc.source_type not in ("epub", "markdown")
         else []
     )
     textless = (
@@ -143,6 +145,8 @@ def _edition_summary(
         segment_count=seg_doc.segment_count if seg_doc else 0,
         alignment_status=entry.alignment.status,
         alignment_strategy=entry.alignment.strategy,
+        has_reflow_overlay=entry.doc.reflow_overlay is not None,
+        reflow_overlay_name=entry.doc.reflow_overlay.filename if entry.doc.reflow_overlay else None,
     )
 
 
@@ -152,7 +156,7 @@ def _attach_edition_core(
     path: Path,
     digest: str,
     *,
-    kind: Literal["pdf", "epub"],
+    kind: Literal["pdf", "epub", "markdown"],
     label: str,
     short_label: str,
     edition_id: str | None = None,
@@ -166,7 +170,7 @@ def _attach_edition_core(
     if not clean_label or not clean_short:
         raise HTTPException(422, "版本名称与短标签不能为空。")
 
-    ext = ".epub" if kind == "epub" else ".pdf"
+    ext = ".epub" if kind == "epub" else (".md" if kind == "markdown" else ".pdf")
     destination = store.local_source(digest, ext) if filename else path
 
     with IMPORT_LOCK:
@@ -201,9 +205,17 @@ def _attach_edition_core(
 
         notes_by_page = {}
         try:
-            fallback = filename[: -len(ext)] if filename and filename.lower().endswith(ext) else None
+            fallback = (
+                Path(filename).stem
+                if filename and Path(filename).suffix.lower() in ({".md", ".markdown"} if kind == "markdown" else {ext})
+                else None
+            )
             if kind == "epub":
                 extracted, notes_by_page = extract_epub_book(
+                    path, profile=manifest.profile, title_override=clean_label, fallback_name=fallback
+                )
+            elif kind == "markdown":
+                extracted, notes_by_page = extract_markdown_book(
                     path, profile=manifest.profile, title_override=clean_label, fallback_name=fallback
                 )
             else:
@@ -211,7 +223,11 @@ def _attach_edition_core(
                     path, profile=manifest.profile, title_override=clean_label, fallback_name=fallback
                 )
         except (ValueError, pymupdf.FileDataError, zipfile.BadZipFile) as exc:
-            default_err = "无法解析 EPUB，请检查文件是否完整。" if kind == "epub" else "无法解析 PDF，请检查文件是否完整。"
+            default_err = (
+                "无法解析 EPUB，请检查文件是否完整。"
+                if kind == "epub"
+                else ("无法解析 Markdown，请检查文件编码。" if kind == "markdown" else "无法解析 PDF，请检查文件是否完整。")
+            )
             detail = str(exc) if isinstance(exc, ValueError) else default_err
             raise HTTPException(422, detail) from exc
 
@@ -323,7 +339,7 @@ def list_editions(book_id: str, store: PackStore = Depends(get_store)) -> list[E
             manifest.primary_doc.sha256,
             manifest.primary_doc.page_count,
         )
-        if manifest.primary_doc.source_type != "epub"
+        if manifest.primary_doc.source_type not in ("epub", "markdown")
         else []
     )
     primary_textless = (
@@ -349,6 +365,8 @@ def list_editions(book_id: str, store: PackStore = Depends(get_store)) -> list[E
             ocr_page_count=len(primary_ocr_pages),
             segment_count=primary_seg.segment_count if primary_seg else 0,
             alignment_status="ready",
+            has_reflow_overlay=manifest.primary_doc.reflow_overlay is not None,
+            reflow_overlay_name=manifest.primary_doc.reflow_overlay.filename if manifest.primary_doc.reflow_overlay else None,
         )
     ]
     for entry in manifest.editions:
@@ -368,22 +386,24 @@ def attach_edition(
     if len(raw) >= 2 and raw[0] == raw[-1] == '"':
         raw = raw[1:-1]
     try:
-        p = Path(raw).expanduser()
-        if p.is_symlink():
-            raise HTTPException(409, "不允许通过符号链接挂载原书。")
-        path = p.resolve()
+        try:
+            path = reject_symlink_path(Path(raw), "不允许通过符号链接挂载原书。")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if is_inside_bookpack(path, store.root):
+            raise HTTPException(409, "不允许将书包内部文件作为外部版本挂载。")
         if not path.is_file():
             raise HTTPException(404, "文件不存在，请检查本地路径。")
         suffix = path.suffix.lower()
-        if suffix not in (".pdf", ".epub"):
-            raise HTTPException(400, "当前仅支持挂载 .pdf 或 .epub 版本。")
+        if suffix not in (".pdf", ".epub", ".md", ".markdown"):
+            raise HTTPException(400, "当前仅支持挂载 .pdf、.epub 或 .md 版本。")
         digest = local_digest(path)
         return _attach_edition_core(
             store,
             book_id,
             path,
             digest,
-            kind="epub" if suffix == ".epub" else "pdf",
+            kind="epub" if suffix == ".epub" else ("markdown" if suffix in (".md", ".markdown") else "pdf"),
             label=req.label,
             short_label=req.short_label,
             edition_id=req.edition_id,
@@ -414,14 +434,20 @@ async def upload_edition(
     is_epub = content_type == "application/epub+zip" or (
         content_type in {"application/octet-stream", ""} and name.lower().endswith(".epub")
     )
+    is_md = content_type in {"text/markdown", "text/x-markdown", "text/plain"} and name.lower().endswith((".md", ".markdown")) or (
+        content_type in {"application/octet-stream", ""} and name.lower().endswith((".md", ".markdown"))
+    )
     if is_epub:
         if not re.fullmatch(r"[^/\\:\x00-\x1f]+[.]epub", name, re.I) or len(name) > 255:
             raise HTTPException(400, "请选择单个有效的 EPUB 文件。")
+    elif is_md:
+        if not re.fullmatch(r"[^/\\:\x00-\x1f]+[.](?:md|markdown)", name, re.I) or len(name) > 255:
+            raise HTTPException(400, "请选择单个有效的 Markdown 文件。")
     else:
         if content_type != "application/pdf":
-            raise HTTPException(415, "只接受 PDF 或 EPUB 文件。")
+            raise HTTPException(415, "只接受 PDF、EPUB 或 Markdown 文件。")
         if not re.fullmatch(r"[^/\\:\x00-\x1f]+[.]pdf", name, re.I) or len(name) > 255:
-            raise HTTPException(400, "请选择单个有效的 PDF 或 EPUB 文件。")
+            raise HTTPException(400, "请选择单个有效的 PDF、EPUB 或 Markdown 文件。")
     length = headers.get("content-length", "")
     if not length.isdecimal() or not int(length):
         raise HTTPException(400, "文件为空或无法确定大小。")
@@ -431,7 +457,7 @@ async def upload_edition(
     try:
         if expected > shutil.disk_usage(store.root).free:
             raise HTTPException(507, "空间不足，请改用本地路径挂载。")
-        ext = ".epub" if is_epub else ".pdf"
+        ext = ".epub" if is_epub else (".md" if is_md else ".pdf")
         with tempfile.TemporaryDirectory(prefix=".ed-upload-", dir=store.root) as tmp:
             path = Path(tmp) / "src" / f"source{ext}"
             path.parent.mkdir()
@@ -451,10 +477,15 @@ async def upload_edition(
                 output.flush()
                 await run_in_threadpool(os.fsync, output.fileno())
             with path.open("rb") as src:
-                head = src.read(1024)
+                head = src.read(8192 if is_md else 1024)
                 if is_epub and not head.startswith(b"PK\x03\x04"):
                     raise HTTPException(422, "文件内容不是 EPUB。")
-                if not is_epub and b"%PDF-" not in head:
+                if is_md:
+                    try:
+                        validate_and_decode_markdown_bytes(path.read_bytes())
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from exc
+                if not is_epub and not is_md and b"%PDF-" not in head:
                     raise HTTPException(422, "文件内容不是 PDF。")
             return await run_in_threadpool(
                 _attach_edition_core,
@@ -462,7 +493,7 @@ async def upload_edition(
                 book_id,
                 path,
                 digest.hexdigest(),
-                kind="epub" if is_epub else "pdf",
+                kind="epub" if is_epub else ("markdown" if is_md else "pdf"),
                 label=label,
                 short_label=short_label,
                 edition_id=edition_id,

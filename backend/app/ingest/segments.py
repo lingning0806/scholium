@@ -26,6 +26,7 @@ from app.schemas.bookpack import (
     TocDocument,
     TocNode,
 )
+from app.storage.page_integrity import validate_pages
 from app.schemas.segments import (
     SegmentMigration,
     SegmentRecord,
@@ -112,6 +113,8 @@ def compute_source_revision(
     base = f"{doc_info.sha256[:16]}:e{PAGE_EXTRACTION_VERSION}:r{_REFLOW_SEGMENT_VERSION}"
     if toc_digest:
         base = f"{base}:t{toc_digest}"
+    if doc_info.reflow_overlay is not None:
+        base = f"{base}:ov{doc_info.reflow_overlay.sha256[:8]}"
     if not ocr_revisions:
         return base
     joined = "|".join(f"{pg}:{rev}" for pg, rev in sorted(ocr_revisions.items()))
@@ -130,6 +133,8 @@ def resolve_reflow_pages(
     pack_dir: Path | None = None,
     ocr_root: Path | None = None,
     ocr_qualities_out: dict[int, str] | None = None,
+    overlay_doc_override: PagesDocument | None = None,
+    use_overlay_override: bool = False,
 ) -> tuple[list[ReflowPage], dict[int, str], dict[int, tuple[str | None, str | None]]]:
     """Build deterministic ReflowPage sequence and collect active OCR revisions."""
     total = pages_doc.page_count
@@ -140,7 +145,7 @@ def resolve_reflow_pages(
 
     eff_toc, toc_was_junk = effective_toc(toc, total)
     toc_by_id, titles_by_page, flat_toc = _flatten_toc(eff_toc)
-    is_epub = doc_info.source_type == "epub"
+    is_structured = doc_info.source_type in ("epub", "markdown")
     resolved_ocr_root = (
         ocr_root
         if ocr_root is not None
@@ -158,13 +163,52 @@ def resolve_reflow_pages(
             )
         )
     )
+    overlay_doc: PagesDocument | None = None
+    if not is_structured and doc_info.reflow_overlay is not None:
+        if use_overlay_override:
+            overlay_doc = overlay_doc_override
+        elif resolved_ocr_root is not None:
+            ov_dir = (
+                resolved_ocr_root / "primary"
+                if edition_id == "primary"
+                else resolved_ocr_root
+            )
+            ov_path = ov_dir / "reflow_overlay_pages.json"
+            if ov_path.is_file():
+                try:
+                    candidate = PagesDocument.model_validate_json(ov_path.read_bytes())
+                    validate_pages(
+                        candidate,
+                        doc_info.sha256,
+                        doc_info.reflow_overlay.page_count,
+                        expected_slot=edition_id,
+                    )
+                    overlay_doc = candidate
+                except Exception:
+                    overlay_doc = None
     scanned = set(doc_info.textless_pages)
     ocr_revs: dict[int, str] = {}
+
+    if overlay_doc is not None and not doc_info.reflow_overlay.page_mapped:
+        out_ov: list[ReflowPage] = []
+        ch_ov: dict[int, tuple[str | None, str | None]] = {}
+        for ov_pg in overlay_doc.pages:
+            if ov_pg.page_num < safe_start or (end is not None and ov_pg.page_num > end):
+                continue
+            ch_id, ch_title = _resolve_chapter(
+                ov_pg,
+                flat_toc,
+                toc_by_id,
+                allow_page_fallback=(not toc_was_junk and bool(flat_toc)),
+            )
+            ch_ov[ov_pg.page_num] = (ch_id, ch_title)
+            out_ov.append(build_epub_reflow_page(ov_pg, chapter_title=ch_title))
+        return out_ov, ocr_revs, ch_ov
 
     def _resolve_one(page_num: int) -> tuple[PageData, str, str | None]:
         raw = pages_doc.pages[page_num - 1]
         if (
-            not is_epub
+            not is_structured
             and resolved_ocr_root is not None
             and (not doc_info.has_text_layer or page_num in scanned or not raw.blocks)
         ):
@@ -186,7 +230,7 @@ def resolve_reflow_pages(
 
     prev_mid = False
     prev_role = "body"
-    if not is_epub and safe_start > 1:
+    if not is_structured and safe_start > 1:
         prev_raw, prev_src, prev_rev = _resolve_one(safe_start - 1)
         prev_rp, prev_mid = build_reflow_page(
             prev_raw,
@@ -207,8 +251,12 @@ def resolve_reflow_pages(
             allow_page_fallback=(not toc_was_junk and bool(flat_toc)),
         )
         chapters[pnum] = (ch_id, ch_title)
-        if is_epub:
+        if is_structured:
             reflowed = build_epub_reflow_page(pg, chapter_title=ch_title)
+        elif overlay_doc is not None and pnum <= len(overlay_doc.pages) and overlay_doc.pages[pnum - 1].blocks:
+            reflowed = build_epub_reflow_page(overlay_doc.pages[pnum - 1], chapter_title=ch_title)
+            prev_mid = False
+            prev_role = next((b.kind for b in reversed(reflowed.blocks) if b.kind != "footnote"), "body")
         else:
             reflowed, prev_mid = build_reflow_page(
                 pg,
@@ -452,6 +500,8 @@ def build_segments_document(
     pack_dir: Path | None = None,
     ocr_root: Path | None = None,
     prev_doc: SegmentsDocument | None = None,
+    overlay_doc_override: PagesDocument | None = None,
+    use_overlay_override: bool = False,
 ) -> SegmentsDocument:
     """Build persisted SegmentsDocument from extracted pages + TOC (read-only on sources)."""
     eff_toc, toc_was_junk = effective_toc(toc, pages_doc.page_count)
@@ -469,6 +519,8 @@ def build_segments_document(
         pack_dir=pack_dir,
         ocr_root=ocr_root,
         ocr_qualities_out=ocr_qualities,
+        overlay_doc_override=overlay_doc_override,
+        use_overlay_override=use_overlay_override,
     )
     toc_digest = toc_structure_digest(eff_toc)
     revision = compute_source_revision(doc_info, ocr_revs or None, toc_digest=toc_digest)
@@ -617,11 +669,12 @@ def build_segments_document(
                 continue
 
             pref, suff = _affix(clean_text)
+            seg_kind = blk.kind if blk.kind in ("heading", "paragraph", "quote", "footnote") else "paragraph"
             new_seg = SegmentRecord(
                 segment_id=f"seg_{uuid4().hex[:12]}",
                 edition_id=edition_id,
                 source_revision=revision,
-                kind=blk.kind,
+                kind=seg_kind,  # type: ignore[arg-type]
                 level=blk.level,
                 chapter_id=ch_id,
                 chapter_title=ch_title,

@@ -29,7 +29,9 @@ def ocr_revisions_for_doc(
     doc_info: DocSlotInfo,
 ) -> dict[int, str]:
     """Collect active OCR revisions keyed by 1-based page number."""
-    if doc_info.source_type == "epub":
+    if doc_info.source_type in ("epub", "markdown"):
+        return {}
+    if doc_info.reflow_overlay is not None and not doc_info.reflow_overlay.page_mapped:
         return {}
     ocr_root = store.ocr_root(book_id, edition_id)
     revs: dict[int, str] = {}

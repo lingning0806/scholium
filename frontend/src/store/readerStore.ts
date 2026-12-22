@@ -22,6 +22,13 @@ import type {
 
 export type SelectedQaModel = ModelTarget & { effort?: EffortLevel | null };
 
+export interface DictionaryLookupContext {
+  sourceEditionId: string;
+  sourceSegmentId?: string;
+  sourcePageNum?: number;
+  targetEditionId?: string;
+}
+
 export type ParallelBlockState = "collapsed" | "expanded" | "flipped";
 
 export function makeParallelKey(
@@ -101,7 +108,9 @@ interface ReaderStore {
 
   activeSelection: SelectionContext | null;
   dictionaryQuery: string;
+  dictionaryContext: DictionaryLookupContext | null;
   setDictionaryQuery: (query: string) => void;
+  setDictionaryContext: (ctx: DictionaryLookupContext | null) => void;
   pendingJump: PendingJump | null;
   jumpReturn: JumpReturnOrigin | null;
   setJumpReturn: (origin: JumpReturnOrigin | null) => void;
@@ -181,23 +190,47 @@ let _saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 let saving: Promise<void> | undefined;
 let _navSeq = 0;
+let _refreshEditionsSeq = 0;
 
 // A tab can go away before the normal scroll debounce fires.
 export function flushReadingState() {
   if (_saveTimer) void useReaderStore.getState().persistReadingState();
 }
 
+export function getEffectivePageCount(
+  doc: { source_type?: string; page_count?: number; reflow_overlay?: { page_count: number; page_mapped: boolean } | null } | null | undefined,
+  renderMode: "pdf" | "reflow" = "reflow"
+): number {
+  if (!doc) return 1;
+  if (
+    renderMode === "reflow" &&
+    doc.source_type === "pdf" &&
+    doc.reflow_overlay &&
+    !doc.reflow_overlay.page_mapped &&
+    doc.reflow_overlay.page_count > 0
+  ) {
+    return doc.reflow_overlay.page_count;
+  }
+  return Math.max(1, doc.page_count ?? 1);
+}
+
 function editionPageCount(
   manifest: BookManifest | null,
   editions: EditionSummary[],
-  editionId: string
+  editionId: string,
+  renderMode: "pdf" | "reflow" = "reflow"
 ): number {
   if (!manifest) return 1;
-  if (editionId === "primary") return manifest.primary_doc.page_count;
-  const fromSummary = editions.find((e) => e.edition_id === editionId);
-  if (fromSummary) return fromSummary.page_count;
+  if (editionId === "primary") {
+    return getEffectivePageCount(manifest.primary_doc, renderMode);
+  }
   const fromManifest = manifest.editions?.find((e) => e.edition_id === editionId);
-  return fromManifest?.doc.page_count ?? manifest.primary_doc.page_count;
+  if (fromManifest) {
+    return getEffectivePageCount(fromManifest.doc, renderMode);
+  }
+  const fromSummary = editions.find((e) => e.edition_id === editionId);
+  if (fromSummary) return Math.max(1, fromSummary.page_count);
+  return getEffectivePageCount(manifest.primary_doc, renderMode);
 }
 
 function pickDefaultCompareEdition(
@@ -304,6 +337,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   activeSelection: null,
   dictionaryQuery: "",
+  dictionaryContext: null,
   pendingJump: null,
   jumpReturn: null,
 
@@ -459,6 +493,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   setDictionaryQuery: (dictionaryQuery) => set({ dictionaryQuery }),
+  setDictionaryContext: (dictionaryContext) => set({ dictionaryContext }),
   setActiveSelection: (activeSelection) => set({ activeSelection }),
   setJumpReturn: (jumpReturn) => set({ jumpReturn }),
   setActiveThreadId: (activeThreadId) => {
@@ -467,11 +502,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   refreshEditions: async (bookId) => {
+    const seq = ++_refreshEditionsSeq;
     const [nextManifest, nextEditions] = await Promise.all([
       api.getBook(bookId),
       api.listEditions(bookId),
     ]);
-    if (get().activeBookId !== bookId) return [];
+    if (_refreshEditionsSeq !== seq || get().activeBookId !== bookId) return [];
     const curActive = get().activeEditionId;
     const activeStillExists =
       curActive === "primary" || nextEditions.some((e) => e.edition_id === curActive);
@@ -480,11 +516,19 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       nextEditions,
       get().compareEditionId
     );
-    set({
+    const maxPages = editionPageCount(nextManifest, nextEditions, activeStillExists ? curActive : "primary", "reflow");
+    set((cur) => ({
       manifest: nextManifest,
       editions: nextEditions,
       compareEditionId: nextCompare,
-    });
+      panes: {
+        ...cur.panes,
+        primary: {
+          ...cur.panes.primary,
+          currentPage: Math.max(1, Math.min(maxPages, cur.panes.primary.currentPage)),
+        },
+      },
+    }));
     if (!activeStillExists) {
       await get().setActiveEdition("primary", get().lastPrimaryPage);
     }
@@ -529,6 +573,8 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       interleavedMode: false,
       toc: nextToc,
       activeSelection: null,
+      dictionaryQuery: "",
+      dictionaryContext: null,
       jumpReturn: null,
       lastPrimaryPage:
         cur.activeEditionId === "primary" ? cur.panes.primary.currentPage : cur.lastPrimaryPage,
@@ -581,7 +627,10 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   bumpContentRevision: () => {
-    set((s) => ({ contentRevision: s.contentRevision + 1 }));
+    set((s) => ({
+      contentRevision: s.contentRevision + 1,
+      dictionaryContext: null,
+    }));
   },
 
   loadModels: async () => {
@@ -707,6 +756,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       activeRightTab: readingState.active_right_tab || (manifest.primary_doc.has_text_layer ? "qa" : "marginalia"),
       activeSelection: null,
       dictionaryQuery: "",
+  dictionaryContext: null,
       jumpReturn: null,
       panes: {
         primary: {
@@ -813,6 +863,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       lastPrimaryPage: 1,
       activeSelection: null,
       dictionaryQuery: "",
+  dictionaryContext: null,
       pendingJump: null,
       jumpReturn: null,
     });

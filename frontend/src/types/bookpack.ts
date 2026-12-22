@@ -8,6 +8,16 @@ export type EvidenceTier =
 
 export type DocSlot = "primary" | "companion";
 
+export interface ReflowOverlayInfo {
+  abs_path: string;
+  sha256: string;
+  filename: string;
+  page_count: number;
+  page_mapped: boolean;
+  ignore_page_markers?: boolean;
+  updated_at: string;
+}
+
 export interface DocSlotInfo {
   slot: string;
   source_type: "pdf" | "epub" | "markdown";
@@ -28,6 +38,7 @@ export interface DocSlotInfo {
     | "ocr_headings"
     | "projected";
   extracted_at: string;
+  reflow_overlay?: ReflowOverlayInfo | null;
 }
 
 export interface EditionEntry {
@@ -65,6 +76,8 @@ export interface EditionSummary {
   segment_count: number;
   alignment_status: "none" | "ready" | "stale";
   alignment_strategy?: string | null;
+  has_reflow_overlay?: boolean;
+  reflow_overlay_name?: string | null;
 }
 
 export interface SourceSpan {
@@ -250,11 +263,22 @@ export interface TocDocument {
   nodes: TocNode[];
 }
 
+export type InlineStyleKind = "em" | "strong" | "sup" | "sub" | "code";
+
+export interface InlineStyleSpan {
+  start: number;
+  end: number;
+  style: InlineStyleKind;
+}
+
 export interface PageBlock {
   block_id: string;
-  kind: "heading" | "paragraph" | "footnote" | "header_footer";
+  kind: "heading" | "paragraph" | "quote" | "list_item" | "table" | "footnote" | "header_footer";
   text: string;
   bbox: number[];
+  level?: number | null;
+  inline_styles?: InlineStyleSpan[] | null;
+  table_rows?: string[][] | null;
 }
 
 export interface PageData {
@@ -267,7 +291,7 @@ export interface PageData {
   blocks: PageBlock[];
 }
 
-export type ReflowBlockKind = "heading" | "paragraph" | "quote" | "footnote";
+export type ReflowBlockKind = "heading" | "paragraph" | "quote" | "list_item" | "table" | "footnote";
 
 export interface ReflowBlock {
   block_id: string;
@@ -281,13 +305,15 @@ export interface ReflowBlock {
   segment_id?: string | null;
   fragment_index?: number;
   fragment_count?: number;
+  inline_styles?: InlineStyleSpan[];
+  table_rows?: string[][];
 }
 
 export interface InlineNoteItem {
   label: string;
   raw_marker: string;
   text: string;
-  source: "page_footnote" | "chapter_endnote" | "epub_note" | "endnote_backref";
+  source: "page_footnote" | "chapter_endnote" | "epub_note" | "markdown_note" | "endnote_backref";
   target_page: number;
   block_id?: string | null;
   body_marker?: string | null;
@@ -302,6 +328,7 @@ export interface ReflowPage {
   ocr_revision?: string | null;
   blocks: ReflowBlock[];
   notes?: InlineNoteItem[];
+  from_overlay?: boolean;
 }
 
 export interface ChapterBrief {
@@ -593,6 +620,7 @@ export interface SearchHit {
   chapter_node_id?: string | null;
   snippet: string;
   bbox?: number[] | null;
+  source_kind?: "pdf" | "overlay_mapped" | "overlay_unmapped" | "epub" | "markdown" | null;
 }
 
 export interface ModelPreset extends ModelTarget {
@@ -883,4 +911,69 @@ export interface UpdateCheckResult {
   checked_at?: number | null;
   cached: boolean;
   message?: string | null;
+}
+
+export interface TermSpanHighlight {
+  start: number;
+  end: number;
+  matched_text: string;
+  canonical_term: string;
+  source_label: string;
+  gloss: string;
+}
+
+export interface TermCandidateSummary {
+  canonical_term: string;
+  zh: string;
+  source_label: string;
+  gloss: string;
+  matched_in_segment: boolean;
+}
+
+export interface TermBookExample {
+  edition_id: string;
+  edition_label: string;
+  page_num: number;
+  page_label: string;
+  segment_id: string;
+  matched_text: string;
+  canonical_term: string;
+  snippet: string;
+  match_start: number;
+  match_end: number;
+  paired_snippet: string;
+  paired_page_num?: number | null;
+}
+
+export interface TermContextLookupRequest {
+  query: string;
+  source_edition_id?: string;
+  source_segment_id?: string | null;
+  source_page_num?: number | null;
+  target_edition_id?: string | null;
+  extra_terms?: { original: string; preferred: string }[];
+  max_examples?: number;
+}
+
+export interface TermContextLookupResult {
+  query: string;
+  query_is_cjk: boolean;
+  source_edition_id: string;
+  source_segment_id?: string | null;
+  source_page_num?: number | null;
+  target_edition_id?: string | null;
+  target_edition_label: string;
+  target_pages: number[];
+  target_page_labels: string[];
+  aligned_text: string;
+  matched_sentence: string;
+  sentence_spans: TermSpanHighlight[];
+  aligned_spans: TermSpanHighlight[];
+  matched_terms: string[];
+  candidates: TermCandidateSummary[];
+  examples_edition_id: string;
+  examples_edition_label: string;
+  examples_total: number;
+  examples: TermBookExample[];
+  notice: string;
 }

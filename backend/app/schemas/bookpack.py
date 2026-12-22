@@ -17,6 +17,18 @@ class EvidenceTier(str, Enum):
     MODEL_INFERENCE = "model_inference"  # [外部背景/模型解释]
 
 
+class ReflowOverlayInfo(BaseModel):
+    """绑定在 PDF 版本上的外部精排 Markdown 覆盖层元数据。"""
+
+    abs_path: str
+    sha256: str
+    filename: str = ""
+    page_count: int = 0
+    page_mapped: bool = False
+    ignore_page_markers: bool = False
+    updated_at: str
+
+
 class DocSlotInfo(BaseModel):
     """单文档槽位元数据（primary、companion 与 editions 共用同构契约）。"""
 
@@ -40,6 +52,7 @@ class DocSlotInfo(BaseModel):
         "projected",
     ] = "pdf_outline"
     extracted_at: str
+    reflow_overlay: ReflowOverlayInfo | None = None
 
 
 class AlignmentMeta(BaseModel):
@@ -115,6 +128,8 @@ class EditionSummary(BaseModel):
     segment_count: int = 0
     alignment_status: Literal["none", "ready", "stale"] = "none"
     alignment_strategy: str | None = None
+    has_reflow_overlay: bool = False
+    reflow_overlay_name: str | None = None
 
 
 class BookManifest(BaseModel):
@@ -175,8 +190,17 @@ class TocDocument(BaseModel):
     nodes: list[TocNode] = Field(default_factory=list)
 
 
-BlockKind = Literal["heading", "paragraph", "footnote", "header_footer"]
-ReflowBlockKind = Literal["heading", "paragraph", "quote", "footnote"]
+InlineStyleKind = Literal["em", "strong", "sup", "sub", "code"]
+
+
+class InlineStyleSpan(BaseModel):
+    start: int = Field(ge=0)
+    end: int = Field(ge=1)
+    style: InlineStyleKind
+
+
+BlockKind = Literal["heading", "paragraph", "quote", "list_item", "table", "footnote", "header_footer"]
+ReflowBlockKind = Literal["heading", "paragraph", "quote", "list_item", "table", "footnote"]
 
 
 class PageBlock(BaseModel):
@@ -184,6 +208,9 @@ class PageBlock(BaseModel):
     kind: BlockKind = "paragraph"
     text: str
     bbox: list[float]  # 归一化 [x0, y0, x1, y1], 0..1
+    level: int | None = None
+    inline_styles: list[InlineStyleSpan] | None = None
+    table_rows: list[list[str]] | None = None
 
 
 class ReflowBlock(BaseModel):
@@ -198,13 +225,15 @@ class ReflowBlock(BaseModel):
     segment_id: str | None = None
     fragment_index: int = 0
     fragment_count: int = 1
+    inline_styles: list[InlineStyleSpan] = Field(default_factory=list)
+    table_rows: list[list[str]] = Field(default_factory=list)
 
 
 class InlineNoteItem(BaseModel):
     label: str
     raw_marker: str
     text: str
-    source: Literal["page_footnote", "chapter_endnote", "epub_note", "endnote_backref"] = "page_footnote"
+    source: Literal["page_footnote", "chapter_endnote", "epub_note", "markdown_note", "endnote_backref"] = "page_footnote"
     target_page: int
     block_id: str | None = None
     body_marker: str | None = None
@@ -219,6 +248,7 @@ class ReflowPage(BaseModel):
     page_role: Literal["body", "copyright", "toc", "abbreviations", "frontmatter_sparse"] = "body"
     blocks: list[ReflowBlock] = Field(default_factory=list)
     notes: list[InlineNoteItem] = Field(default_factory=list)
+    from_overlay: bool = False
 
 
 class PageData(BaseModel):

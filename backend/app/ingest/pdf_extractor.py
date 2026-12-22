@@ -14,6 +14,7 @@ from app.schemas.bookpack import (
     BlockKind,
     BookManifest,
     DocSlotInfo,
+    InlineStyleSpan,
     PAGE_EXTRACTION_VERSION,
     PageBlock,
     PageData,
@@ -31,6 +32,10 @@ _DE_HINT_RE = re.compile(r"[äöüßÄÖÜ]|\b(der|die|das|und|nicht|ist|des|dem
 _FR_HINT_RE = re.compile(r"[éèêëàâùûôîïç]|\b(les|des|une|est|dans|pour|avec)\b", re.IGNORECASE)
 _BOLD_FONT_RE = re.compile(
     r"(?:bold|black|heavy|semibold|demibold|demi|simhei|heiti|fzh|黑体|粗体|雅黑|^黑$)",
+    re.IGNORECASE,
+)
+_ITALIC_FONT_RE = re.compile(
+    r"(?:italic|oblique|slant|kursiv|\bital\b)",
     re.IGNORECASE,
 )
 _SENTENCE_END_RE = re.compile(r"[。！？；.?!;:,，、…—]$")
@@ -152,11 +157,38 @@ def _split_columns(block: dict):
         yield {**block, "lines": group, "bbox": tuple(rect)}
 
 
+def _merge_style_spans(text: str, spans: list[InlineStyleSpan]) -> list[InlineStyleSpan]:
+    """Merge adjacent identical style spans (bridging single spaces) and clamp to text bounds."""
+    limit = len(text)
+    if limit <= 0 or not spans:
+        return []
+    by_style: dict[str, list[tuple[int, int]]] = {}
+    for sp in spans:
+        s = max(0, min(limit, sp.start))
+        e = max(s, min(limit, sp.end))
+        if e > s:
+            by_style.setdefault(sp.style, []).append((s, e))
+    merged: list[InlineStyleSpan] = []
+    for style, pairs in by_style.items():
+        pairs.sort()
+        cur_s, cur_e = pairs[0]
+        for s, e in pairs[1:]:
+            gap = text[cur_e:s]
+            if s <= cur_e or (style in ("em", "strong") and gap in (" ", "\u00a0")):
+                cur_e = max(cur_e, e)
+            else:
+                merged.append(InlineStyleSpan(start=cur_s, end=cur_e, style=style))  # type: ignore[arg-type]
+                cur_s, cur_e = s, e
+        merged.append(InlineStyleSpan(start=cur_s, end=cur_e, style=style))  # type: ignore[arg-type]
+    merged.sort(key=lambda sp: (sp.start, sp.end, sp.style))
+    return merged
+
+
 def _extract_block_features(
     raw_block: dict,
-) -> tuple[str, float, float, str, bool, int]:
-    """从 PyMuPDF dict block 提取连字符修复后文本、中位/最大字号、主字体、是否粗体与字符数。"""
-    lines_out: list[str] = []
+) -> tuple[str, float, float, str, bool, int, list[InlineStyleSpan]]:
+    """从 PyMuPDF dict block 提取连字符修复后文本、中位/最大字号、主字体、是否粗体、字符数与行内样式。"""
+    lines_out: list[tuple[str, list[InlineStyleSpan]]] = []
     sizes: list[float] = []
     font_weights: dict[str, int] = {}
     bold_chars = 0
@@ -164,47 +196,130 @@ def _extract_block_features(
 
     for line in raw_block.get("lines", []):
         spans = line.get("spans", [])
+        line_sizes: list[float] = []
+        line_mids: list[float] = []
+        for sp in spans:
+            t = sp.get("text", "")
+            if not t.strip():
+                continue
+            sz = sp.get("size")
+            if isinstance(sz, (int, float)) and sz > 0:
+                line_sizes.append(float(sz))
+            bbox = sp.get("bbox")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                line_mids.append((float(bbox[1]) + float(bbox[3])) / 2.0)
+        line_med_sz = statistics.median(line_sizes) if line_sizes else 10.5
+        line_mid_y = statistics.median(line_mids) if line_mids else 0.0
+        line_h = max(line_med_sz, 1.0)
+
         parts: list[str] = []
+        raw_line_styles: list[InlineStyleSpan] = []
+        cur_pos = 0
         for sp in spans:
             txt = sp.get("text", "")
-            if txt:
-                parts.append(txt)
-                sz = sp.get("size")
-                if isinstance(sz, (int, float)) and sz > 0:
-                    sizes.append(float(sz))
-                non_ws = len(re.sub(r"\s+", "", txt))
-                if non_ws > 0:
-                    total_chars += non_ws
-                    font_name = _decode_pdf_font_name(str(sp.get("font") or ""))
-                    if font_name:
-                        font_weights[font_name] = font_weights.get(font_name, 0) + non_ws
-                    flags = int(sp.get("flags") or 0)
-                    if (flags & 16) or (font_name and _BOLD_FONT_RE.search(font_name)):
-                        bold_chars += non_ws
-        joined = "".join(parts).strip()
+            if not txt:
+                continue
+            sp_start = cur_pos
+            parts.append(txt)
+            cur_pos += len(txt)
+            sz = sp.get("size")
+            if isinstance(sz, (int, float)) and sz > 0:
+                sizes.append(float(sz))
+            non_ws = len(re.sub(r"\s+", "", txt))
+            if non_ws > 0:
+                total_chars += non_ws
+                font_name = _decode_pdf_font_name(str(sp.get("font") or ""))
+                if font_name:
+                    font_weights[font_name] = font_weights.get(font_name, 0) + non_ws
+                flags = int(sp.get("flags") or 0)
+                is_sp_bold = bool((flags & 16) or (font_name and _BOLD_FONT_RE.search(font_name)))
+                is_sp_italic = bool((flags & 2) or (font_name and _ITALIC_FONT_RE.search(font_name)))
+                if is_sp_bold:
+                    bold_chars += non_ws
+                sp_sz = float(sz) if isinstance(sz, (int, float)) and sz > 0 else line_med_sz
+                bbox = sp.get("bbox")
+                sp_mid_y = (
+                    (float(bbox[1]) + float(bbox[3])) / 2.0
+                    if isinstance(bbox, (list, tuple)) and len(bbox) == 4
+                    else line_mid_y
+                )
+                is_sup = bool(flags & 1) or (
+                    non_ws <= 6
+                    and sp_sz <= line_med_sz * 0.78
+                    and sp_mid_y < line_mid_y - line_h * 0.14
+                )
+                is_sub = (
+                    not is_sup
+                    and non_ws <= 10
+                    and sp_sz <= line_med_sz * 0.78
+                    and sp_mid_y > line_mid_y + line_h * 0.14
+                )
+                if is_sp_italic:
+                    raw_line_styles.append(InlineStyleSpan(start=sp_start, end=cur_pos, style="em"))
+                if is_sp_bold:
+                    raw_line_styles.append(InlineStyleSpan(start=sp_start, end=cur_pos, style="strong"))
+                if is_sup:
+                    raw_line_styles.append(InlineStyleSpan(start=sp_start, end=cur_pos, style="sup"))
+                elif is_sub:
+                    raw_line_styles.append(InlineStyleSpan(start=sp_start, end=cur_pos, style="sub"))
+
+        raw_joined = "".join(parts)
+        lead_ws = len(raw_joined) - len(raw_joined.lstrip())
+        joined = raw_joined.strip()
         if joined:
-            lines_out.append(joined)
-    # 轻量修复西文行尾连字符断词
-    merged_lines: list[str] = []
-    for ln in lines_out:
+            trimmed_styles: list[InlineStyleSpan] = []
+            for st in raw_line_styles:
+                s = max(0, st.start - lead_ws)
+                e = min(len(joined), st.end - lead_ws)
+                if e > s:
+                    trimmed_styles.append(InlineStyleSpan(start=s, end=e, style=st.style))
+            lines_out.append((joined, trimmed_styles))
+
+    # 轻量修复西文行尾连字符断词并同步映射行内样式偏移
+    merged_lines: list[tuple[str, list[InlineStyleSpan]]] = []
+    for ln_txt, ln_styles in lines_out:
         if (
             merged_lines
-            and merged_lines[-1].endswith("-")
-            and len(merged_lines[-1]) >= 2
-            and merged_lines[-1][-2].isalpha()
-            and ln[:1].isalpha()
+            and merged_lines[-1][0].endswith("-")
+            and len(merged_lines[-1][0]) >= 2
+            and merged_lines[-1][0][-2].isalpha()
+            and ln_txt[:1].isalpha()
         ):
-            merged_lines[-1] = merged_lines[-1][:-1] + ln
+            prev_txt, prev_styles = merged_lines[-1]
+            cut = len(prev_txt) - 1
+            new_prev_styles = [
+                InlineStyleSpan(start=st.start, end=min(st.end, cut), style=st.style)
+                for st in prev_styles
+                if st.start < cut
+            ]
+            shifted_cur = [
+                InlineStyleSpan(start=st.start + cut, end=st.end + cut, style=st.style)
+                for st in ln_styles
+            ]
+            merged_lines[-1] = (prev_txt[:-1] + ln_txt, new_prev_styles + shifted_cur)
         else:
-            merged_lines.append(ln)
-    text = "\n".join(merged_lines).strip()
+            merged_lines.append((ln_txt, ln_styles))
+
+    out_parts: list[str] = []
+    all_styles: list[InlineStyleSpan] = []
+    offset = 0
+    for idx, (ln_txt, ln_styles) in enumerate(merged_lines):
+        if idx > 0:
+            out_parts.append("\n")
+            offset += 1
+        out_parts.append(ln_txt)
+        for st in ln_styles:
+            all_styles.append(InlineStyleSpan(start=st.start + offset, end=st.end + offset, style=st.style))
+        offset += len(ln_txt)
+
+    text = "".join(out_parts).strip()
     median_size = statistics.median(sizes) if sizes else 10.5
     max_size = max(sizes) if sizes else median_size
     dominant_font = (
         max(font_weights.items(), key=lambda kv: kv[1])[0] if font_weights else ""
     )
     is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.5
-    return text, median_size, max_size, dominant_font, is_bold, total_chars
+    return text, median_size, max_size, dominant_font, is_bold, total_chars, _merge_style_spans(text, all_styles)
 
 
 def _sort_blocks_reading_order(blocks: list[dict], page_width: float) -> list[dict]:
@@ -503,7 +618,7 @@ def extract_pdf_book(
             chunks = (part for raw in page_dict.get("blocks", [])
                       if raw.get("type", 0) == 0 for part in _split_columns(raw))
             for blk in chunks:
-                txt, med_sz, max_sz, dom_font, is_bold, n_chars = _extract_block_features(blk)
+                txt, med_sz, max_sz, dom_font, is_bold, n_chars, inline_styles = _extract_block_features(blk)
                 if not txt:
                     continue
                 total_non_ws_chars += n_chars
@@ -518,6 +633,7 @@ def extract_pdf_book(
                         "size": max_sz if len(txt) <= 90 else med_sz,
                         "font": dom_font,
                         "is_bold": is_bold,
+                        "inline_styles": inline_styles,
                     }
                 )
             sorted_blocks = _sort_blocks_reading_order(text_blocks, w)
@@ -560,6 +676,7 @@ def extract_pdf_book(
                         kind=kind,
                         text=blk["text"],
                         bbox=nbbox,
+                        inline_styles=(blk.get("inline_styles") or None) if kind != "heading" else None,
                     )
                 )
                 if kind != "header_footer":

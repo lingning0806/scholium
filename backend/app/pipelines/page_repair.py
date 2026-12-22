@@ -13,6 +13,8 @@ from pydantic import BaseModel
 
 from app.storage.local_files import is_placeholder
 from app.ingest.epub_extractor import extract_epub_book
+from app.ingest.markdown_extractor import build_pdf_overlay_from_markdown, extract_markdown_book
+from app.storage.local_files import is_placeholder, reject_symlink_path
 from app.ingest.pdf_extractor import assign_chapter_ids, compute_sha256, extract_pdf_book
 from app.ingest.segments import build_segments_document
 from app.pipelines.citation_index import CitationIndex
@@ -72,11 +74,11 @@ def check_source(manifest: BookManifest, *, fresh: bool = False, edition_id: str
         if entry is None:
             raise MissingPDF(f"未找到版本原件记录: {edition_id}")
         source = entry.doc
-    expected_ext = ".epub" if source.source_type == "epub" else ".pdf"
-    label = "EPUB" if source.source_type == "epub" else "PDF"
+    allowed_exts = (".md", ".markdown") if source.source_type == "markdown" else (".epub",) if source.source_type == "epub" else (".pdf",)
+    label = "Markdown" if source.source_type == "markdown" else ("EPUB" if source.source_type == "epub" else "PDF")
     src_path = Path(source.abs_path)
     rev = _revision(src_path)
-    if not rev or not src_path.is_file() or src_path.suffix.lower() != expected_ext:
+    if not rev or not src_path.is_file() or src_path.suffix.lower() not in allowed_exts:
         raise MissingPDF(f"未找到本地原始 {label}，请恢复原文件或重新导入同一份 {label}")
     actual = compute_sha256(src_path) if fresh else _pdf_hash(src_path, rev)
     if not source.sha256 or actual != source.sha256:
@@ -145,7 +147,7 @@ def inspect_pages(
             edition_id=edition_id,
         )
     error = issue = None
-    label = "EPUB" if doc.source_type == "epub" else "PDF"
+    label = "Markdown" if doc.source_type == "markdown" else ("EPUB" if doc.source_type == "epub" else "PDF")
     try:
         check_source(manifest, edition_id=edition_id)
     except RepairConflict as exc:
@@ -192,11 +194,11 @@ def refresh_source_document(
         if manifest.book_id != book_id:
             raise RepairConflict("书包标识不匹配")
         old_doc = resolved.doc
-        expected_ext = ".epub" if old_doc.source_type == "epub" else ".pdf"
-        label = "EPUB" if old_doc.source_type == "epub" else "PDF"
+        allowed_exts = (".md", ".markdown") if old_doc.source_type == "markdown" else (".epub",) if old_doc.source_type == "epub" else (".pdf",)
+        label = "Markdown" if old_doc.source_type == "markdown" else ("EPUB" if old_doc.source_type == "epub" else "PDF")
         src_path = Path(replacement_path) if replacement_path is not None else Path(old_doc.abs_path)
         rev = _revision(src_path)
-        if not rev or not src_path.is_file() or src_path.suffix.lower() != expected_ext:
+        if not rev or not src_path.is_file() or src_path.suffix.lower() not in allowed_exts:
             raise MissingPDF(f"未找到本地原始 {label}，请恢复原文件或重新关联")
 
         actual_sha = compute_sha256(src_path)
@@ -206,6 +208,10 @@ def refresh_source_document(
         notes_by_page = None
         if old_doc.source_type == "epub":
             extracted, notes_by_page = extract_epub_book(
+                src_path, profile=manifest.profile, title_override=resolved.label
+            )
+        elif old_doc.source_type == "markdown":
+            extracted, notes_by_page = extract_markdown_book(
                 src_path, profile=manifest.profile, title_override=resolved.label
             )
         else:
@@ -228,6 +234,43 @@ def refresh_source_document(
         }
         if replacement_path is not None:
             doc_updates["abs_path"] = str(src_path)
+
+        new_overlay_doc = None
+        new_overlay_notes = None
+        clear_overlay = False
+        if old_doc.source_type == "pdf" and old_doc.reflow_overlay is not None:
+            prev_ov = old_doc.reflow_overlay
+            try:
+                ov_path = reject_symlink_path(Path(prev_ov.abs_path), "精排 Markdown 不允许为符号链接。")
+                if not ov_path.is_file() or is_placeholder(ov_path.stat()):
+                    raise ValueError("overlay unavailable")
+                ov_doc, ov_notes, ov_sha, ov_mapped = build_pdf_overlay_from_markdown(
+                    ov_path,
+                    pdf_page_count=fresh_doc.page_count,
+                    doc_slot=resolved.edition_id,
+                    source_sha256=fresh_doc.sha256,
+                    ignore_page_markers=prev_ov.ignore_page_markers,
+                )
+                if prev_ov.page_mapped and not ov_mapped:
+                    clear_overlay = True
+                else:
+                    new_overlay_doc = ov_doc
+                    new_overlay_notes = ov_notes
+                    doc_updates["reflow_overlay"] = prev_ov.model_copy(
+                        update={
+                            "abs_path": str(ov_path),
+                            "sha256": ov_sha,
+                            "page_count": ov_doc.page_count,
+                            "page_mapped": ov_mapped,
+                            "ignore_page_markers": prev_ov.ignore_page_markers,
+                            "updated_at": now,
+                        }
+                    )
+            except Exception:
+                clear_overlay = True
+            if clear_overlay:
+                doc_updates["reflow_overlay"] = None
+
         doc_copy = old_doc.model_copy(update=doc_updates)
 
         manifest_copy = manifest.model_copy(deep=True)
@@ -271,6 +314,8 @@ def refresh_source_document(
             pack_dir=root,
             ocr_root=store.ocr_root(book_id, resolved.edition_id),
             prev_doc=prev_segments,
+            overlay_doc_override=new_overlay_doc,
+            use_overlay_override=bool(old_doc.source_type == "pdf" and old_doc.reflow_overlay is not None),
         )
         changed_ids = collect_changed_segment_ids(prev_segments, rebuilt_segments)
 
@@ -287,6 +332,9 @@ def refresh_source_document(
             staged.save_pages(book_id, new_pages, slot=resolved.edition_id)
             if notes_by_page is not None:
                 staged.save_notes(book_id, notes_by_page, slot=resolved.edition_id)
+            if new_overlay_doc is not None and new_overlay_notes is not None:
+                staged.save_overlay_pages(book_id, new_overlay_doc, slot=resolved.edition_id)
+                staged.save_overlay_notes(book_id, new_overlay_notes, slot=resolved.edition_id)
             staged.save_segments(book_id, rebuilt_segments, resolved.edition_id)
             if resolved.edition_id == "primary" and new_smap is not None:
                 staged.save_structure_map(book_id, new_smap)
@@ -304,6 +352,11 @@ def refresh_source_document(
             ]
             if notes_by_page is not None:
                 replace_names.append(f"{slot_rel}/notes.json")
+            if new_overlay_doc is not None and new_overlay_notes is not None:
+                replace_names.extend([
+                    f"{slot_rel}/reflow_overlay_pages.json",
+                    f"{slot_rel}/reflow_overlay_notes.json",
+                ])
             if resolved.edition_id == "primary":
                 replace_names.extend([
                     "primary/structure_map.json",
@@ -324,6 +377,8 @@ def refresh_source_document(
                 staged_root = staged.pack_dir(book_id)
                 for name in replace_names:
                     os.replace(staged_root / name, root / name)
+                if clear_overlay:
+                    store.delete_overlay(book_id, slot=resolved.edition_id)
                 _pdf_hash.cache_clear()
                 _inspect.cache_clear()
                 CitationIndex.forget_history(store, book_id)
@@ -380,6 +435,8 @@ def repair_pages(store: PackStore, book_id: str) -> dict[str, int]:
         notes_by_page = None
         if manifest.primary_doc.source_type == "epub":
             extracted, notes_by_page = extract_epub_book(src_file, profile=manifest.profile, title_override=manifest.title)
+        elif manifest.primary_doc.source_type == "markdown":
+            extracted, notes_by_page = extract_markdown_book(src_file, profile=manifest.profile, title_override=manifest.title)
         else:
             extracted = extract_pdf_book(src_file, profile=manifest.profile, title_override=manifest.title)
         source = manifest.primary_doc

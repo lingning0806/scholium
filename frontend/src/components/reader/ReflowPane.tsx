@@ -2,13 +2,15 @@ import { BookOpenCheck, ChevronDown, ChevronUp, CornerUpLeft, FileImage, X } fro
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { CitationTarget } from "../../store/readerStore";
-import { makeParallelKey, useReaderStore, type ParallelBlockState } from "../../store/readerStore";
+import { getEffectivePageCount, makeParallelKey, useReaderStore, type ParallelBlockState } from "../../store/readerStore";
+import { buildCodePointToUtf16Table, mapCodePointRange } from "../../utils/unicodeOffsets";
 import {
   highlightEditionId,
   type DocSlot,
   type GlossaryEntry,
   type HighlightItem,
   type InlineNoteItem,
+  type InlineStyleSpan,
   type ParallelSegmentMatch,
   type ReflowBlock,
   type ReflowPage,
@@ -18,6 +20,7 @@ import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
 import { useReflowFullPageBreaks, useReflowTermHints } from "../common/ReadingSettings";
 import { watchOcrRevisions } from "./usePageOcr";
 import { QuickDefinition } from "./Dictionary";
+import { anchorSelectionPopover, TermContextCard } from "./TermContextCard";
 import { anchorNotePopover, InlineNotePopover, type InlineNoteAnchor } from "./InlineNotePopover";
 import { ParallelBlockCard } from "./ParallelBlockCard";
 import { StudyTools, type StudyDraftPrefill, type StudyHandle } from "./StudyTools";
@@ -34,6 +37,7 @@ interface PopoverState {
   y: number;
   below: boolean;
   width: number;
+  maxHeight: number;
   anchorRect: AnchorRect;
   selection: SelectionContext;
 }
@@ -75,6 +79,8 @@ interface NotePopoverState extends FloatingBox {
 interface TermPopoverState extends FloatingBox {
   blockId: string;
   entry: GlossaryEntry;
+  segmentId?: string;
+  pageNum?: number;
 }
 
 interface TermMatcher {
@@ -311,6 +317,50 @@ function pageMarks(page: ReflowPage, highlights: HighlightItem[], citation?: Cit
   return byBlock;
 }
 
+function renderStyledSlice(
+  text: string,
+  rangeStart: number,
+  rangeEnd: number,
+  styles: InlineStyleSpan[] | undefined,
+  keyPrefix: string
+): React.ReactNode {
+  const slice = text.slice(rangeStart, rangeEnd);
+  if (!styles?.length || rangeEnd <= rangeStart) return slice;
+  const local = styles
+    .map((sp) => ({
+      start: Math.max(rangeStart, sp.start),
+      end: Math.min(rangeEnd, sp.end),
+      style: sp.style,
+    }))
+    .filter((sp) => sp.end > sp.start);
+  if (!local.length) return slice;
+
+  const pts = new Set<number>([rangeStart, rangeEnd]);
+  for (const sp of local) {
+    pts.add(sp.start);
+    pts.add(sp.end);
+  }
+  const sortedPts = Array.from(pts).sort((a, b) => a - b);
+  const out: React.ReactNode[] = [];
+  for (let i = 0; i < sortedPts.length - 1; i++) {
+    const a = sortedPts[i];
+    const b = sortedPts[i + 1];
+    if (b <= a) continue;
+    let node: React.ReactNode = text.slice(a, b);
+    const active = new Set(
+      local.filter((sp) => sp.start <= a && sp.end >= b).map((sp) => sp.style)
+    );
+    const key = `${keyPrefix}-${a}-${b}`;
+    if (active.has("code")) node = <code key={`${key}-c`} className="reflow-inline-code">{node}</code>;
+    if (active.has("sub")) node = <sub key={`${key}-sub`}>{node}</sub>;
+    if (active.has("sup")) node = <sup key={`${key}-sup`}>{node}</sup>;
+    if (active.has("em")) node = <em key={`${key}-em`}>{node}</em>;
+    if (active.has("strong")) node = <strong key={`${key}-st`}>{node}</strong>;
+    out.push(node);
+  }
+  return out;
+}
+
 function renderMarkedText(
   text: string,
   spans: TextSpanMark[],
@@ -324,15 +374,26 @@ function renderMarkedText(
   onClickNote: (el: HTMLElement, pageNum: number, note: InlineNoteItem) => void,
   onClickBackref: (note: InlineNoteItem) => void,
   onClickTerm: (el: HTMLElement, blockId: string, entry: GlossaryEntry) => void,
-  onClickHighlight: (el: HTMLElement, hl: HighlightItem) => void
+  onClickHighlight: (el: HTMLElement, hl: HighlightItem) => void,
+  inlineStyles?: InlineStyleSpan[]
 ): React.ReactNode {
-  if (!spans.length) return text;
+  const cpTable = buildCodePointToUtf16Table(text);
+  const utf16Styles = inlineStyles?.length
+    ? inlineStyles.map((sp) => {
+        const [start, end] = mapCodePointRange(text.length, sp.start, sp.end, cpTable);
+        return { ...sp, start, end };
+      })
+    : inlineStyles;
+
+  if (!spans.length) return renderStyledSlice(text, 0, text.length, utf16Styles, blockId);
 
   const out: React.ReactNode[] = [];
   let cursor = 0;
   spans.forEach((m, idx) => {
-    if (m.start > cursor) out.push(text.slice(cursor, m.start));
-    const slice = text.slice(m.start, m.end);
+    if (m.start > cursor) {
+      out.push(renderStyledSlice(text, cursor, m.start, utf16Styles, `${blockId}-g${idx}`));
+    }
+    const slice = renderStyledSlice(text, m.start, m.end, utf16Styles, `${blockId}-m${idx}`);
     if (m.kind === "citation") {
       out.push(
         <mark key={`c-${idx}-${citationNonce}`} data-reflow-citation="true">
@@ -429,7 +490,9 @@ function renderMarkedText(
     }
     cursor = m.end;
   });
-  if (cursor < text.length) out.push(text.slice(cursor));
+  if (cursor < text.length) {
+    out.push(renderStyledSlice(text, cursor, text.length, inlineStyles, `${blockId}-tail`));
+  }
   return out;
 }
 
@@ -465,7 +528,7 @@ export function ReflowPane({
   const termHintsEnabled = useReflowTermHints();
   const fullPageBreaks = useReflowFullPageBreaks();
   const { setCurrentPage, setActiveSelection, setRightCollapsed, setActiveRightTab,
-    setDictionaryQuery, jumpToPage, jumpToEditionPage, refreshHighlights, setJumpReturn,
+    setDictionaryQuery, setDictionaryContext, jumpToPage, jumpToEditionPage, refreshHighlights, setJumpReturn,
     setSegmentParallelState, bumpParallelRevision } = useReaderStore.getState();
 
   const handleOpenSourcePage = useCallback(
@@ -487,8 +550,11 @@ export function ReflowPane({
       : slot === "primary"
         ? manifest?.primary_doc
         : manifest?.companion_doc;
-  const isEpub = doc?.source_type === "epub";
-  const pageCount = doc?.page_count ?? 1;
+  const isMarkdown = doc?.source_type === "markdown";
+  const isEpub = doc?.source_type === "epub" || isMarkdown;
+  const hasOverlay = Boolean(!isEpub && doc?.reflow_overlay);
+  const hasMappedOverlay = Boolean(hasOverlay && doc?.reflow_overlay?.page_mapped);
+  const pageCount = getEffectivePageCount(doc, "reflow");
   const compareSummary = editions.find(
     (e) =>
       e.edition_id === compareEditionId &&
@@ -988,9 +1054,11 @@ export function ReflowPane({
       setNotePopover(null);
       setPopover(null);
       setInlineNote(null);
+      const segId = el.closest<HTMLElement>("[data-segment-id]")?.dataset.segmentId || undefined;
+      const pgNum = Number(el.closest<HTMLElement>("[data-reflow-page]")?.dataset.reflowPage) || undefined;
       setTermPopover((cur) => {
         if (cur?.blockId === blockId && cur.entry.id === entry.id) return null;
-        return { ...anchorFloatingBox(el.getBoundingClientRect()), blockId, entry };
+        return { ...anchorFloatingBox(el.getBoundingClientRect()), blockId, entry, segmentId: segId, pageNum: pgNum };
       });
     },
     [clearHoverTimers]
@@ -1137,18 +1205,10 @@ export function ReflowPane({
     const first = rawRects[0] ?? range.getBoundingClientRect();
     const last = rawRects.at(-1) ?? first;
     const pane = containerRef.current.getBoundingClientRect();
-    const above = first.top - 9;
-    const below = above < pane.top + 152 && last.bottom + 152 <= pane.bottom;
-    const width = Math.min(356, pane.width - 12);
-    const y = below ? last.bottom + 7 : Math.max(pane.top + 39, above);
+    const hasContextCard = txt.length <= 32 && !/[\r\n]/.test(txt);
+    const pos = anchorSelectionPopover(first, last, pane, hasContextCard);
     setPopover({
-      x: Math.max(
-        pane.left + width / 2 + 6,
-        Math.min(pane.right - width / 2 - 6, first.left + first.width / 2)
-      ),
-      below,
-      width,
-      y,
+      ...pos,
       anchorRect: {
         left: first.left,
         top: first.top,
@@ -1239,7 +1299,14 @@ export function ReflowPane({
 
   const handleSearchTerm = () => {
     if (!popover) return;
-    setDictionaryQuery(popover.selection.selected_text.trim().slice(0, 100));
+    const sel = popover.selection;
+    setDictionaryContext({
+      sourceEditionId: sel.edition_id ?? editionId,
+      sourceSegmentId: sel.segment_id ?? undefined,
+      sourcePageNum: sel.page_num,
+      targetEditionId: compareEditionId ?? undefined,
+    });
+    setDictionaryQuery(sel.selected_text.trim().slice(0, 100));
     setRightCollapsed(false);
     setActiveRightTab("glossary");
     setPopover(null);
@@ -1446,7 +1513,8 @@ export function ReflowPane({
                         handleClickNote,
                         handleClickBackref,
                         handleClickTerm,
-                        handleClickHighlight
+                        handleClickHighlight,
+                        blk.inline_styles
                       )}
                     </>
                   );
@@ -1507,7 +1575,7 @@ export function ReflowPane({
 
                   let renderedEl: React.ReactNode;
                   if (blk.kind === "heading") {
-                    const Tag = blk.level <= 1 ? "h2" : "h3";
+                    const Tag = blk.level <= 1 ? "h2" : blk.level === 2 ? "h3" : "h4";
                     renderedEl = (
                       <Tag key={blk.block_id} {...commonProps}>
                         {content}
@@ -1518,6 +1586,38 @@ export function ReflowPane({
                       <blockquote key={blk.block_id} {...commonProps}>
                         {content}
                       </blockquote>
+                    );
+                  } else if (blk.kind === "list_item") {
+                    renderedEl = (
+                      <div key={blk.block_id} {...commonProps} className="reflow-list-item">
+                        {content}
+                      </div>
+                    );
+                  } else if (blk.kind === "table" && blk.table_rows?.length) {
+                    const [headRow, ...bodyRows] = blk.table_rows;
+                    renderedEl = (
+                      <div key={blk.block_id} {...commonProps} className="reflow-table-wrap">
+                        <table className="reflow-table">
+                          {bodyRows.length > 0 && headRow ? (
+                            <thead>
+                              <tr>
+                                {headRow.map((cell, ci) => (
+                                  <th key={ci}>{cell}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                          ) : null}
+                          <tbody>
+                            {(bodyRows.length > 0 ? bodyRows : blk.table_rows).map((row, ri) => (
+                              <tr key={ri}>
+                                {row.map((cell, ci) => (
+                                  <td key={ci}>{cell}</td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
                     );
                   } else if (blk.kind === "footnote") {
                     renderedEl = (
@@ -1606,21 +1706,45 @@ export function ReflowPane({
                   );
                 };
 
+                const isQuietBreak =
+                  !fullPageBreaks &&
+                  prevPg !== null &&
+                  pg.source !== "scan_only" &&
+                  pg.source !== "ocr_machine" &&
+                  pg.chapter_title === prevPg.chapter_title;
+                const pageTagText = isMarkdown
+                  ? `MD · p.${pg.page_label || pg.page_num}`
+                  : isEpub
+                    ? `EPUB · p.${pg.page_num}`
+                    : hasMappedOverlay
+                      ? pg.from_overlay
+                        ? `PDF p.${pg.page_num} · 精排`
+                        : `PDF p.${pg.page_num}`
+                      : hasOverlay
+                        ? `MD 精排 · p.${pg.page_num}`
+                        : `PDF p.${pg.page_num}`;
+
                 return (
                   <section
                     key={pg.page_num}
                     data-reflow-page={pg.page_num}
                     data-ocr-revision={pg.ocr_revision ?? undefined}
                     data-seamless-continuation={isSeamlessContinuation ? "true" : undefined}
-                    className={isSeamlessContinuation ? "!mt-2 space-y-4" : "space-y-4"}
+                    className={
+                      isSeamlessContinuation
+                        ? "!mt-1 space-y-4"
+                        : isQuietBreak
+                          ? "!mt-3 space-y-4"
+                          : "space-y-4"
+                    }
                   >
-                    {/* 页码分界条（支持一键回跳核对原页） */}
+                    {/* 页码分界条（连续阅读模式下淡化为页边小标，不割裂正文） */}
                     <div
                       data-reflow-page-header="true"
-                      data-compact={isSeamlessContinuation ? "true" : undefined}
+                      data-compact={isQuietBreak || isSeamlessContinuation ? "true" : undefined}
                       className={
-                        isSeamlessContinuation
-                          ? "flex flex-wrap items-center justify-between gap-2 border-b border-dashed pb-0.5 text-[10px] opacity-75 font-index select-none"
+                        isQuietBreak || isSeamlessContinuation
+                          ? "flex items-center justify-end gap-2 text-[10px] opacity-60 hover:opacity-100 transition-opacity font-index select-none -mb-2"
                           : "flex flex-wrap items-center justify-between gap-2 border-b pb-1.5 text-[11px] font-index select-none"
                       }
                       style={{
@@ -1630,9 +1754,9 @@ export function ReflowPane({
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <span style={{ color: "var(--accent-vermilion)" }}>
-                          {isEpub ? `EPUB · p.${pg.page_num}` : `PDF p.${pg.page_num}`}
+                          {pageTagText}
                         </span>
-                        {!isSeamlessContinuation && pg.chapter_title ? (
+                        {!(isQuietBreak || isSeamlessContinuation) && pg.chapter_title ? (
                           <span className="truncate font-sans">{pg.chapter_title}</span>
                         ) : null}
                         {pg.source === "ocr_reviewed" && (
@@ -1646,7 +1770,7 @@ export function ReflowPane({
                           </span>
                         )}
                       </div>
-                      {!isEpub && (
+                      {!isEpub && (!hasOverlay || hasMappedOverlay) && (
                         <button
                           type="button"
                           onClick={() => onSwitchToPdf(pg.page_num)}
@@ -1732,9 +1856,9 @@ export function ReflowPane({
               "fixed z-50 -translate-x-1/2 flex items-center gap-1 text-sm " +
               (popover.below ? "flex-col" : "-translate-y-full flex-col-reverse")
             }
-            style={{ left: popover.x, top: popover.y, width: popover.width }}
+            style={{ left: popover.x, top: popover.y, width: popover.width, maxHeight: popover.maxHeight }}
           >
-            <div className="flex flex-wrap justify-center items-center gap-1 px-1 py-1 shadow-sm rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
+            <div className="flex shrink-0 flex-wrap justify-center items-center gap-1 px-1 py-1 shadow-sm rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
               <button
                 type="button"
                 onClick={handleAskSelection}
@@ -1788,6 +1912,27 @@ export function ReflowPane({
               text={popover.selection.selected_text}
               expand={handleSearchTerm}
             />
+            {popover.selection.selected_text.trim().length <= 32 &&
+              !/[\r\n]/.test(popover.selection.selected_text.trim()) && (
+                <TermContextCard
+                  bookId={bookId}
+                  query={popover.selection.selected_text}
+                  sourceEditionId={popover.selection.edition_id ?? editionId}
+                  sourceSegmentId={popover.selection.segment_id}
+                  sourcePageNum={popover.selection.page_num}
+                  targetEditionId={
+                    popover.selection.edition_id && popover.selection.edition_id !== editionId
+                      ? editionId
+                      : compareEditionId ?? undefined
+                  }
+                  variant="popover"
+                  onExpandToSidebar={handleSearchTerm}
+                  onJumped={() => {
+                    setPopover(null);
+                    window.getSelection()?.removeAllRanges();
+                  }}
+                />
+              )}
           </div>
         ) : null}
 
@@ -1898,6 +2043,8 @@ export function ReflowPane({
                     ? "章末注释"
                     : notePopover.note.source === "endnote_backref"
                     ? "正文出处"
+                    : notePopover.note.source === "markdown_note"
+                    ? "Markdown 注释"
                     : "EPUB 注释"}
                 </span>
               </div>
@@ -1987,6 +2134,16 @@ export function ReflowPane({
             <p className="max-h-36 overflow-y-auto leading-relaxed break-words text-[var(--text-primary)]">
               {termPopover.entry.book_specific_sense}
             </p>
+            <TermContextCard
+              bookId={bookId}
+              query={termPopover.entry.standard_zh}
+              sourceEditionId={editionId}
+              sourceSegmentId={termPopover.segmentId}
+              sourcePageNum={termPopover.pageNum}
+              targetEditionId={compareEditionId ?? undefined}
+              variant="popover"
+              onJumped={() => setTermPopover(null)}
+            />
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
               <EvidenceBadge tier={termPopover.entry.evidence_tier} compact />
               {Array.from(
@@ -2020,6 +2177,12 @@ export function ReflowPane({
               <button
                 type="button"
                 onClick={() => {
+                  setDictionaryContext({
+                    sourceEditionId: editionId,
+                    sourceSegmentId: termPopover.segmentId,
+                    sourcePageNum: termPopover.pageNum,
+                    targetEditionId: compareEditionId ?? undefined,
+                  });
                   setDictionaryQuery(termPopover.entry.standard_zh);
                   setRightCollapsed(false);
                   setActiveRightTab("glossary");

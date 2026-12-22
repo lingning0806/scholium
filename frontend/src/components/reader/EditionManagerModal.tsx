@@ -61,7 +61,7 @@ function guessEditionMeta(filenameOrPath: string): { label: string; shortLabel: 
   const stem = filenameOrPath
     .split(/[/\\]/)
     .pop()
-    ?.replace(/\.(pdf|epub)$/i, "")
+    ?.replace(/\.(pdf|epub|md|markdown)$/i, "")
     .trim() ?? "";
   const lower = stem.toLowerCase();
   if (/deutsch|german|\bde\b|德文|德语/.test(lower)) {
@@ -128,6 +128,96 @@ export function EditionManagerModal({
   const ocrReqSeqRef = useRef(0);
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
   const replaceTargetRef = useRef<string | null>(null);
+  const overlayInputRef = useRef<HTMLInputElement | null>(null);
+  const overlayTargetRef = useRef<string | null>(null);
+  const [overlayFormEdition, setOverlayFormEdition] = useState<string | null>(null);
+  const [overlayPath, setOverlayPath] = useState("");
+  const [overlayIgnorePageMarkers, setOverlayIgnorePageMarkers] = useState(false);
+
+  const handleAttachOverlayPath = async (editionId: string) => {
+    const clean = overlayPath.trim();
+    if (!clean) return;
+    setBusyAction(`overlay:${editionId}`);
+    setErrorMsg("");
+    setNoticeMsg("");
+    try {
+      const info = await api.attachReflowOverlay(bookId, clean, editionId, overlayIgnorePageMarkers);
+      setOverlayFormEdition(null);
+      setOverlayPath("");
+      setOverlayIgnorePageMarkers(false);
+      await refreshEditions(bookId);
+      bumpContentRevision();
+      bumpParallelRevision();
+      setNoticeMsg(
+        `已为版本「${editionId}」绑定精排 Markdown（${info.filename}，${info.page_mapped ? "已按页标映射原 PDF 页码" : `虚拟 ${info.page_count} 页`}）。`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "绑定精排 Markdown 失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUploadOverlayFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetId = overlayTargetRef.current;
+    e.target.value = "";
+    overlayTargetRef.current = null;
+    if (!file || !targetId) return;
+    setBusyAction(`overlay:${targetId}`);
+    setErrorMsg("");
+    setNoticeMsg("");
+    try {
+      const info = await api.uploadReflowOverlay(bookId, file, targetId, overlayIgnorePageMarkers);
+      setOverlayFormEdition(null);
+      setOverlayPath("");
+      setOverlayIgnorePageMarkers(false);
+      await refreshEditions(bookId);
+      bumpContentRevision();
+      bumpParallelRevision();
+      setNoticeMsg(
+        `已为版本「${targetId}」上传并绑定精排 Markdown（${info.filename}，${info.page_mapped ? "已按页标映射原 PDF 页码" : `虚拟 ${info.page_count} 页`}）。`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "上传精排 Markdown 失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRefreshOverlay = async (editionId: string) => {
+    setBusyAction(`overlay-refresh:${editionId}`);
+    setErrorMsg("");
+    setNoticeMsg("");
+    try {
+      const info = await api.refreshReflowOverlay(bookId, editionId);
+      await refreshEditions(bookId);
+      bumpContentRevision();
+      bumpParallelRevision();
+      setNoticeMsg(`已同步最新精排 Markdown（${info.filename}）。`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "同步精排 Markdown 失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDetachOverlay = async (editionId: string) => {
+    setBusyAction(`overlay-del:${editionId}`);
+    setErrorMsg("");
+    setNoticeMsg("");
+    try {
+      await api.detachReflowOverlay(bookId, editionId);
+      await refreshEditions(bookId);
+      bumpContentRevision();
+      bumpParallelRevision();
+      setNoticeMsg(`已解绑版本「${editionId}」的精排 Markdown，恢复原生 PDF 重排。`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "解绑精排 Markdown 失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleReplaceEditionFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -685,6 +775,17 @@ export function EditionManagerModal({
                     ) : null}
                     {ed.translator ? <span>译者：{ed.translator}</span> : null}
                     {ed.year ? <span>年份：{ed.year}</span> : null}
+                    {ed.has_reflow_overlay ? (
+                      <span
+                        className="px-1.5 py-0.5 text-[10px] rounded-[2px]"
+                        style={{
+                          backgroundColor: "var(--accent-gold-soft)",
+                          color: "var(--accent-gold)",
+                        }}
+                      >
+                        精排 .md：{ed.reflow_overlay_name || "已绑定"}
+                      </span>
+                    ) : null}
                     {!ed.source_exists ? (
                       <span style={{ color: "var(--accent-vermilion)" }}>原件路径不可达</span>
                     ) : null}
@@ -692,31 +793,6 @@ export function EditionManagerModal({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {localFileImport ? (
-                    <button
-                      type="button"
-                      disabled={!!busyAction || job?.state === "running"}
-                      onClick={() => {
-                        replaceTargetRef.current = ed.edition_id;
-                        replaceInputRef.current?.click();
-                      }}
-                      className="inline-flex items-center gap-1 border px-2 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
-                      style={{
-                        borderColor: "var(--border-hairline)",
-                        backgroundColor: "var(--bg-elevated)",
-                      }}
-                    >
-                      {busyAction === `replace:${ed.edition_id}` ? (
-                        <Loader2 size={11} className="animate-spin" />
-                      ) : (
-                        <Upload size={11} />
-                      )}
-                      {busyAction === `replace:${ed.edition_id}`
-                        ? uploadProgress < 100 ? `上传 ${uploadProgress}%` : "更新中…"
-                        : "替换新版"}
-                    </button>
-                  ) : null}
-
                   {!ed.is_primary ? (
                     <button
                       type="button"
@@ -794,6 +870,56 @@ export function EditionManagerModal({
                         ? uploadProgress < 100 ? `上传 ${uploadProgress}%` : "更新中…"
                         : "替换新版"}
                     </button>
+                  ) : null}
+
+                  {ed.source_type === "pdf" ? (
+                    ed.has_reflow_overlay ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!!busyAction}
+                          onClick={() => void handleRefreshOverlay(ed.edition_id)}
+                          className="inline-flex items-center gap-1 border px-2 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
+                          style={{
+                            borderColor: "var(--accent-gold)",
+                            backgroundColor: "var(--bg-elevated)",
+                            color: "var(--accent-gold)",
+                          }}
+                        >
+                          同步 .md
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!!busyAction}
+                          onClick={() => void handleDetachOverlay(ed.edition_id)}
+                          className="border px-2 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
+                          style={{
+                            borderColor: "var(--border-hairline)",
+                            backgroundColor: "var(--bg-elevated)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          解绑
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!!busyAction}
+                        onClick={() => {
+                          setOverlayIgnorePageMarkers(false);
+                          setOverlayFormEdition((cur) => (cur === ed.edition_id ? null : ed.edition_id));
+                        }}
+                        className="border px-2 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
+                        style={{
+                          borderColor: "var(--border-hairline)",
+                          backgroundColor: "var(--bg-elevated)",
+                          color: "var(--accent-gold)",
+                        }}
+                      >
+                        绑定精排 .md
+                      </button>
+                    )
                   ) : null}
 
                   {!ed.is_primary ? (
@@ -1132,10 +1258,84 @@ export function EditionManagerModal({
 
       {/* 挂载新版本 */}
       <input
+        ref={overlayInputRef}
+        type="file"
+        hidden
+        accept=".md,.markdown,text/markdown,text/plain"
+        aria-label="选择精排 Markdown 文件"
+        onChange={(e) => void handleUploadOverlayFile(e)}
+      />
+      {overlayFormEdition ? (
+        <div
+          className="border rounded-[2px] p-3 text-xs space-y-2"
+          style={{ borderColor: "var(--accent-gold)", backgroundColor: "var(--bg-surface)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <strong className="font-medium">为「{overlayFormEdition}」绑定外部精排 Markdown</strong>
+            <button
+              type="button"
+              onClick={() => {
+                setOverlayFormEdition(null);
+                setOverlayIgnorePageMarkers(false);
+              }}
+              className="text-[11px] cursor-pointer hover:underline"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              取消
+            </button>
+          </div>
+          <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            支持译稿或 MinerU 清洗底稿；若包含 <code>&lt;!-- pdf-page N --&gt;</code> 页标将自动映射回原 PDF 页码，同时保留「核对原页」。
+          </p>
+          <label className="flex items-start gap-2 text-[11px] cursor-pointer select-none" style={{ color: "var(--text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={overlayIgnorePageMarkers}
+              onChange={(e) => setOverlayIgnorePageMarkers(e.target.checked)}
+              className="mt-0.5 cursor-pointer"
+            />
+            <span>忽略 .md 页标，按虚拟页重排（当 .md 页标来自外文原刊、与当前 PDF 页数不一致时勾选）</span>
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={overlayPath}
+              onChange={(e) => setOverlayPath(e.target.value)}
+              placeholder="/Users/.../译文.md"
+              className="flex-1 min-w-[180px] border px-2 py-1 rounded-[2px] font-index"
+              style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-canvas)" }}
+            />
+            <button
+              type="button"
+              disabled={!!busyAction || !overlayPath.trim()}
+              onClick={() => void handleAttachOverlayPath(overlayFormEdition)}
+              className="px-2.5 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
+              style={{ backgroundColor: "var(--accent-gold)", color: "var(--bg-canvas)" }}
+            >
+              路径绑定
+            </button>
+            {localFileImport ? (
+              <button
+                type="button"
+                disabled={!!busyAction}
+                onClick={() => {
+                  overlayTargetRef.current = overlayFormEdition;
+                  overlayInputRef.current?.click();
+                }}
+                className="border px-2.5 py-1 rounded-[2px] cursor-pointer disabled:opacity-40"
+                style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
+              >
+                选择 .md 上传
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      <input
         ref={replaceInputRef}
         type="file"
         hidden
-        accept=".pdf,.epub,application/pdf,application/epub+zip"
+        accept=".pdf,.epub,.md,.markdown,application/pdf,application/epub+zip,text/markdown,text/plain"
         aria-label="选择新版版本文件"
         onChange={(e) => void handleReplaceEditionFile(e)}
       />
@@ -1143,7 +1343,7 @@ export function EditionManagerModal({
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <h3 className="text-xs font-semibold flex items-center gap-1.5">
             <Plus size={13} />
-            挂载新的平行版本（PDF / EPUB）
+            挂载新的平行版本（PDF / EPUB / Markdown）
           </h3>
           <div
             className="inline-flex border rounded-[2px] overflow-hidden text-[11px]"
@@ -1205,13 +1405,13 @@ export function EditionManagerModal({
           ) : (
             <div>
               <label className="block mb-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                选择版本文件（.pdf / .epub）
+                选择版本文件（.pdf / .epub / .md）
               </label>
               <input
                 ref={fileInputRef}
                 type="file"
                 aria-label="选择版本文件"
-                accept=".pdf,.epub,application/pdf,application/epub+zip"
+                accept=".pdf,.epub,.md,.markdown,application/pdf,application/epub+zip,text/markdown,text/plain"
                 onChange={(e) => {
                   const file = e.target.files?.[0] ?? null;
                   setSelectedFile(file);

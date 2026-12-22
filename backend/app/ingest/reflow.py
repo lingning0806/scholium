@@ -8,7 +8,7 @@ from typing import Callable, Literal
 
 from app.citation_text import fold_text
 from app.ingest.reading_order import DOT_LEADER, line_bands, reading_columns
-from app.schemas.bookpack import PageBlock, PageData, ReflowBlock, ReflowPage
+from app.schemas.bookpack import InlineStyleSpan, PageBlock, PageData, ReflowBlock, ReflowPage
 
 PageRole = Literal["body", "copyright", "toc", "abbreviations", "frontmatter_sparse"]
 
@@ -111,6 +111,7 @@ class _Line:
     trimmed: bool = False
     numbered_header: bool = False
     source_block_ids: tuple[str, ...] = ()
+    inline_styles: tuple[InlineStyleSpan, ...] = ()
 
     @property
     def all_block_ids(self) -> tuple[str, ...]:
@@ -288,12 +289,102 @@ def _toc_hit(text: str, titles: set[str]) -> bool:
     return norm in titles or (len(norm) >= 4 and any(norm in t for t in titles))
 
 
+def _slice_block_styles(
+    raw_text: str,
+    styles: list[InlineStyleSpan] | None,
+    row_slices: list[tuple[int, int]],
+) -> list[tuple[InlineStyleSpan, ...]]:
+    """Map block-level style spans onto whitespace-folded physical line slices."""
+    if not styles:
+        return [() for _ in row_slices]
+    out: list[tuple[InlineStyleSpan, ...]] = []
+    for line_start, line_end in row_slices:
+        # Rebuild exact offset map from raw line characters to " ".join(split()) output
+        raw_seg = raw_text[line_start:line_end]
+        char_map: list[int] = []
+        in_ws = False
+        started = False
+        for rel_i, ch in enumerate(raw_seg):
+            if ch.isspace():
+                if started and not in_ws:
+                    char_map.append(-1)  # placeholder for single space
+                in_ws = True
+            else:
+                started = True
+                in_ws = False
+                char_map.append(line_start + rel_i)
+        while char_map and char_map[-1] == -1:
+            char_map.pop()
+        if not char_map:
+            out.append(())
+            continue
+        folded_spans: list[InlineStyleSpan] = []
+        # Map each raw offset that survives folding
+        for sp in styles:
+            if sp.end <= line_start or sp.start >= line_end:
+                continue
+            first_idx: int | None = None
+            last_idx: int | None = None
+            for fi, orig_pos in enumerate(char_map):
+                if orig_pos >= 0 and sp.start <= orig_pos < sp.end:
+                    if first_idx is None:
+                        first_idx = fi
+                    last_idx = fi + 1
+            if first_idx is not None and last_idx is not None and last_idx > first_idx:
+                folded_spans.append(InlineStyleSpan(start=first_idx, end=last_idx, style=sp.style))
+        out.append(tuple(folded_spans))
+    return out
+
+
+def _join_styled_lines(
+    items: list[tuple[str, tuple[InlineStyleSpan, ...]]],
+) -> tuple[str, list[InlineStyleSpan]]:
+    """Join lines using join_hyphenated_text and accurately shift InlineStyleSpan offsets."""
+    if not items:
+        return "", []
+    text, cur_styles = items[0][0], list(items[0][1])
+    for nxt_txt, nxt_styles in items[1:]:
+        left_r = text.rstrip()
+        right_l = nxt_txt.lstrip()
+        lead_trim = len(nxt_txt) - len(right_l)
+        merged, right_off, hyphen_dropped = join_hyphenated_text(text, nxt_txt)
+        left_cap = max(0, len(left_r) - (1 if hyphen_dropped else 0))
+        shifted: list[InlineStyleSpan] = []
+        for sp in cur_styles:
+            s = max(0, min(left_cap, sp.start))
+            e = max(s, min(left_cap, sp.end))
+            if e > s:
+                shifted.append(InlineStyleSpan(start=s, end=e, style=sp.style))
+        for sp in nxt_styles:
+            s = max(0, sp.start - lead_trim) + right_off
+            e = min(len(right_l), max(0, sp.end - lead_trim)) + right_off
+            s = max(0, min(len(merged), s))
+            e = max(s, min(len(merged), e))
+            if e > s:
+                shifted.append(InlineStyleSpan(start=s, end=e, style=sp.style))
+        text = merged
+        cur_styles = shifted
+    cur_styles.sort(key=lambda sp: (sp.start, sp.end, sp.style))
+    return text, cur_styles
+
+
 def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) -> list[_Line]:
     raw: list[_Line] = []
     for blk in blocks:
-        parts = [" ".join(p.split()) for p in blk.text.splitlines() if p.strip()]
+        raw_lines = blk.text.splitlines()
+        non_empty: list[tuple[str, int, int]] = []
+        cursor = 0
+        for ln in raw_lines:
+            ln_len = len(ln)
+            folded = " ".join(ln.split())
+            if folded:
+                non_empty.append((folded, cursor, cursor + ln_len))
+            cursor += ln_len + 1
+        parts = [item[0] for item in non_empty]
+        row_spans = [(item[1], item[2]) for item in non_empty]
         if not parts or len(blk.bbox) < 4 or blk.kind == "header_footer":
             continue
+        per_row_styles = _slice_block_styles(blk.text, blk.inline_styles, row_spans)
         x0, y0, x1, y1 = blk.bbox[:4]
         step = (y1 - y0) / len(parts)
         start, stop = 0, len(parts)
@@ -310,6 +401,7 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
             markers.append((y0 + stop * step, y0 + (stop + 1) * step, parts[stop]))
         trimmed = start > 0 or stop < len(parts)
         rows = parts[start:stop]
+        kept_styles = per_row_styles[start:stop]
         if len(rows) > 1 and sum(bool(DOT_LEADER.search(p)) for p in rows) >= 2:
             for i, part in enumerate(rows, start):
                 raw.append(
@@ -322,10 +414,12 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
                         x1,
                         y0 + (i + 1) * step,
                         source_block_ids=(blk.block_id,),
+                        inline_styles=per_row_styles[i],
                     )
                 )
             continue
-        txt, count = _join_block_lines(rows), len(rows)
+        txt, merged_styles = _join_styled_lines(list(zip(rows, kept_styles)))
+        count = len(rows)
         numbered = any(p.isdecimal() for p in rows) or bool(
             count == 1 and blk.kind != "heading" and re.search(r"^\d{2,4}\s+|\s+\d{1,4}$", txt)
         )
@@ -342,6 +436,7 @@ def _to_lines(blocks: list[PageBlock], markers: list[tuple[float, float, str]]) 
                 trimmed,
                 numbered,
                 source_block_ids=(blk.block_id,),
+                inline_styles=tuple(merged_styles),
             )
         )
     return raw
@@ -439,11 +534,27 @@ def _physical_lines(column: list[_Line]) -> list[_Line]:
             gap = nxt.x0 - current.x1
             if current.sublines == nxt.sublines == 1 and gap >= -0.03 and (gap <= 0.045 or leader):
                 kind = current.kind if current.kind == nxt.kind else "paragraph"
-                text = (
-                    current.text + nxt.text
-                    if current.text.endswith("-")
-                    else _join_lines(current.text, nxt.text)
-                )
+                if current.text.endswith("-"):
+                    text = current.text + nxt.text
+                    merged_styles = (
+                        *current.inline_styles,
+                        *(
+                            InlineStyleSpan(
+                                start=sp.start + len(current.text),
+                                end=sp.end + len(current.text),
+                                style=sp.style,
+                            )
+                            for sp in nxt.inline_styles
+                        ),
+                    )
+                else:
+                    text, joined_styles = _join_styled_lines(
+                        [
+                            (current.text, current.inline_styles),
+                            (nxt.text, nxt.inline_styles),
+                        ]
+                    )
+                    merged_styles = tuple(joined_styles)
                 merged_ids = tuple(dict.fromkeys([*current.all_block_ids, *nxt.all_block_ids]))
                 current = _Line(
                     current.block_id,
@@ -451,6 +562,7 @@ def _physical_lines(column: list[_Line]) -> list[_Line]:
                     text,
                     *_union_bbox([current, nxt]),
                     source_block_ids=merged_ids,
+                    inline_styles=merged_styles,
                 )
             else:
                 result.append(current)
@@ -931,7 +1043,7 @@ def build_reflow_page(
     out_blocks: list[ReflowBlock] = []
     ends_mid_sentence = False
     for idx, (role, grp) in enumerate(groups):
-        text = _join_block_lines([ln.text for ln in grp])
+        text, grp_styles = _join_styled_lines([(ln.text, ln.inline_styles) for ln in grp])
         max_heading_len = 160 if _NUMBERED_SECTION_RE.match(text) else 90
         if (
             role == "heading"
@@ -967,6 +1079,7 @@ def build_reflow_page(
                 level=2 if kind == "heading" else 0,
                 continued_from_prev=continued,
                 source_block_ids=src_ids,
+                inline_styles=[] if kind == "heading" else grp_styles,
             )
         )
         if role != "footnote":
@@ -1014,27 +1127,32 @@ def build_epub_reflow_page(
     *,
     chapter_title: str | None = None,
 ) -> ReflowPage:
-    """Build deterministic ReflowPage for an already-structured EPUB virtual page."""
-    rblocks = [
-        ReflowBlock(
-            block_id=f"p{page.page_num}-r{idx}",
-            kind=(
-                "heading"
-                if b.kind == "heading"
-                else (
-                    "footnote"
-                    if b.kind == "footnote"
-                    else ("quote" if len(b.bbox) == 4 and b.bbox[0] >= 0.14 else "paragraph")
-                )
-            ),
-            text=b.text,
-            bbox=b.bbox,
-            level=1 if b.kind == "heading" else 0,
-            source_block_ids=[b.block_id] if b.block_id else [],
+    """Build deterministic ReflowPage for an already-structured EPUB or Markdown page."""
+    rblocks: list[ReflowBlock] = []
+    idx = 0
+    for b in page.blocks:
+        if b.kind == "header_footer" or not b.text.strip():
+            continue
+        idx += 1
+        if b.kind in ("heading", "footnote", "quote", "list_item", "table"):
+            rkind = b.kind
+        elif len(b.bbox) == 4 and b.bbox[0] >= 0.14:
+            rkind = "quote"
+        else:
+            rkind = "paragraph"
+        rlevel = (b.level if b.level and b.level > 0 else 1) if rkind == "heading" else 0
+        rblocks.append(
+            ReflowBlock(
+                block_id=f"p{page.page_num}-r{idx}",
+                kind=rkind,  # type: ignore[arg-type]
+                text=b.text,
+                bbox=b.bbox,
+                level=rlevel,
+                source_block_ids=[b.block_id] if b.block_id else [],
+                inline_styles=list(b.inline_styles or []),
+                table_rows=list(b.table_rows or []),
+            )
         )
-        for idx, b in enumerate(page.blocks, 1)
-        if b.kind != "header_footer" and b.text.strip()
-    ]
     return ReflowPage(
         page_num=page.page_num,
         page_label=page.page_label,
@@ -1043,6 +1161,9 @@ def build_epub_reflow_page(
         page_role="body",
         blocks=rblocks,
     )
+
+
+build_structured_reflow_page = build_epub_reflow_page
 
 
 def matches_reflow_selection(page: PageData, needle: str) -> bool:

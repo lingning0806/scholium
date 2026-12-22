@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from app.storage.local_files import is_placeholder
 from app.pipelines.source_relink import update_source_path
 from app.ingest.epub_extractor import extract_epub_book
+from app.ingest.markdown_extractor import extract_markdown_book
 from app.ingest.pdf_extractor import compute_sha256, extract_pdf_book
 from app.ingest.segments import build_segments_document
 from app.pipelines.page_repair import ChangedPDF, MissingPDF, RepairConflict, check_source
@@ -59,7 +60,7 @@ def _import_source(
     filename: str | None = None,
     starter_guide: str | None = None,
 ) -> tuple[BookManifest, bool]:
-    ext = ".epub" if kind == "epub" else ".pdf"
+    ext = ".epub" if kind == "epub" else (".md" if kind == "markdown" else ".pdf")
     destination = store.local_source(digest, ext) if filename else path
     with IMPORT_LOCK:
         existing = store.find_by_sha256(digest)
@@ -82,9 +83,17 @@ def _import_source(
 
         notes_by_page: dict[int, list[InlineNoteItem]] = {}
         try:
-            fallback = filename[: -len(ext)] if filename and filename.lower().endswith(ext) else None
+            fallback = (
+                Path(filename).stem
+                if filename and Path(filename).suffix.lower() in ({".md", ".markdown"} if kind == "markdown" else {ext})
+                else None
+            )
             if kind == "epub":
                 extracted, notes_by_page = extract_epub_book(
+                    path, profile=profile, title_override=title, fallback_name=fallback
+                )
+            elif kind == "markdown":
+                extracted, notes_by_page = extract_markdown_book(
                     path, profile=profile, title_override=title, fallback_name=fallback
                 )
             else:
@@ -92,7 +101,11 @@ def _import_source(
                     path, profile=profile, title_override=title, fallback_name=fallback
                 )
         except (ValueError, pymupdf.FileDataError, zipfile.BadZipFile) as exc:
-            default_err = "无法解析 EPUB，请检查文件是否完整。" if kind == "epub" else "无法解析 PDF，请检查文件是否完整。"
+            default_err = (
+                "无法解析 EPUB，请检查文件是否完整。"
+                if kind == "epub"
+                else ("无法解析 Markdown，请检查文件编码。" if kind == "markdown" else "无法解析 PDF，请检查文件是否完整。")
+            )
             detail = str(exc) if isinstance(exc, ValueError) else default_err
             raise HTTPException(422, detail) from exc
         book = extracted.manifest
@@ -155,4 +168,12 @@ def import_epub(store: PackStore, path: Path, digest: str, profile: str,
     return _import_source(
         store, path, digest, profile, title,
         kind="epub", filename=filename,
+    )
+
+
+def import_markdown(store: PackStore, path: Path, digest: str, profile: str,
+                    title: str | None, *, filename: str | None = None) -> tuple[BookManifest, bool]:
+    return _import_source(
+        store, path, digest, profile, title,
+        kind="markdown", filename=filename,
     )

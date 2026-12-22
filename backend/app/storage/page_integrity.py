@@ -9,8 +9,21 @@ class OutdatedPages(ValueError):
     pass
 
 
+_NEW_BLOCK_FIELDS = {"level", "inline_styles", "table_rows"}
+
+
 def payload_digest(doc: PagesDocument) -> str:
     data = doc.model_dump_json(exclude={"payload_sha256"})
+    return sha256(data.encode()).hexdigest()
+
+
+def _legacy_payload_digest(doc: PagesDocument) -> str:
+    data = doc.model_dump_json(
+        exclude={
+            "payload_sha256": True,
+            "pages": {"__all__": {"blocks": {"__all__": _NEW_BLOCK_FIELDS}}},
+        }
+    )
     return sha256(data.encode()).hexdigest()
 
 
@@ -48,7 +61,14 @@ def validate_pages(
             raise ValueError("全书缺少正文")
     elif not has_text:
         raise ValueError("扫描件的逐页索引与清单不符")
-    if doc.extractor_version is not None and (
-        not doc.source_sha256 or doc.payload_sha256 != payload_digest(doc)
-    ):
-        raise ValueError("逐页文本或坐标校验失败")
+    if doc.extractor_version is not None:
+        if not doc.source_sha256:
+            raise ValueError("逐页文本或坐标校验失败")
+        if doc.payload_sha256 != payload_digest(doc):
+            all_new_none = all(
+                blk.level is None and blk.inline_styles is None and blk.table_rows is None
+                for pg in doc.pages
+                for blk in pg.blocks
+            )
+            if not (all_new_none and doc.payload_sha256 == _legacy_payload_digest(doc)):
+                raise ValueError("逐页文本或坐标校验失败")

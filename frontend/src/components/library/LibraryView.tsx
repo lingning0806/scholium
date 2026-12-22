@@ -88,7 +88,7 @@ function ReplaceSourceButton({ bookId, onReplaced }: { bookId: string; onReplace
   }
 
   return <>
-    <input ref={inputRef} type="file" hidden accept=".pdf,.epub,application/pdf,application/epub+zip"
+    <input ref={inputRef} type="file" hidden accept=".pdf,.epub,.md,.markdown,application/pdf,application/epub+zip,text/markdown,text/plain"
       aria-label="选择新版原件" onChange={e => void handleFile(e)} />
     <button type="button" disabled={busy} onClick={() => inputRef.current?.click()}
       className="inline-flex gap-1 items-center underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
@@ -281,7 +281,7 @@ export function LibraryView() {
     const selected = files[0];
     if (!localFileImport) setErrorMsg("文件选择和拖放仅限本机使用。");
     else if (directory || files.length !== 1) setErrorMsg("请一次选择一本书。批量导入请点击「选择文件夹」。");
-    else if (!/\.(pdf|epub)$/i.test(selected.name)) setErrorMsg("请选择扩展名为 .pdf 或 .epub 的文件。");
+    else if (!/\.(pdf|epub|md|markdown)$/i.test(selected.name)) setErrorMsg("请选择扩展名为 .pdf、.epub 或 .md 的文件。");
     else if (!selected.size) setErrorMsg("文件为空。若使用 OneDrive，请先将原文件下载到本机。");
     else setFile(selected);
     requestAnimationFrame(() => {
@@ -433,9 +433,9 @@ export function LibraryView() {
       style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
     >
       {dragging && <div className="fixed inset-3 z-50 grid place-items-center border-2 border-dashed border-[var(--accent-gold)] bg-[var(--bg-elevated)]/95 pointer-events-none">
-        <p className="font-editorial text-xl">松开鼠标，选中一本 PDF 或 EPUB</p>
+        <p className="font-editorial text-xl">松开鼠标，选中一本 PDF、EPUB 或 Markdown</p>
       </div>}
-      <input ref={picker} type="file" accept=".pdf,.epub,application/pdf,application/epub+zip" hidden disabled={!canPick}
+      <input ref={picker} type="file" accept=".pdf,.epub,.md,.markdown,application/pdf,application/epub+zip,text/markdown,text/plain" hidden disabled={!canPick}
         onChange={e => {
           if (e.target.files?.length) choose(e.target.files);
           e.target.value = "";
@@ -826,7 +826,7 @@ export function LibraryView() {
                             color: "var(--text-secondary)",
                           }}
                         >
-                          {book.source_type === "epub" ? "EPUB" : book.has_text_layer ? (book.language === "und" ? "PDF" : book.language.toUpperCase()) : "扫描件"} · {book.page_count} 页
+                          {book.source_type === "epub" ? "EPUB" : book.source_type === "markdown" ? "MD" : book.has_text_layer ? (book.language === "und" ? "PDF" : book.language.toUpperCase()) : "扫描件"} · {book.page_count} 页
                         </span>
                         <span
                           className="font-index text-[11px] px-2 py-0.5 rounded-full"

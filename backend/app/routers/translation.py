@@ -23,6 +23,11 @@ from app.pipelines.term_audit import (
     audit_book_alignment,
     audit_pair_terms,
 )
+from app.pipelines.term_lookup import (
+    TermContextLookupRequest,
+    TermContextLookupResult,
+    lookup_term_in_context,
+)
 from app.pipelines.translation_check import (
     TranslationCheckRecord,
     load_aligned_pair,
@@ -91,6 +96,37 @@ def _verify_segment_match(
     return needle in combined, frag_pages
 
 
+def _match_overlay_passage(
+    store: PackStore,
+    book_id: str,
+    target_slot: str,
+    doc,
+    req: Translation,
+) -> bool:
+    if doc.source_type != "pdf" or doc.reflow_overlay is None:
+        return False
+    ov_doc = store.get_overlay_pages(
+        book_id,
+        slot=target_slot,
+        expected_source_sha256=doc.sha256,
+        expected_page_count=doc.reflow_overlay.page_count,
+    )
+    if ov_doc is None or not (1 <= req.page_num <= ov_doc.page_count):
+        return False
+    ov_page = ov_doc.pages[req.page_num - 1]
+    if doc.reflow_overlay.page_mapped and not ov_page.blocks:
+        return False
+    needle = fold_text(req.text)
+    if _match_on_page(ov_page, needle):
+        return True
+    if needle and req.segment_id:
+        matched, _ = _verify_segment_match(
+            store, book_id, target_slot, ov_doc, req.page_num, needle, req.segment_id
+        )
+        return matched
+    return False
+
+
 def verify_passage(store: PackStore, book_id: str, req: Translation) -> str:
     try:
         ed_req = (req.edition_id or "").strip() or "primary"
@@ -98,10 +134,19 @@ def verify_passage(store: PackStore, book_id: str, req: Translation) -> str:
             book, resolved = store.resolve_edition(book_id, ed_req)
             doc = resolved.doc
             target_slot = resolved.edition_id
-            if req.page_num > doc.page_count:
+            max_page = (
+                max(doc.page_count, doc.reflow_overlay.page_count)
+                if doc.source_type == "pdf" and doc.reflow_overlay is not None and not doc.reflow_overlay.page_mapped
+                else doc.page_count
+            )
+            if req.page_num > max_page:
                 raise HTTPException(422, "选段页码超出该版本范围。")
             check_source(book, edition_id=target_slot)
+            if not req.ocr_revision and _match_overlay_passage(store, book_id, target_slot, doc, req):
+                return f"{resolved.short_label} 精排文本"
             if req.ocr_revision or not doc.has_text_layer or req.page_num in doc.textless_pages:
+                if req.page_num > doc.page_count:
+                    raise HTTPException(422, "选段页码超出该版本范围。")
                 ocr_root = store.ocr_root(book_id, target_slot)
                 record = read_cached(ocr_root, doc.sha256, req.page_num)
                 if req.ocr_revision and (not record or req.ocr_revision != record.revision):
@@ -145,10 +190,19 @@ def verify_passage(store: PackStore, book_id: str, req: Translation) -> str:
 
         book = store.get_manifest(book_id)
         doc = book.primary_doc
-        if req.page_num > doc.page_count:
+        max_page = (
+            max(doc.page_count, doc.reflow_overlay.page_count)
+            if doc.source_type == "pdf" and doc.reflow_overlay is not None and not doc.reflow_overlay.page_mapped
+            else doc.page_count
+        )
+        if req.page_num > max_page:
             raise HTTPException(422, "选段页码超出本书范围。")
         check_source(book)
+        if not req.ocr_revision and _match_overlay_passage(store, book_id, "primary", doc, req):
+            return "精排文本"
         if req.ocr_revision or not doc.has_text_layer or req.page_num in doc.textless_pages:
+            if req.page_num > doc.page_count:
+                raise HTTPException(422, "选段页码超出本书范围。")
             record = read_cached(store.pack_dir(book_id), doc.sha256, req.page_num)
             if not record or req.ocr_revision != record.revision:
                 raise HTTPException(409, "识别版本已变化，请在原页重新选取。")
@@ -314,6 +368,22 @@ def audit_edition_terms_post(
             end_page=req.end_page,
             extra_terms=req.extra_terms,
         )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/{book_id}/term-lookup", response_model=TermContextLookupResult)
+def term_context_lookup(
+    book_id: str,
+    req: TermContextLookupRequest,
+    settings: Settings = Depends(get_settings),
+) -> TermContextLookupResult:
+    """Zero-AI deterministic lookup of a clicked/selected term against aligned edition and cross-page examples."""
+    store = PackStore(settings)
+    try:
+        return lookup_term_in_context(store, settings, book_id, req)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:

@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from app.storage.local_files import is_placeholder
+from app.storage.local_files import is_inside_bookpack, is_placeholder, reject_symlink_path
 from app.citation_text import fold_text
 from app.pipelines.page_ocr import source
 from app.pipelines.ocr_search import match_page
@@ -32,8 +32,14 @@ from app.pipelines.page_repair import (
     refresh_source_document,
     repair_pages,
 )
-from app.ingest.book_import import _publish_pdf, import_epub, import_pdf, local_digest
+from app.ingest.book_import import _publish_pdf, import_epub, import_markdown, import_pdf, local_digest
 from app.ingest.epub_extractor import extract_epub_book
+from app.ingest.markdown_extractor import (
+    build_pdf_overlay_from_markdown,
+    build_toc_from_pages_doc,
+    extract_markdown_book,
+    validate_and_decode_markdown_bytes,
+)
 from app.ingest.notes_resolver import resolve_page_notes
 from app.ingest.pdf_extractor import extract_pdf_book
 from app.ingest.reflow import build_epub_reflow_page, build_reflow_page
@@ -43,7 +49,11 @@ from app.ingest.segments import (
     index_segments_by_page_block,
 )
 from app.ingest.toc_filter import effective_toc, flatten_toc_nodes
-from app.pipelines.content_refresh import expected_segments_revision
+from app.pipelines.content_refresh import (
+    collect_changed_segment_ids,
+    expected_segments_revision,
+    mark_stale_alignments,
+)
 from app.pipelines.ocr_book import transcript
 from app.pipelines.page_ocr import read_cached
 from app.schemas.bookpack import (
@@ -52,12 +62,14 @@ from app.schemas.bookpack import (
     PageData,
     ReadingState,
     ReflowBlock,
+    ReflowOverlayInfo,
     ReflowPage,
     TocDocument,
 )
 from app.routers.prelude import is_running, visible_status
 from app.storage.health_journal import HealthJournal
 from app.storage.pack_store import (
+    IMPORT_LOCK,
     ZIP_LIMIT,
     BackupConflict,
     EditionNotFound,
@@ -95,6 +107,7 @@ class SearchHit(BaseModel):
     chapter_node_id: str | None = None
     snippet: str
     bbox: list[float] | None = None
+    source_kind: Literal["pdf", "overlay_mapped", "overlay_unmapped", "epub", "markdown"] | None = None
 
 
 @router.get("", response_model=list[LibraryBookItem])
@@ -117,7 +130,12 @@ def import_book(req: ImportBookRequest, store: PackStore = Depends(get_store)) -
     if len(raw) >= 2 and raw[0] == raw[-1] == '"':
         raw = raw[1:-1]
     try:
-        path = Path(raw).expanduser().resolve()
+        try:
+            path = reject_symlink_path(Path(raw), "不允许通过符号链接导入原书。")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if is_inside_bookpack(path, store.root):
+            raise HTTPException(409, "不允许将书包内部文件作为外部原书导入。")
         if not path.is_file():
             raise HTTPException(404, "文件不存在，请检查本地路径。")
         suffix = path.suffix.lower()
@@ -125,8 +143,10 @@ def import_book(req: ImportBookRequest, store: PackStore = Depends(get_store)) -
             book, reused = import_pdf(store, path, local_digest(path), req.profile, req.title_override)
         elif suffix == ".epub":
             book, reused = import_epub(store, path, local_digest(path), req.profile, req.title_override)
+        elif suffix in {".md", ".markdown"}:
+            book, reused = import_markdown(store, path, local_digest(path), req.profile, req.title_override)
         else:
-            raise HTTPException(400, "当前仅支持导入 .pdf 或 .epub 文件")
+            raise HTTPException(400, "当前仅支持导入 .pdf、.epub 或 .md 文件")
     except OSError as exc:
         raise _import_error(exc) from exc
     return ImportBookResponse(book_id=book.book_id, already_exists=reused, manifest=book)
@@ -168,14 +188,20 @@ async def import_file(request: Request, profile: Literal["auto", "article", "mon
     is_epub = content_type == "application/epub+zip" or (
         content_type in {"application/octet-stream", ""} and name.lower().endswith(".epub")
     )
+    is_md = content_type in {"text/markdown", "text/x-markdown", "text/plain"} and name.lower().endswith((".md", ".markdown")) or (
+        content_type in {"application/octet-stream", ""} and name.lower().endswith((".md", ".markdown"))
+    )
     if is_epub:
         if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]epub', name, re.I) or len(name) > 255:
             raise HTTPException(400, "请选择单个有效的 EPUB 文件。")
+    elif is_md:
+        if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.](?:md|markdown)', name, re.I) or len(name) > 255:
+            raise HTTPException(400, "请选择单个有效的 Markdown 文件。")
     else:
         if content_type != "application/pdf":
-            raise HTTPException(415, "只接受 PDF 或 EPUB 文件。")
+            raise HTTPException(415, "只接受 PDF、EPUB 或 Markdown 文件。")
         if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]pdf', name, re.I) or len(name) > 255:
-            raise HTTPException(400, "请选择单个有效的 PDF 或 EPUB 文件。")
+            raise HTTPException(400, "请选择单个有效的 PDF、EPUB 或 Markdown 文件。")
     length = headers.get("content-length", "")
     if not length.isdecimal() or not int(length):
         raise HTTPException(400, "文件为空或无法确定大小，请先下载到本地。")
@@ -185,7 +211,7 @@ async def import_file(request: Request, profile: Literal["auto", "article", "mon
     try:
         if expected > shutil.disk_usage(store.root).free:
             raise HTTPException(507, "空间不足，无法保存本地副本。请改用路径导入。")
-        ext = ".epub" if is_epub else ".pdf"
+        ext = ".epub" if is_epub else (".md" if is_md else ".pdf")
         with tempfile.TemporaryDirectory(prefix=".upload-", dir=store.root) as tmp:
             path = Path(tmp) / "src" / f"source{ext}"
             path.parent.mkdir()
@@ -205,11 +231,17 @@ async def import_file(request: Request, profile: Literal["auto", "article", "mon
                 output.flush()
                 await run_in_threadpool(os.fsync, output.fileno())
             with path.open("rb") as source:
-                head = source.read(1024)
+                head = source.read(8192 if is_md else 1024)
                 if is_epub:
                     if not head.startswith(b"PK\x03\x04"):
                         raise HTTPException(422, "文件内容不是 EPUB，请检查文件格式。")
                     importer = import_epub
+                elif is_md:
+                    try:
+                        validate_and_decode_markdown_bytes(path.read_bytes())
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from exc
+                    importer = import_markdown
                 else:
                     if b"%PDF-" not in head:
                         raise HTTPException(422, "文件内容不是 PDF，请检查文件格式。")
@@ -435,19 +467,42 @@ def get_toc(
     book_id: str,
     slot: Literal["primary", "companion"] = "primary",
     edition: str | None = Query(default=None),
+    overlay: bool = Query(default=False),
     store: PackStore = Depends(get_store),
 ) -> TocDocument:
     try:
         if edition is not None:
             _, resolved = store.resolve_edition(book_id, edition, slot=slot)
             target_slot = resolved.edition_id
+            doc = resolved.doc
         else:
-            store.get_manifest(book_id)
+            manifest = store.get_manifest(book_id)
             target_slot = slot
+            doc = manifest.primary_doc if slot == "primary" else (manifest.companion_doc or manifest.primary_doc)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if (
+        overlay
+        and doc is not None
+        and doc.source_type == "pdf"
+        and doc.reflow_overlay is not None
+        and not doc.reflow_overlay.page_mapped
+    ):
+        try:
+            ov_doc = store.get_overlay_pages(
+                book_id,
+                slot=target_slot,
+                expected_source_sha256=doc.sha256,
+                expected_page_count=doc.reflow_overlay.page_count,
+            )
+        except ValueError as exc:
+            raise HTTPException(409, "精排覆盖层校验失败，请重新绑定或解绑。") from exc
+        if ov_doc is not None:
+            md_toc = build_toc_from_pages_doc(ov_doc, doc_slot=target_slot)
+            if md_toc.nodes:
+                return md_toc
     return store.get_toc(book_id, slot=target_slot)
 
 
@@ -499,8 +554,13 @@ async def reparse_toc(
         # Non-primary text-layer edition: run extraction for that file without touching primary pages
         src_path = check_source(manifest, edition_id=target_slot, fresh=True)
         try:
+            ed_extractor = (
+                extract_epub_book
+                if doc.source_type == "epub"
+                else (extract_markdown_book if doc.source_type == "markdown" else extract_pdf_book)
+            )
             extracted = await run_in_threadpool(
-                extract_epub_book if doc.source_type == "epub" else extract_pdf_book,
+                ed_extractor,
                 src_path,
                 profile=manifest.profile,
                 title_override=resolved.label,
@@ -540,6 +600,13 @@ async def reparse_toc(
         if manifest.primary_doc.source_type == "epub":
             extracted, notes_by_page = await run_in_threadpool(
                 extract_epub_book,
+                src_path,
+                profile=manifest.profile,
+                title_override=manifest.title,
+            )
+        elif manifest.primary_doc.source_type == "markdown":
+            extracted, notes_by_page = await run_in_threadpool(
+                extract_markdown_book,
                 src_path,
                 profile=manifest.profile,
                 title_override=manifest.title,
@@ -677,17 +744,91 @@ def get_reflow_pages(
 
     pack_dir = store.pack_dir(book_id)
     ocr_root = store.ocr_root(book_id, target_slot)
-    is_epub = bool(doc_info and doc_info.source_type == "epub")
-    epub_notes = store.get_notes(book_id, slot=target_slot) if is_epub else {}
+    is_structured = bool(doc_info and doc_info.source_type in ("epub", "markdown"))
+    overlay_info = doc_info.reflow_overlay if (doc_info and not is_structured) else None
+    try:
+        overlay_doc = (
+            store.get_overlay_pages(
+                book_id,
+                slot=target_slot,
+                expected_source_sha256=doc_info.sha256,
+                expected_page_count=overlay_info.page_count,
+            )
+            if (overlay_info is not None and doc_info is not None)
+            else None
+        )
+    except ValueError as exc:
+        raise HTTPException(409, "精排覆盖层校验失败，请重新绑定或解绑。") from exc
+    overlay_notes = store.get_overlay_notes(book_id, slot=target_slot) if overlay_doc is not None else {}
+    stored_notes = store.get_notes(book_id, slot=target_slot) if is_structured else {}
     scanned = set(doc_info.textless_pages) if doc_info else set()
     has_text_layer = doc_info.has_text_layer if doc_info else True
     source_sha256 = doc_info.sha256 if doc_info else ""
+
+    seg_doc = store.get_segments(book_id, target_slot)
+    expected_rev = (
+        expected_segments_revision(store, book_id, target_slot, doc_info, eff_toc)
+        if (seg_doc is not None and doc_info is not None)
+        else None
+    )
+    by_reflow, by_source = (
+        index_segments_by_page_block(seg_doc) if seg_doc is not None else ({}, {})
+    )
+
+    def _attach_segments(pnum: int, reflowed: ReflowPage) -> None:
+        if seg_doc is None:
+            return
+        revision_ok = True
+        if doc_info is not None:
+            if seg_doc.source_sha256 and seg_doc.source_sha256 != doc_info.sha256:
+                revision_ok = False
+            elif expected_rev is not None and seg_doc.source_revision != expected_rev:
+                revision_ok = False
+        if not revision_ok:
+            return
+        for blk in reflowed.blocks:
+            hit = by_reflow.get((pnum, blk.block_id))
+            if hit is None and blk.source_block_ids:
+                hit = by_source.get((pnum, tuple(blk.source_block_ids)))
+            if hit is not None:
+                blk.segment_id, blk.fragment_index, blk.fragment_count = hit
+
+    # Unmapped markdown overlay uses its own virtual pagination directly.
+    if overlay_doc is not None and overlay_info is not None and not overlay_info.page_mapped:
+        ov_total = overlay_doc.page_count
+        if ov_total <= 0 or start > ov_total:
+            return []
+        ov_start = max(1, start)
+        ov_end = min(ov_total, max(ov_start, min(end, ov_start + 29)))
+        out_ov: list[ReflowPage] = []
+        for pnum in range(ov_start, ov_end + 1):
+            ov_pg = overlay_doc.pages[pnum - 1]
+            ch_title = toc_by_id.get(ov_pg.chapter_node_id or "") if flat_toc else None
+            if not ch_title:
+                matching = [n for n in flat_toc if n.start_page <= pnum <= n.end_page]
+                if matching:
+                    ch_title = max(matching, key=lambda n: n.level).title
+            reflowed = build_epub_reflow_page(ov_pg, chapter_title=ch_title)
+            reflowed.from_overlay = True
+            _attach_segments(pnum, reflowed)
+            reflowed.notes = resolve_page_notes(
+                book_id=book_id,
+                source_sha256=source_sha256,
+                page_num=pnum,
+                reflow_blocks=reflowed.blocks,
+                pages_doc=overlay_doc,
+                toc=eff_toc,
+                stored_epub_notes=overlay_notes.get(pnum),
+                all_epub_notes=overlay_notes or None,
+            )
+            out_ov.append(reflowed)
+        return out_ov
 
     def resolve_page(page_num: int) -> tuple[PageData, str, str | None]:
         raw = pages_doc.pages[page_num - 1]
         if raw.page_num != page_num:
             raise HTTPException(409, "逐页文本页序异常")
-        if not is_epub and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
+        if not is_structured and doc_info and (not has_text_layer or page_num in scanned or not raw.blocks):
             rec = read_cached(ocr_root, doc_info.sha256, page_num)
             if rec is not None:
                 meta = source(rec)
@@ -703,7 +844,7 @@ def get_reflow_pages(
 
     prev_mid = False
     prev_role = "body"
-    if not is_epub and safe_start > 1:
+    if not is_structured and safe_start > 1:
         prev_raw, prev_src, prev_rev = resolve_page(safe_start - 1)
         prev_rp, prev_mid = build_reflow_page(
             prev_raw,
@@ -713,16 +854,6 @@ def get_reflow_pages(
         )
         prev_role = next((b.kind for b in reversed(prev_rp.blocks) if b.kind != "footnote"), "body")
 
-    seg_doc = store.get_segments(book_id, target_slot)
-    expected_rev = (
-        expected_segments_revision(store, book_id, target_slot, doc_info, eff_toc)
-        if (seg_doc is not None and doc_info is not None)
-        else None
-    )
-    by_reflow, by_source = (
-        index_segments_by_page_block(seg_doc) if seg_doc is not None else ({}, {})
-    )
-
     out: list[ReflowPage] = []
     for pnum in range(safe_start, safe_end + 1):
         pg, src, rev = resolve_page(pnum)
@@ -731,8 +862,18 @@ def get_reflow_pages(
             matching = [n for n in flat_toc if n.start_page <= pnum <= n.end_page]
             if matching:
                 ch_title = max(matching, key=lambda n: n.level).title
-        if is_epub:
+        use_overlay_pg = (
+            overlay_doc is not None
+            and pnum <= len(overlay_doc.pages)
+            and bool(overlay_doc.pages[pnum - 1].blocks)
+        )
+        if is_structured:
             reflowed = build_epub_reflow_page(pg, chapter_title=ch_title)
+        elif use_overlay_pg and overlay_doc is not None:
+            reflowed = build_epub_reflow_page(overlay_doc.pages[pnum - 1], chapter_title=ch_title)
+            reflowed.from_overlay = True
+            prev_mid = False
+            prev_role = next((b.kind for b in reversed(reflowed.blocks) if b.kind != "footnote"), "body")
         else:
             reflowed, prev_mid = build_reflow_page(
                 pg,
@@ -744,29 +885,18 @@ def get_reflow_pages(
                 ocr_revision=rev,
             )
             prev_role = next((b.kind for b in reversed(reflowed.blocks) if b.kind != "footnote"), "body")
-        if seg_doc is not None:
-            revision_ok = True
-            if doc_info is not None:
-                if seg_doc.source_sha256 and seg_doc.source_sha256 != doc_info.sha256:
-                    revision_ok = False
-                elif expected_rev is not None and seg_doc.source_revision != expected_rev:
-                    revision_ok = False
-            if revision_ok:
-                for blk in reflowed.blocks:
-                    hit = by_reflow.get((pnum, blk.block_id))
-                    if hit is None and blk.source_block_ids:
-                        hit = by_source.get((pnum, tuple(blk.source_block_ids)))
-                    if hit is not None:
-                        blk.segment_id, blk.fragment_index, blk.fragment_count = hit
+        _attach_segments(pnum, reflowed)
+        eff_notes = overlay_notes if use_overlay_pg else stored_notes
+        eff_pages_doc = overlay_doc if use_overlay_pg and overlay_doc is not None else pages_doc
         reflowed.notes = resolve_page_notes(
             book_id=book_id,
             source_sha256=source_sha256,
             page_num=pnum,
             reflow_blocks=reflowed.blocks,
-            pages_doc=pages_doc,
+            pages_doc=eff_pages_doc,
             toc=eff_toc,
-            stored_epub_notes=epub_notes.get(pnum),
-            all_epub_notes=epub_notes or None,
+            stored_epub_notes=eff_notes.get(pnum),
+            all_epub_notes=eff_notes or None,
         )
         out.append(reflowed)
     return out
@@ -807,18 +937,45 @@ def search_book(
     root = store.ocr_root(book_id, target_slot)
     scanned = set(doc.textless_pages)
     needle = fold_text(query).lower()
-    for page in pages_doc.pages:
-        if doc.source_type != "epub" and needle and (not doc.has_text_layer or page.page_num in scanned):
+    overlay_info = doc.reflow_overlay if doc.source_type == "pdf" else None
+    try:
+        overlay_search_doc = (
+            store.get_overlay_pages(
+                book_id,
+                slot=target_slot,
+                expected_source_sha256=doc.sha256,
+                expected_page_count=overlay_info.page_count,
+            )
+            if overlay_info is not None
+            else None
+        )
+    except ValueError as exc:
+        raise HTTPException(409, "精排覆盖层校验失败，请重新绑定或解绑。") from exc
+    is_unmapped_overlay = bool(overlay_search_doc is not None and overlay_info is not None and not overlay_info.page_mapped)
+    iter_pages = overlay_search_doc.pages if is_unmapped_overlay and overlay_search_doc is not None else pages_doc.pages
+    for page in iter_pages:
+        active_search_page = page
+        using_overlay_page = is_unmapped_overlay
+        if (
+            not is_unmapped_overlay
+            and overlay_search_doc is not None
+            and 1 <= page.page_num <= len(overlay_search_doc.pages)
+            and overlay_search_doc.pages[page.page_num - 1].blocks
+        ):
+            active_search_page = overlay_search_doc.pages[page.page_num - 1]
+            using_overlay_page = True
+        if not using_overlay_page and doc.source_type not in ("epub", "markdown") and needle and (not doc.has_text_layer or page.page_num in scanned):
             hit = match_page(root, doc.sha256, page.page_num, needle)
             if hit:
                 record, snippet, box = hit
                 hits.append(SearchHit(page_num=page.page_num, page_label=page.page_label,
                                       chapter_node_id=page.chapter_node_id, phrase=query,
-                                      snippet=snippet, bbox=box, ocr=source(record)))
+                                      snippet=snippet, bbox=box, ocr=source(record),
+                                      source_kind="pdf"))
                 if len(hits) >= limit:
                     return hits
             continue
-        for blk in page.blocks:
+        for blk in active_search_page.blocks:
             if blk.kind == "header_footer":
                 continue
             txt_lower = blk.text.lower()
@@ -834,13 +991,23 @@ def search_book(
                     snippet = "…" + snippet
                 if end < len(blk.text):
                     snippet = snippet + "…"
+                hit_source_kind: Literal["pdf", "overlay_mapped", "overlay_unmapped", "epub", "markdown"]
+                if using_overlay_page:
+                    hit_source_kind = "overlay_unmapped" if is_unmapped_overlay else "overlay_mapped"
+                elif doc.source_type == "markdown":
+                    hit_source_kind = "markdown"
+                elif doc.source_type == "epub":
+                    hit_source_kind = "epub"
+                else:
+                    hit_source_kind = "pdf"
                 hits.append(
                     SearchHit(
-                        page_num=page.page_num,
-                        page_label=page.page_label,
-                        chapter_node_id=page.chapter_node_id,
+                        page_num=active_search_page.page_num,
+                        page_label=active_search_page.page_label,
+                        chapter_node_id=active_search_page.chapter_node_id,
                         snippet=snippet,
                         bbox=blk.bbox,
+                        source_kind=hit_source_kind,
                     )
                 )
                 if len(hits) >= limit:
@@ -951,17 +1118,23 @@ async def replace_source_file(
     is_epub = content_type == "application/epub+zip" or (
         content_type in {"application/octet-stream", ""} and name.lower().endswith(".epub")
     )
+    is_md = content_type in {"text/markdown", "text/x-markdown", "text/plain"} and name.lower().endswith((".md", ".markdown")) or (
+        content_type in {"application/octet-stream", ""} and name.lower().endswith((".md", ".markdown"))
+    )
     if is_epub:
         if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]epub', name, re.I) or len(name) > 255:
             raise HTTPException(400, "请选择单个有效的 EPUB 文件。")
+    elif is_md:
+        if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.](?:md|markdown)', name, re.I) or len(name) > 255:
+            raise HTTPException(400, "请选择单个有效的 Markdown 文件。")
     else:
         if content_type != "application/pdf":
-            raise HTTPException(415, "只接受 PDF 或 EPUB 文件。")
+            raise HTTPException(415, "只接受 PDF、EPUB 或 Markdown 文件。")
         if not re.fullmatch(r'[^/\\:\x00-\x1f]+[.]pdf', name, re.I) or len(name) > 255:
-            raise HTTPException(400, "请选择单个有效的 PDF 或 EPUB 文件。")
+            raise HTTPException(400, "请选择单个有效的 PDF、EPUB 或 Markdown 文件。")
 
     expected_type = resolved.doc.source_type
-    upload_type = "epub" if is_epub else "pdf"
+    upload_type = "epub" if is_epub else ("markdown" if is_md else "pdf")
     if upload_type != expected_type:
         raise HTTPException(422, f"文件格式与当前版本不一致（当前为 {expected_type.upper()}），请上传同格式新版原件。")
 
@@ -976,7 +1149,7 @@ async def replace_source_file(
     try:
         if expected > shutil.disk_usage(store.root).free:
             raise HTTPException(507, "空间不足，无法保存本地副本。请改用路径导入。")
-        ext = ".epub" if is_epub else ".pdf"
+        ext = ".epub" if is_epub else (".md" if is_md else ".pdf")
         with tempfile.TemporaryDirectory(prefix=".replace-", dir=store.root) as tmp:
             path = Path(tmp) / "src" / f"source{ext}"
             path.parent.mkdir()
@@ -996,10 +1169,13 @@ async def replace_source_file(
                 output.flush()
                 await run_in_threadpool(os.fsync, output.fileno())
             with path.open("rb") as source:
-                head = source.read(1024)
+                head = source.read(8192 if is_md else 1024)
                 if is_epub:
                     if not head.startswith(b"PK\x03\x04"):
                         raise HTTPException(422, "文件内容不是 EPUB，请检查文件格式。")
+                elif is_md:
+                    if b"\x00" in head:
+                        raise HTTPException(422, "文件内容不是有效的 Markdown 文本。")
                 else:
                     if b"%PDF-" not in head:
                         raise HTTPException(422, "文件内容不是 PDF，请检查文件格式。")
@@ -1086,3 +1262,332 @@ def repair_text(book_id: str, request: Request, store: PackStore = Depends(get_s
         raise HTTPException(422, "原始 PDF 提取或书包校验失败，原逐页文本未替换") from exc
     except OSError as exc:
         raise HTTPException(500, "修复未完成，请检查本地文件权限和可用空间") from exc
+
+
+class ReflowOverlayRequest(BaseModel):
+    abs_path: str = Field(min_length=1)
+    ignore_page_markers: bool = False
+
+
+def _snapshot_files(paths: list[Path]) -> dict[Path, bytes | None]:
+    snap: dict[Path, bytes | None] = {}
+    for p in paths:
+        snap[p] = p.read_bytes() if p.is_file() else None
+    return snap
+
+
+def _restore_files(snap: dict[Path, bytes | None]) -> None:
+    for p, data in snap.items():
+        if data is None:
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f".{p.name}.rollback.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, p)
+
+
+def _apply_reflow_overlay(
+    store: PackStore,
+    book_id: str,
+    edition_id: str,
+    md_path: Path,
+    *,
+    display_filename: str | None = None,
+    ignore_page_markers: bool = False,
+) -> ReflowOverlayInfo:
+    if is_inside_bookpack(md_path, store.root):
+        raise HTTPException(409, "不允许将书包内部文件绑定为外部精排 Markdown。")
+    with IMPORT_LOCK:
+        manifest, resolved = store.resolve_edition(book_id, edition_id)
+        doc = resolved.doc
+        if doc.source_type != "pdf":
+            raise HTTPException(422, "仅 PDF 版本支持绑定外部 Markdown 精排覆盖层。")
+        if not md_path.is_file() or md_path.suffix.lower() not in {".md", ".markdown"}:
+            raise HTTPException(404, "未找到有效的 .md 或 .markdown 文件。")
+        if is_placeholder(md_path.stat()):
+            raise HTTPException(409, "请先将该 Markdown 文件下载到本机。")
+        try:
+            overlay_doc, overlay_notes, md_sha, page_mapped = build_pdf_overlay_from_markdown(
+                md_path,
+                pdf_page_count=doc.page_count,
+                doc_slot=resolved.edition_id,
+                source_sha256=doc.sha256,
+                ignore_page_markers=ignore_page_markers,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        info = ReflowOverlayInfo(
+            abs_path=str(md_path),
+            sha256=md_sha,
+            filename=display_filename or md_path.name,
+            page_count=overlay_doc.page_count,
+            page_mapped=page_mapped,
+            ignore_page_markers=ignore_page_markers,
+            updated_at=utc_now_iso(),
+        )
+        updated_doc = doc.model_copy(update={"reflow_overlay": info})
+        if resolved.edition_id == "primary":
+            manifest.primary_doc = updated_doc
+        elif resolved.edition_id == "companion":
+            manifest.companion_doc = updated_doc
+        else:
+            for entry in manifest.editions:
+                if entry.edition_id == resolved.edition_id:
+                    entry.doc = updated_doc
+                    entry.updated_at = info.updated_at
+                    break
+
+        prev_segments = store.get_segments(book_id, resolved.edition_id)
+        pages_doc = store.get_pages(book_id, slot=resolved.edition_id)
+        toc = store.get_toc(book_id, slot=resolved.edition_id)
+        rebuilt = build_segments_document(
+            resolved.edition_id,
+            updated_doc,
+            pages_doc,
+            toc,
+            pack_dir=store.pack_dir(book_id),
+            ocr_root=store.ocr_root(book_id, resolved.edition_id),
+            prev_doc=prev_segments,
+            overlay_doc_override=overlay_doc,
+            use_overlay_override=True,
+        )
+
+        edir = store.edition_dir(book_id, resolved.edition_id)
+        tracked = [
+            edir / "reflow_overlay_pages.json",
+            edir / "reflow_overlay_notes.json",
+            edir / "segments.json",
+            store.pack_dir(book_id) / "manifest.json",
+        ]
+        backup = _snapshot_files(tracked)
+        try:
+            store.save_overlay_pages(book_id, overlay_doc, slot=resolved.edition_id)
+            store.save_overlay_notes(book_id, overlay_notes, slot=resolved.edition_id)
+            store.save_segments(book_id, rebuilt, resolved.edition_id)
+            store.save_manifest(manifest)
+        except Exception:
+            _restore_files(backup)
+            raise
+
+    changed_ids = collect_changed_segment_ids(prev_segments, rebuilt)
+    try:
+        mark_stale_alignments(store, book_id, manifest, resolved.edition_id, rebuilt, changed_ids)
+    except Exception:
+        pass
+    return info
+
+
+@router.post("/{book_id}/reflow-overlay", response_model=ReflowOverlayInfo)
+def attach_reflow_overlay(
+    book_id: str,
+    req: ReflowOverlayRequest,
+    request: Request,
+    edition: str = Query(default="primary"),
+    store: PackStore = Depends(get_store),
+) -> ReflowOverlayInfo:
+    _require_local(request)
+    raw = req.abs_path.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        raw = raw[1:-1]
+    try:
+        md_path = reject_symlink_path(Path(raw), "不允许通过符号链接绑定精排 Markdown。")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if is_inside_bookpack(md_path, store.root):
+        raise HTTPException(409, "不允许将书包内部文件绑定为外部精排 Markdown。")
+    try:
+        return _apply_reflow_overlay(
+            store,
+            book_id,
+            edition,
+            md_path,
+            ignore_page_markers=req.ignore_page_markers,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except OSError as exc:
+        raise _import_error(exc) from exc
+
+
+@router.post("/{book_id}/reflow-overlay-file", response_model=ReflowOverlayInfo)
+async def upload_reflow_overlay_file(
+    book_id: str,
+    request: Request,
+    edition: str = Query(default="primary"),
+    ignore_page_markers: bool = Query(default=False),
+    store: PackStore = Depends(get_store),
+) -> ReflowOverlayInfo:
+    _require_local(request)
+    try:
+        _, pre_resolved = store.resolve_edition(book_id, edition)
+    except InvalidEditionId as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if pre_resolved.doc.source_type != "pdf":
+        raise HTTPException(422, "仅 PDF 版本支持绑定外部 Markdown 精排覆盖层。")
+    headers = request.headers
+    name = unquote(headers.get("x-pdf-name", ""))
+    if not re.fullmatch(r"[^/\\:\x00-\x1f]+[.](?:md|markdown)", name, re.I) or len(name) > 255:
+        raise HTTPException(400, "请选择单个有效的 Markdown 文件。")
+    length = headers.get("content-length", "")
+    if not length.isdecimal() or not int(length):
+        raise HTTPException(400, "文件为空或无法确定大小。")
+    expected = int(length)
+    digest = hashlib.sha256()
+    received = 0
+    try:
+        if expected > shutil.disk_usage(store.root).free:
+            raise HTTPException(507, "空间不足，请改用本地路径绑定。")
+        with tempfile.TemporaryDirectory(prefix=".ov-upload-", dir=store.root) as tmp:
+            path = Path(tmp) / "src" / "source.md"
+            path.parent.mkdir()
+            with path.open("xb") as output:
+                def append(chunk: bytes) -> None:
+                    output.write(chunk)
+                    digest.update(chunk)
+
+                async for chunk in request.stream():
+                    received += len(chunk)
+                    if received > expected:
+                        raise HTTPException(400, "文件大小不符。")
+                    if chunk:
+                        await run_in_threadpool(append, chunk)
+                if received != expected:
+                    raise HTTPException(400, "文件传输不完整。")
+                output.flush()
+                await run_in_threadpool(os.fsync, output.fileno())
+            try:
+                text_preview = validate_and_decode_markdown_bytes(path.read_bytes())
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if not text_preview.strip():
+                raise HTTPException(422, "Markdown 精排底稿中未检测到可读正文内容。")
+            digest_hex = digest.hexdigest()
+            destination = store.local_source(digest_hex, ".md")
+            existed_before = destination.exists()
+            await run_in_threadpool(_publish_pdf, path, destination, digest_hex)
+            try:
+                return await run_in_threadpool(
+                    _apply_reflow_overlay,
+                    store,
+                    book_id,
+                    edition,
+                    destination,
+                    display_filename=name,
+                    ignore_page_markers=ignore_page_markers,
+                )
+            except Exception:
+                if not existed_before:
+                    try:
+                        destination.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+    except ClientDisconnect as exc:
+        raise HTTPException(400, "文件传输已中断。") from exc
+    except OSError as exc:
+        raise _import_error(exc) from exc
+
+
+@router.post("/{book_id}/reflow-overlay/refresh", response_model=ReflowOverlayInfo)
+def refresh_reflow_overlay(
+    book_id: str,
+    edition: str = Query(default="primary"),
+    store: PackStore = Depends(get_store),
+) -> ReflowOverlayInfo:
+    try:
+        _, resolved = store.resolve_edition(book_id, edition)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    info = resolved.doc.reflow_overlay
+    if info is None:
+        raise HTTPException(404, "当前版本尚未绑定精排 Markdown。")
+    try:
+        md_path = reject_symlink_path(Path(info.abs_path), "不允许通过符号链接刷新精排 Markdown。")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if is_inside_bookpack(md_path, store.root):
+        raise HTTPException(409, "不允许将书包内部文件绑定为外部精排 Markdown。")
+    try:
+        return _apply_reflow_overlay(
+            store,
+            book_id,
+            resolved.edition_id,
+            md_path,
+            display_filename=info.filename or md_path.name,
+            ignore_page_markers=info.ignore_page_markers,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except OSError as exc:
+        raise _import_error(exc) from exc
+
+
+@router.delete("/{book_id}/reflow-overlay")
+def delete_reflow_overlay(
+    book_id: str,
+    edition: str = Query(default="primary"),
+    store: PackStore = Depends(get_store),
+) -> dict[str, object]:
+    with IMPORT_LOCK:
+        try:
+            manifest, resolved = store.resolve_edition(book_id, edition)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        doc = resolved.doc
+        updated_doc = doc.model_copy(update={"reflow_overlay": None})
+        if resolved.edition_id == "primary":
+            manifest.primary_doc = updated_doc
+        elif resolved.edition_id == "companion":
+            manifest.companion_doc = updated_doc
+        else:
+            for entry in manifest.editions:
+                if entry.edition_id == resolved.edition_id:
+                    entry.doc = updated_doc
+                    entry.updated_at = utc_now_iso()
+                    break
+
+        prev_segments = store.get_segments(book_id, resolved.edition_id)
+        pages_doc = store.get_pages(book_id, slot=resolved.edition_id)
+        toc = store.get_toc(book_id, slot=resolved.edition_id)
+        rebuilt = build_segments_document(
+            resolved.edition_id,
+            updated_doc,
+            pages_doc,
+            toc,
+            pack_dir=store.pack_dir(book_id),
+            ocr_root=store.ocr_root(book_id, resolved.edition_id),
+            prev_doc=prev_segments,
+            overlay_doc_override=None,
+            use_overlay_override=True,
+        )
+
+        edir = store.edition_dir(book_id, resolved.edition_id)
+        tracked = [
+            edir / "reflow_overlay_pages.json",
+            edir / "reflow_overlay_notes.json",
+            edir / "segments.json",
+            store.pack_dir(book_id) / "manifest.json",
+        ]
+        backup = _snapshot_files(tracked)
+        try:
+            store.delete_overlay(book_id, slot=resolved.edition_id)
+            store.save_segments(book_id, rebuilt, resolved.edition_id)
+            store.save_manifest(manifest)
+        except Exception:
+            _restore_files(backup)
+            raise
+
+    changed_ids = collect_changed_segment_ids(prev_segments, rebuilt)
+    try:
+        mark_stale_alignments(store, book_id, manifest, resolved.edition_id, rebuilt, changed_ids)
+    except Exception:
+        pass
+    return {"detached": True, "edition_id": resolved.edition_id}

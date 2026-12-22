@@ -5,6 +5,7 @@ import { useReaderStore } from "../../store/readerStore";
 import type { SearchHit } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
 import { BookTermAuditPanel } from "./BookTermAuditPanel";
+import { TermContextCard } from "./TermContextCard";
 import { basics, lookup, type Term } from "./terms";
 
 const storage = "scholium.personal-terms.v1";
@@ -45,7 +46,7 @@ export function QuickDefinition({ text, expand }: { text: string; expand: () => 
   if (!matches.length) return null;
   const first = matches[0];
   return <button type="button" data-quick-definition onClick={expand}
-    className="block w-full cursor-pointer text-left py-2 px-3 border border-[var(--border-hairline)] rounded-sm bg-[var(--bg-elevated)] text-[var(--text-primary)]">
+    className="block w-full shrink-0 cursor-pointer text-left py-2 px-3 border border-[var(--border-hairline)] rounded-sm bg-[var(--bg-elevated)] text-[var(--text-primary)]">
     <span className="flex items-baseline gap-2">
       <strong className="font-editorial truncate">{first.zh}</strong>
       <span className={muted + " ml-auto shrink-0"}>{first.source}{matches.length > 1 && " · 共 " + matches.length + " 条"} ›</span>
@@ -411,16 +412,23 @@ function Sources({
   onRefreshAssets: () => void;
 }) {
   const jump = useReaderStore(s => s.jumpToPage);
+  const activeEditionId = useReaderStore(s => s.activeEditionId);
+  const contentRevision = useReaderStore(s => s.contentRevision);
   const [hits, setHits] = useState<SearchHit[]>();
   const [status, setStatus] = useState("");
   const control = useRef<AbortController | null>(null);
   useEffect(()=>()=>control.current?.abort(), []);
+  useEffect(() => {
+    control.current?.abort();
+    setHits(undefined);
+    setStatus("");
+  }, [book, activeEditionId, contentRevision, query]);
   async function searchBook() {
     const request = new AbortController();
     control.current = request;
     setStatus("查询中…"); setHits(undefined);
     try {
-      setHits(await api.searchBook(book, query));
+      setHits(await api.searchBook(book, query, activeEditionId !== "primary" ? activeEditionId : undefined));
       setStatus("");
     } catch { if (!request.signal.aborted) setStatus("本次查询失败，可重试。"); }
   }
@@ -436,7 +444,19 @@ function Sources({
         jump(h.page_num, h.bbox ?? null, "primary", h.ocr && h.phrase ? {
           phrase: h.phrase, ocrRevision: h.ocr.revision, quality: h.ocr.quality, search: true,
         } : (h.phrase || query.trim()) ? { phrase: h.phrase || query.trim(), search: true } : undefined, e.currentTarget)}>
-        <span className={link}>p.{h.page_num} · {!h.ocr ? "原生文字" : h.ocr.quality==="reviewed" ? "人工校订" : h.ocr.quality==="low" ? "低置信 OCR" : "OCR 待核对"}</span>
+        <span className={link}>
+          {h.ocr
+            ? `p.${h.page_num} · ${h.ocr.quality==="reviewed" ? "人工校订" : h.ocr.quality==="low" ? "低置信 OCR" : "OCR 待核对"}`
+            : h.source_kind === "overlay_unmapped"
+              ? `MD 精排 · p.${h.page_num}`
+              : h.source_kind === "overlay_mapped"
+                ? `PDF p.${h.page_num} · MD 精排`
+                : h.source_kind === "markdown"
+                  ? `MD · p.${h.page_num}`
+                  : h.source_kind === "epub"
+                    ? `EPUB · p.${h.page_num}`
+                    : `p.${h.page_num} · 原生文字`}
+        </span>
         <span className="line-clamp-2">{h.snippet}</span>
       </button>)}
     </div>)}
@@ -460,7 +480,17 @@ function Sources({
 }
 
 export function Dictionary({ book }: { book: string }) {
-  const { dictionaryQuery: raw, setDictionaryQuery: select, jumpToPage, prelude } = useReaderStore();
+  const {
+    dictionaryQuery: raw,
+    dictionaryContext,
+    activeEditionId,
+    compareEditionId,
+    panes,
+    setDictionaryQuery: select,
+    setDictionaryContext,
+    jumpToPage,
+    prelude,
+  } = useReaderStore();
   const terms = personal(s=>s.terms);
   const q = raw.trim();
   const [panelTab, setPanelTab] = useState<"search" | "manage" | "packs" | "audit">("search");
@@ -504,7 +534,7 @@ export function Dictionary({ book }: { book: string }) {
   return <section aria-label="离线词典" className="min-h-0 flex-1 flex flex-col">
     <div className="px-3 pt-3 pb-1 space-y-2 text-sm border-b border-[var(--border-hairline)]">
       <input type="search" className={field} aria-label="检索术语" placeholder="输入中文、原词或别名…" value={raw} maxLength={100}
-        onChange={e=>{select(e.target.value);setPanelTab("search");}}/>
+        onChange={e=>{setDictionaryContext(null);select(e.target.value);setPanelTab("search");}}/>
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <span className={muted}>{q ? totalCount + " 条匹配" : "星注简释 · " + basics.length + " 条"}</span>
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -536,7 +566,20 @@ export function Dictionary({ book }: { book: string }) {
     </div>
     <div key={panelTab === "search" ? raw : panelTab} className="flex-1 min-h-0 overflow-auto">
       {panelTab === "audit" ? <BookTermAuditPanel bookId={book} personalTerms={terms} /> : panelTab === "packs" ? <TermPacksPanel onChanged={() => setPacksRevision((n) => n + 1)} /> : panelTab === "manage" ? <PersonalTerms query={q} select={value=>{select(value);setPanelTab("search");}}/> : <div className="px-3 divide-y divide-[var(--border-hairline)]">
-        {q && <div className="pt-2"><Sources query={q} book={book} assets={assets} assetsStatus={assetsStatus} onRefreshAssets={() => setManualTick((n) => n + 1)}/></div>}
+        {q && (
+          <div className="pt-2">
+            <TermContextCard
+              bookId={book}
+              query={q}
+              sourceEditionId={dictionaryContext?.sourceEditionId ?? activeEditionId}
+              sourceSegmentId={dictionaryContext?.sourceSegmentId}
+              sourcePageNum={dictionaryContext?.sourcePageNum ?? panes.primary.currentPage}
+              targetEditionId={dictionaryContext?.targetEditionId ?? compareEditionId ?? undefined}
+              variant="sidebar"
+            />
+            <Sources query={q} book={book} assets={assets} assetsStatus={assetsStatus} onRefreshAssets={() => setManualTick((n) => n + 1)}/>
+          </div>
+        )}
         {!results.length && !assetCount && assetsStatus !== "联查本机词库中…" && <p className={muted+" py-4"}>暂未收录。可换用原词、查本书用例或添加个人词条。</p>}
         {results.slice(0,limit).map((t,i)=><article key={i} className="py-3 space-y-1 text-sm break-words">
           <div className="flex gap-2 items-baseline justify-between">

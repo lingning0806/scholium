@@ -25,7 +25,7 @@ _NOTE_DEF_RE = re.compile(
 
 # Block-start numbered entry in an endnote section for back-linking to body markers.
 _ENDNOTE_HEAD_RE = re.compile(
-    r"^\s*(〔(\d{1,3})〕|\[(\d{1,3})\]|([\u2460-\u2473])|(\d{1,3})(?:[.)、]|(?=\s+(?!年|月|日|世纪|卷|章|节|页|版|次|个|种)\S)))"
+    r"^\s*(〔((?:译注|原注|注)\d{1,3}|\d{1,3})〕|\[((?:译注|原注|注)\d{1,3}|\d{1,3})\]|((?:译注|原注|注)\d{1,3})(?:[.)、]|(?=\s+\S))|([\u2460-\u2473])|(\d{1,3})(?:[.)、]|(?=\s+(?!年|月|日|世纪|卷|章|节|页|版|次|个|种)\S)))"
 )
 
 _NOTES_SECTION_RE = re.compile(
@@ -290,13 +290,17 @@ def _build_endnote_backrefs(
             continue
         raw_prefix = m.group(1).strip()
         if m.group(2):
-            label = str(int(m.group(2)))
+            lbl_raw = m.group(2)
+            label = str(int(lbl_raw)) if lbl_raw.isdigit() else lbl_raw
         elif m.group(3):
-            label = str(int(m.group(3)))
+            lbl_raw = m.group(3)
+            label = str(int(lbl_raw)) if lbl_raw.isdigit() else lbl_raw
         elif m.group(4):
-            label = str(ord(m.group(4)) - 0x2460 + 1)
+            label = m.group(4)
+        elif m.group(5):
+            label = str(ord(m.group(5)) - 0x2460 + 1)
         else:
-            label = str(int(m.group(5)))
+            label = str(int(m.group(6)))
         hit = backref_map.get(label)
         if not hit:
             continue

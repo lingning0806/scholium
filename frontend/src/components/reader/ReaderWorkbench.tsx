@@ -21,7 +21,7 @@ import { useEffect, useRef, useState } from "react";
 import { ReadingSettings, readPreference, savePreference } from "../common/ReadingSettings";
 import { TextRepair } from "../common/TextRepair";
 import { api } from "../../api/client";
-import { useReaderStore } from "../../store/readerStore";
+import { getEffectivePageCount, useReaderStore } from "../../store/readerStore";
 import type { SearchHit } from "../../types/bookpack";
 import { useOcrProgress } from "./OcrProgress";
 import type { StudyHandle } from "./StudyTools";
@@ -120,6 +120,7 @@ export function ReaderWorkbench() {
     activeEditionId,
     compareEditionId,
     interleavedMode,
+    contentRevision,
     panes,
     leftCollapsed,
     rightCollapsed,
@@ -225,9 +226,55 @@ export function ReaderWorkbench() {
     activeEditionId === "primary"
       ? manifest?.primary_doc
       : manifest?.editions?.find((e) => e.edition_id === activeEditionId)?.doc;
+  const activeIsStructured =
+    activeScanDoc?.source_type === "epub" || activeScanDoc?.source_type === "markdown";
+  const activeEffectiveMode: "pdf" | "reflow" = activeIsStructured ? "reflow" : renderMode;
+  const useUnmappedOverlayToc =
+    activeEffectiveMode === "reflow" &&
+    Boolean(
+      activeScanDoc?.source_type === "pdf" &&
+        activeScanDoc.reflow_overlay &&
+        !activeScanDoc.reflow_overlay.page_mapped
+    );
+  const prevOverlayTocRef = useRef<{
+    bookId: string | null;
+    editionId: string;
+    overlay: boolean;
+    contentRevision: number;
+  } | null>(null);
+  useEffect(() => {
+    const bookId = manifest?.book_id ?? null;
+    const prev = prevOverlayTocRef.current;
+    prevOverlayTocRef.current = {
+      bookId,
+      editionId: activeEditionId,
+      overlay: useUnmappedOverlayToc,
+      contentRevision,
+    };
+    if (!bookId) return;
+    const sameScope = prev?.bookId === bookId && prev?.editionId === activeEditionId;
+    const overlayChanged = sameScope && prev?.overlay !== useUnmappedOverlayToc;
+    const contentChanged = sameScope && prev?.contentRevision !== contentRevision;
+    if (!useUnmappedOverlayToc && !overlayChanged && !contentChanged) return;
+    let cancelled = false;
+    void api
+      .getToc(bookId, activeEditionId !== "primary" ? activeEditionId : undefined, useUnmappedOverlayToc)
+      .then((nextToc) => {
+        if (cancelled) return;
+        const st = useReaderStore.getState();
+        if (st.activeBookId === bookId && st.activeEditionId === activeEditionId) {
+          useReaderStore.setState({ toc: nextToc });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [manifest?.book_id, activeEditionId, useUnmappedOverlayToc, contentRevision]);
   useOcrProgress(
     activeScanDoc &&
       activeScanDoc.source_type !== "epub" &&
+      activeScanDoc.source_type !== "markdown" &&
       (!activeScanDoc.has_text_layer || !!activeScanDoc.textless_pages?.length)
       ? manifest?.book_id ?? null
       : null,
@@ -244,7 +291,7 @@ export function ReaderWorkbench() {
     setSearchError("");
     setSearching(false);
     setSearchEditionId(activeEditionId);
-  }, [manifest?.book_id, activeEditionId]);
+  }, [manifest?.book_id, activeEditionId, contentRevision]);
 
   if (!manifest) return null;
 
@@ -253,9 +300,9 @@ export function ReaderWorkbench() {
       ? manifest.editions?.find((e) => e.edition_id === activeEditionId)
       : undefined;
   const activeDoc = activeEditionEntry?.doc ?? manifest.primary_doc;
-  const isEpub = activeDoc.source_type === "epub";
+  const isEpub = activeDoc.source_type === "epub" || activeDoc.source_type === "markdown";
   const effectiveMode: "pdf" | "reflow" = isEpub ? "reflow" : renderMode;
-  const pageCount = activeDoc.page_count;
+  const pageCount = getEffectivePageCount(activeDoc, effectiveMode);
   const curPage = panes.primary.currentPage;
 
   const activeSummary = editions.find((e) => e.edition_id === activeEditionId);
@@ -654,6 +701,9 @@ export function ReaderWorkbench() {
                       type="button"
                       onClick={() => {
                         setSearchOpen(false);
+                        if (hit.source_kind === "overlay_unmapped" && effectiveMode !== "reflow") {
+                          switchRenderMode("reflow");
+                        }
                         const cit =
                           hit.ocr && hit.phrase
                             ? {
@@ -672,8 +722,24 @@ export function ReaderWorkbench() {
                       className="w-full text-left p-2.5 text-xs hover:bg-[var(--bg-surface)] cursor-pointer space-y-1"
                     >
                       <div className="font-index text-[10.5px]" style={{ color: "var(--accent-vermilion)" }}>
-                        PDF p.{hit.page_num} · {!hit.ocr ? "原生文字" : hit.ocr.quality === "reviewed" ? "人工校订"
-                          : (hit.ocr.quality === "low" ? "低置信度 OCR" : "OCR 待核对") + " · " + Math.round(hit.ocr.confidence * 100) + "%"}
+                        {hit.ocr
+                          ? `PDF p.${hit.page_num} · ${
+                              hit.ocr.quality === "reviewed"
+                                ? "人工校订"
+                                : (hit.ocr.quality === "low" ? "低置信度 OCR" : "OCR 待核对") +
+                                  " · " +
+                                  Math.round(hit.ocr.confidence * 100) +
+                                  "%"
+                            }`
+                          : hit.source_kind === "overlay_unmapped"
+                            ? `MD 精排 · p.${hit.page_num}`
+                            : hit.source_kind === "overlay_mapped"
+                              ? `PDF p.${hit.page_num} · MD 精排`
+                              : hit.source_kind === "markdown"
+                                ? `MD · p.${hit.page_num}`
+                                : hit.source_kind === "epub"
+                                  ? `EPUB · p.${hit.page_num}`
+                                  : `PDF p.${hit.page_num} · 原生文字`}
                       </div>
                       <div className="line-clamp-2" style={{ color: "var(--text-secondary)" }}>
                         {hit.snippet}
@@ -697,7 +763,7 @@ export function ReaderWorkbench() {
                   st.activeEditionId === "primary"
                     ? st.manifest?.primary_doc
                     : st.manifest?.editions?.find((e) => e.edition_id === st.activeEditionId)?.doc;
-                if (curDoc?.source_type === "epub") return;
+                if (curDoc?.source_type === "epub" || curDoc?.source_type === "markdown") return;
                 switchRenderMode("pdf");
                 jumpToPage(pg);
               }}

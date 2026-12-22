@@ -45,7 +45,7 @@ def materialize_ocr_pages(
     include_low: bool = True,
 ) -> tuple[PagesDocument, Sources]:
     """Assemble an in-memory PagesDocument merging cached OCR pages without mutating pages.json."""
-    if doc.source_type == "epub":
+    if doc.source_type in ("epub", "markdown"):
         return native, {}
     pages = list(native.pages)
     sources: Sources = {}

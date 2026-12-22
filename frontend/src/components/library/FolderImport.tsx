@@ -32,7 +32,7 @@ export function FolderImport({ disabled, onImported }: { disabled: boolean; onIm
     if (!files.length) return;
     const entries: Entry[] = [];
     for (const file of files) {
-      if (!/\.(pdf|epub)$/i.test(file.name)) continue;
+      if (!/\.(pdf|epub|md|markdown)$/i.test(file.name)) continue;
       const path = file.webkitRelativePath.split("/").slice(1).join("/") || file.name;
       entries.push({ file, path, selected: true });
     }

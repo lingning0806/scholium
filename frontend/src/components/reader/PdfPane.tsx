@@ -13,6 +13,7 @@ import { paintPage, type PageTone } from "./pageTone";
 import { anchorNotePopover, InlineNotePopover, type InlineNoteAnchor } from "./InlineNotePopover";
 import { StudyTools, type StudyHandle } from "./StudyTools";
 import { QuickDefinition } from "./Dictionary";
+import { anchorSelectionPopover, collapseCjkSpaces, TermContextCard } from "./TermContextCard";
 import { OcrLayer, selectedOcrRows } from "./OcrLayer";
 import { usePageOcr } from "./usePageOcr";
 import { citationRects } from "./citationRects";
@@ -34,6 +35,7 @@ interface PopoverState {
   y: number;
   below: boolean;
   width: number;
+  maxHeight: number;
   anchorRect: AnchorRect;
   selection: SelectionContext;
 }
@@ -237,7 +239,8 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
   const handleMouseUp = () => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !wrapperRef.current) return;
-    const txt = sel.toString().trim();
+    const rawTxt = sel.toString().trim();
+    const txt = collapseCjkSpaces(rawTxt);
     if (txt.length < 2) return;
 
     const range = sel.getRangeAt(0);
@@ -259,15 +262,11 @@ const PdfPageCanvas = memo(function PdfPageCanvas({
 
     const first = rawRects[0] ?? range.getBoundingClientRect();
     const pane = wrapperRef.current.parentElement!.getBoundingClientRect();
-    const above = first.top - 9;
     const last = rawRects.at(-1) ?? first;
-    const below = above < pane.top + 152 && last.bottom + 152 <= pane.bottom;
-    const width = Math.min(356, pane.width - 12);
-    const y = below ? last.bottom + 7 : Math.max(pane.top + 39, above);
+    const hasContextCard = txt.length <= 32 && !/[\r\n]/.test(txt);
+    const pos = anchorSelectionPopover(first, last, pane, hasContextCard);
     onTextSelected({
-      x: Math.max(pane.left + width/2 + 6, Math.min(pane.right - width/2 - 6, first.left + first.width / 2)),
-      below, width,
-      y,
+      ...pos,
       anchorRect: {
         left: first.left,
         top: first.top,
@@ -466,6 +465,7 @@ export function PdfPane({
     setCurrentPage,
     setActiveSelection,
     setDictionaryQuery,
+    setDictionaryContext,
     setRightCollapsed,
     setActiveRightTab,
     refreshHighlights,
@@ -896,7 +896,13 @@ export function PdfPane({
 
   const handleSearchTerm = () => {
     if (!popover) return;
-    setDictionaryQuery(popover.selection.selected_text.trim().slice(0, 100));
+    const sel = popover.selection;
+    setDictionaryContext({
+      sourceEditionId: sel.edition_id ?? editionId,
+      sourceSegmentId: sel.segment_id ?? undefined,
+      sourcePageNum: sel.page_num,
+    });
+    setDictionaryQuery(sel.selected_text.trim().slice(0, 100));
     onShowSidebar?.();
     setRightCollapsed(false);
     setActiveRightTab("glossary");
@@ -1066,8 +1072,8 @@ export function PdfPane({
         <div data-selection-tools
           className={"fixed z-50 -translate-x-1/2 flex items-center gap-1 text-sm " +
             (popover.below ? "flex-col" : "-translate-y-full flex-col-reverse")}
-          style={{ left: popover.x, top: popover.y, width: popover.width }}>
-          <div className="flex flex-wrap justify-center items-center gap-1 px-1 py-1 shadow-sm rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
+          style={{ left: popover.x, top: popover.y, width: popover.width, maxHeight: popover.maxHeight }}>
+          <div className="flex shrink-0 flex-wrap justify-center items-center gap-1 px-1 py-1 shadow-sm rounded-sm bg-[var(--border-heavy)] text-[var(--bg-canvas)]">
           <button
             type="button"
             onClick={handleAskSelection}
@@ -1095,6 +1101,22 @@ export function PdfPane({
           </button>
           </div>
           <QuickDefinition text={popover.selection.selected_text} expand={handleSearchTerm}/>
+          {popover.selection.selected_text.trim().length <= 32 &&
+            !/[\r\n]/.test(popover.selection.selected_text.trim()) && (
+              <TermContextCard
+                bookId={bookId}
+                query={popover.selection.selected_text}
+                sourceEditionId={popover.selection.edition_id ?? editionId}
+                sourceSegmentId={popover.selection.segment_id}
+                sourcePageNum={popover.selection.page_num}
+                variant="popover"
+                onExpandToSidebar={handleSearchTerm}
+                onJumped={() => {
+                  setPopover(null);
+                  window.getSelection()?.removeAllRanges();
+                }}
+              />
+            )}
         </div>
       ) : null}
 

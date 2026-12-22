@@ -39,6 +39,8 @@ import type {
   SegmentsDocument,
   SelectionContext,
   TermAuditResult,
+  TermContextLookupRequest,
+  TermContextLookupResult,
   BookTermAuditReport,
   TocDocument,
   ToolTraceItem,
@@ -95,6 +97,12 @@ export type TermPacksOverview = {
 
 export const offlineTrial = !!document.querySelector('meta[name="scholium-trial"][content="offline"]');
 export const localFileImport = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+
+function uploadContentType(filename: string): string {
+  if (/\.epub$/i.test(filename)) return "application/epub+zip";
+  if (/\.(md|markdown)$/i.test(filename)) return "text/markdown; charset=utf-8";
+  return "application/pdf";
+}
 
 export const api = {
   checkUpdate: (force = false) =>
@@ -190,11 +198,10 @@ export const api = {
   importFile: (file: File, options: ImportOptions, progress: (percent: number) => void) =>
     new Promise<ImportResult>((resolve, reject) => {
       if (!localFileImport) return reject(new Error("请在本机打开星注后再选择文件。"));
-      const isEpub = /\.epub$/i.test(file.name);
       const xhr = new XMLHttpRequest();
       xhr.open("POST", API_BASE + "/books/import-file?profile=" + options.profile);
       xhr.responseType = "json";
-      xhr.setRequestHeader("Content-Type", isEpub ? "application/epub+zip" : "application/pdf");
+      xhr.setRequestHeader("Content-Type", uploadContentType(file.name));
       xhr.setRequestHeader("X-PDF-Name", encodeURIComponent(file.name));
       if (options.title_override) xhr.setRequestHeader("X-Book-Title", encodeURIComponent(options.title_override));
       xhr.upload.onprogress = event => {
@@ -226,10 +233,13 @@ export const api = {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ book_ids }),
   }),
   exportPackUrl: (bookId: string) => `${API_BASE}/books/${bookId}/export-pack`,
-  getToc: (bookId: string, edition?: string) =>
-    apiJson<TocDocument>(
-      edition ? `/books/${bookId}/toc?edition=${encodeURIComponent(edition)}` : `/books/${bookId}/toc`
-    ),
+  getToc: (bookId: string, edition?: string, overlay?: boolean) => {
+    const params = new URLSearchParams();
+    if (edition) params.set("edition", edition);
+    if (overlay) params.set("overlay", "true");
+    const qs = params.toString();
+    return apiJson<TocDocument>(`/books/${bookId}/toc${qs ? `?${qs}` : ""}`);
+  },
   reparseToc: (bookId: string, opts?: { edition?: string; scanTocOcr?: boolean }) => {
     const params = new URLSearchParams();
     if (opts?.edition) params.set("edition", opts.edition);
@@ -272,7 +282,6 @@ export const api = {
   ) =>
     new Promise<{ edition: EditionSummary; manifest: BookManifest }>((resolve, reject) => {
       if (!localFileImport) return reject(new Error("请在本机打开星注后再选择文件。"));
-      const isEpub = /\.epub$/i.test(file.name);
       const params = new URLSearchParams({
         label: options.label,
         short_label: options.short_label,
@@ -285,7 +294,7 @@ export const api = {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `${API_BASE}/books/${bookId}/editions/upload?${params.toString()}`);
       xhr.responseType = "json";
-      xhr.setRequestHeader("Content-Type", isEpub ? "application/epub+zip" : "application/pdf");
+      xhr.setRequestHeader("Content-Type", uploadContentType(file.name));
       xhr.setRequestHeader("X-PDF-Name", encodeURIComponent(file.name));
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable && event.total) {
@@ -546,12 +555,11 @@ export const api = {
       unverified: number;
     }>((resolve, reject) => {
       if (!localFileImport) return reject(new Error("请在本机打开星注后再选择文件。"));
-      const isEpub = /\.epub$/i.test(file.name);
       const qs = edition && edition !== "primary" ? `?edition=${encodeURIComponent(edition)}` : "";
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `${API_BASE}/books/${bookId}/replace-source-file${qs}`);
       xhr.responseType = "json";
-      xhr.setRequestHeader("Content-Type", isEpub ? "application/epub+zip" : "application/pdf");
+      xhr.setRequestHeader("Content-Type", uploadContentType(file.name));
       xhr.setRequestHeader("X-PDF-Name", encodeURIComponent(file.name));
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable && event.total) {
@@ -567,6 +575,62 @@ export const api = {
       xhr.onabort = () => reject(new Error("文件传输已取消。"));
       xhr.send(file);
     }),
+  attachReflowOverlay: (
+    bookId: string,
+    absPath: string,
+    edition?: string,
+    ignorePageMarkers = false
+  ) => {
+    const qs = edition && edition !== "primary" ? `?edition=${encodeURIComponent(edition)}` : "";
+    return apiJson<import("../types/bookpack").ReflowOverlayInfo>(
+      `/books/${bookId}/reflow-overlay${qs}`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          abs_path: absPath,
+          ignore_page_markers: ignorePageMarkers,
+        }),
+      }
+    );
+  },
+  uploadReflowOverlay: (
+    bookId: string,
+    file: File,
+    edition?: string,
+    ignorePageMarkers = false
+  ) =>
+    new Promise<import("../types/bookpack").ReflowOverlayInfo>((resolve, reject) => {
+      if (!localFileImport) return reject(new Error("请在本机打开星注后再选择文件。"));
+      const params = new URLSearchParams();
+      if (edition && edition !== "primary") params.set("edition", edition);
+      if (ignorePageMarkers) params.set("ignore_page_markers", "true");
+      const qs = params.toString();
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${API_BASE}/books/${bookId}/reflow-overlay-file${qs ? `?${qs}` : ""}`);
+      xhr.responseType = "json";
+      xhr.setRequestHeader("Content-Type", "text/markdown; charset=utf-8");
+      xhr.setRequestHeader("X-PDF-Name", encodeURIComponent(file.name));
+      xhr.onload = () => {
+        if (xhr.status === 200 && xhr.response?.sha256) resolve(xhr.response);
+        else reject(new Error(xhr.response?.detail || "绑定精排 Markdown 失败。"));
+      };
+      xhr.onerror = () => reject(new Error("文件传输失败，请重试。"));
+      xhr.send(file);
+    }),
+  refreshReflowOverlay: (bookId: string, edition?: string) => {
+    const qs = edition && edition !== "primary" ? `?edition=${encodeURIComponent(edition)}` : "";
+    return apiJson<import("../types/bookpack").ReflowOverlayInfo>(
+      `/books/${bookId}/reflow-overlay/refresh${qs}`,
+      { method: "POST" }
+    );
+  },
+  detachReflowOverlay: (bookId: string, edition?: string) => {
+    const qs = edition && edition !== "primary" ? `?edition=${encodeURIComponent(edition)}` : "";
+    return apiJson<{ detached: boolean; edition_id: string }>(
+      `/books/${bookId}/reflow-overlay${qs}`,
+      { method: "DELETE" }
+    );
+  },
   repairText: (bookId: string) =>
     apiJson<{ pages: number; prelude: number; qa: number; unverified: number }>(
       `/books/${bookId}/repair-text`, { method: "POST" }
@@ -697,6 +761,16 @@ export const api = {
     apiJson<TranslationCheckResult>(`/books/${bookId}/translation-check`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  termContextLookup: (
+    bookId: string,
+    payload: TermContextLookupRequest,
+    signal?: AbortSignal
+  ) =>
+    apiJson<TermContextLookupResult>(`/books/${bookId}/term-lookup`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
     }),
   reviseNote: (
     bookId: string,

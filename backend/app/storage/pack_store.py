@@ -158,6 +158,11 @@ class ResolvedEdition:
     entry: EditionEntry | None = None
 
 
+def _is_prelude_markdown(rel_parts: tuple[str, ...] | list[str]) -> bool:
+    """Only prelude/*.md generated summaries are allowed inside a bookpack; external .md drafts are sources."""
+    return len(rel_parts) >= 2 and rel_parts[0].casefold() == "prelude" and rel_parts[-1].casefold().endswith(".md")
+
+
 def _member_parts(info: zipfile.ZipInfo) -> list[str]:
     name = info.orig_filename
     parts = name.removesuffix("/").split("/")
@@ -173,6 +178,10 @@ def _member_parts(info: zipfile.ZipInfo) -> list[str]:
     validate_book_id(parts[0].removesuffix(".bookpack"))
     if any(p.casefold().endswith((".pdf", ".epub")) or p.casefold() == "ai_config.json" for p in parts):
         raise ValueError("书包 ZIP 禁止包含原书文件或 ai_config.json")
+    rel = parts[1:]
+    if not info.is_dir() and rel and rel[-1].casefold().endswith((".md", ".markdown")):
+        if not _is_prelude_markdown(rel):
+            raise ValueError("书包 ZIP 禁止包含原稿 Markdown 文件")
     return parts
 
 
@@ -198,12 +207,18 @@ def _snapshot(root: Path, *, removing: bool = False) -> dict[Path, tuple[int, ..
         if stat.S_ISDIR(info.st_mode):
             for child in path.iterdir():
                 name = child.name.casefold()
+                rel_parts = child.relative_to(root).parts
+                is_external_md = (
+                    not child.is_dir()
+                    and name.endswith((".md", ".markdown"))
+                    and not _is_prelude_markdown(rel_parts)
+                )
                 if removing:
-                    if name.endswith((".pdf", ".epub")):
-                        raise BackupConflict("书包目录里有原书文件。请先另存并移出后再移除书包。")
+                    if name.endswith((".pdf", ".epub")) or is_external_md:
+                        raise BackupConflict("书包目录里有原书文件或原稿 Markdown。请先另存并移出后再移除书包。")
                     pending.append(child)
                     continue
-                if name.startswith(".") or name.endswith((".tmp", ".pdf", ".epub")) or name == "ai_config.json":
+                if name.startswith(".") or name.endswith((".tmp", ".pdf", ".epub")) or is_external_md or name == "ai_config.json":
                     continue
                 pending.append(child)
         elif stat.S_ISREG(info.st_mode):
@@ -211,6 +226,14 @@ def _snapshot(root: Path, *, removing: bool = False) -> dict[Path, tuple[int, ..
         else:
             raise BackupConflict("书包中含有特殊文件，请检查后再备份。")
     return files
+
+
+def _ext_for_source_type(source_type: str) -> str:
+    if source_type == "epub":
+        return ".epub"
+    if source_type == "markdown":
+        return ".md"
+    return ".pdf"
 
 
 class PackStore:
@@ -226,8 +249,13 @@ class PackStore:
     def local_source(self, digest: str, suffix: str = ".pdf") -> Path:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError("无效原书指纹")
-        ext = ".epub" if suffix.lower() == ".epub" else ".pdf"
-        folder = "sources" if ext == ".epub" else "pdfs"
+        low = suffix.lower()
+        if low == ".epub":
+            ext, folder = ".epub", "sources"
+        elif low in {".md", ".markdown"}:
+            ext, folder = ".md", "sources"
+        else:
+            ext, folder = ".pdf", "pdfs"
         return self.root / folder / digest / f"source{ext}"
 
     def local_pdf(self, digest: str) -> Path:
@@ -326,7 +354,7 @@ class PackStore:
                     and Path(manifest.primary_doc.abs_path)
                     == self.local_source(
                         manifest.primary_doc.sha256,
-                        ".epub" if manifest.primary_doc.source_type == "epub" else ".pdf",
+                        _ext_for_source_type(manifest.primary_doc.source_type),
                     ),
                     source_exists=source_exists,
                     has_companion=manifest.companion_doc is not None,
@@ -484,6 +512,68 @@ class PackStore:
                 continue
             out[int(k)] = [InlineNoteItem.model_validate(item) for item in items]
         return out
+
+    def save_overlay_pages(
+        self, book_id: str, pages_doc: PagesDocument, slot: str = "primary"
+    ) -> None:
+        self.ensure_pack_layout(book_id)
+        if pages_doc.extractor_version is not None:
+            pages_doc.payload_sha256 = payload_digest(pages_doc)
+        atomic_write_json(self.edition_dir(book_id, slot) / "reflow_overlay_pages.json", pages_doc)
+
+    def get_overlay_pages(
+        self,
+        book_id: str,
+        slot: str = "primary",
+        *,
+        expected_source_sha256: str | None = None,
+        expected_page_count: int | None = None,
+    ) -> PagesDocument | None:
+        path = self.edition_dir(book_id, slot) / "reflow_overlay_pages.json"
+        if not path.is_file():
+            return None
+        if is_placeholder(path.stat()):
+            return None
+        doc = PagesDocument.model_validate_json(path.read_bytes())
+        validate_pages(
+            doc,
+            expected_source_sha256 if expected_source_sha256 is not None else (doc.source_sha256 or ""),
+            expected_page_count if expected_page_count is not None else doc.page_count,
+            expected_slot=slot,
+        )
+        return doc
+
+    def save_overlay_notes(
+        self, book_id: str, notes_by_page: dict[int, list[InlineNoteItem]], slot: str = "primary"
+    ) -> None:
+        self.ensure_pack_layout(book_id)
+        payload = {
+            str(pg): [item.model_dump(mode="json") for item in items]
+            for pg, items in sorted(notes_by_page.items())
+            if items
+        }
+        atomic_write_json(self.edition_dir(book_id, slot) / "reflow_overlay_notes.json", payload)
+
+    def get_overlay_notes(
+        self, book_id: str, slot: str = "primary"
+    ) -> dict[int, list[InlineNoteItem]]:
+        path = self.edition_dir(book_id, slot) / "reflow_overlay_notes.json"
+        if not path.is_file():
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        out: dict[int, list[InlineNoteItem]] = {}
+        for k, items in raw.items():
+            if not str(k).isdigit() or not isinstance(items, list):
+                continue
+            out[int(k)] = [InlineNoteItem.model_validate(item) for item in items]
+        return out
+
+    def delete_overlay(self, book_id: str, slot: str = "primary") -> None:
+        edir = self.edition_dir(book_id, slot)
+        for name in ("reflow_overlay_pages.json", "reflow_overlay_notes.json"):
+            target = edir / name
+            if target.exists():
+                target.unlink()
 
     def save_segments(
         self, book_id: str, seg_doc: SegmentsDocument, edition_id: str = "primary"
@@ -726,10 +816,17 @@ class PackStore:
                     if manifest.book_id != bid:
                         raise ValueError("清单与目录不符")
                     for doc in (manifest.primary_doc, manifest.companion_doc, *(ed.doc for ed in manifest.editions)):
-                        expected_ext = ".epub" if doc and doc.source_type == "epub" else ".pdf"
-                        if doc and (not doc.abs_path.lower().endswith(expected_ext)
+                        if not doc:
+                            continue
+                        allowed_exts = (".md", ".markdown") if doc.source_type == "markdown" else (".epub",) if doc.source_type == "epub" else (".pdf",)
+                        if (not doc.abs_path.lower().endswith(allowed_exts)
                                     or doc.abs_path.startswith(("//", "\\")) or "\x00" in doc.abs_path):
                             raise ValueError("原件路径非法")
+                        if doc.reflow_overlay is not None:
+                            ov_path_str = doc.reflow_overlay.abs_path
+                            if (not ov_path_str.lower().endswith((".md", ".markdown"))
+                                    or ov_path_str.startswith(("//", "\\")) or "\x00" in ov_path_str):
+                                raise ValueError("精排覆盖层原件路径非法")
                     seen_ed_ids: set[str] = set()
                     seen_short_labels: set[str] = set()
                     for ed in manifest.editions:
@@ -746,12 +843,38 @@ class PackStore:
                         raise ValueError("阅读进度不合法")
                     if (folder / "primary/pages.json").exists():
                         stage.get_pages(bid)
+                    if (folder / "primary/reflow_overlay_pages.json").exists() or manifest.primary_doc.reflow_overlay is not None:
+                        ov_doc = stage.get_overlay_pages(
+                            bid,
+                            slot="primary",
+                            expected_source_sha256=manifest.primary_doc.sha256,
+                            expected_page_count=(
+                                manifest.primary_doc.reflow_overlay.page_count
+                                if manifest.primary_doc.reflow_overlay is not None
+                                else None
+                            ),
+                        )
+                        if manifest.primary_doc.reflow_overlay is not None and ov_doc is None:
+                            raise ValueError("缺少精排覆盖层逐页数据")
                     if (folder / "primary/segments.json").exists():
                         stage.get_segments(bid, "primary")
                     for ed in manifest.editions:
                         edir = stage.edition_dir(bid, ed.edition_id)
                         if (edir / "pages.json").exists():
                             stage.get_pages(bid, slot=ed.edition_id)
+                        if (edir / "reflow_overlay_pages.json").exists() or ed.doc.reflow_overlay is not None:
+                            ov_doc = stage.get_overlay_pages(
+                                bid,
+                                slot=ed.edition_id,
+                                expected_source_sha256=ed.doc.sha256,
+                                expected_page_count=(
+                                    ed.doc.reflow_overlay.page_count
+                                    if ed.doc.reflow_overlay is not None
+                                    else None
+                                ),
+                            )
+                            if ed.doc.reflow_overlay is not None and ov_doc is None:
+                                raise ValueError("缺少版本精排覆盖层逐页数据")
                         if (edir / "segments.json").exists():
                             stage.get_segments(bid, ed.edition_id)
                         if (edir / "alignment.json").exists():

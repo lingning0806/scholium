@@ -87,7 +87,7 @@ export function PageNotes({ book, page, noText, editionId = "primary" }: { book:
       ? manifest?.primary_doc
       : manifest?.editions?.find(e => e.edition_id === editionId)?.doc;
   const [expanded, setExpanded] = useState(false);
-  const isEpub = activeDoc?.source_type === "epub";
+  const isEpub = activeDoc?.source_type === "epub" || activeDoc?.source_type === "markdown";
   const nativeOnly = !isEpub && !noText && !activeDoc?.textless_pages?.length;
   const showOcr = !isEpub && (!nativeOnly || expanded);
   useEffect(() => {

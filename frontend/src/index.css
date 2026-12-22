@@ -489,7 +489,8 @@ button:focus-visible, summary:focus-visible {
 }
 
 .reflow-prose h2,
-.reflow-prose h3 {
+.reflow-prose h3,
+.reflow-prose h4 {
   font-family: var(--font-serif);
   font-weight: 600;
   color: var(--text-primary);
@@ -504,6 +505,65 @@ button:focus-visible, summary:focus-visible {
 
 .reflow-prose h3 {
   font-size: 1.12em;
+}
+
+.reflow-prose h4 {
+  font-size: 1.02em;
+}
+
+.reflow-prose em {
+  font-style: italic;
+}
+
+.reflow-prose strong {
+  font-weight: 650;
+}
+
+.reflow-prose sub,
+.reflow-prose sup {
+  font-size: 0.72em;
+  line-height: 0;
+}
+
+.reflow-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  padding: 0.08em 0.3em;
+  border-radius: 3px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.reflow-list-item {
+  margin: 0 0 calc(var(--reflow-gap, 14px) * 0.65) 0;
+  padding-left: 1.5em;
+  text-indent: -1.1em;
+}
+
+.reflow-table-wrap {
+  margin: calc(var(--reflow-gap, 14px) * 1.1) 0;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.reflow-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88em;
+  line-height: 1.55;
+}
+
+.reflow-table th,
+.reflow-table td {
+  padding: 0.45em 0.7em;
+  border: 1px solid var(--border-hairline);
+  text-align: left;
+  vertical-align: top;
+}
+
+.reflow-table th {
+  font-weight: 600;
+  background: var(--bg-surface);
 }
 
 .reflow-prose p {
