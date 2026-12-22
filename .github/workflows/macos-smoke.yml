@@ -22,7 +22,7 @@ on:
       installer_version:
         description: "Version string embedded in the macOS DMG filename and Info.plist"
         required: false
-        default: "v0.1.0-alpha.4"
+        default: "v0.1.0-alpha.5"
         type: string
 
 permissions:
@@ -70,7 +70,7 @@ jobs:
         env:
           INPUT_VER: ${{ inputs.installer_version }}
         run: |
-          VER="${INPUT_VER:-v0.1.0-alpha.4}"
+          VER="${INPUT_VER:-v0.1.0-alpha.5}"
           DMG_PATH="/tmp/scholium-macos-build/Scholium-${VER}-macos-arm64.dmg"
           mkdir -p /tmp/scholium-macos-build
           python macos/build.py \
@@ -88,7 +88,7 @@ jobs:
         env:
           INPUT_VER: ${{ inputs.installer_version }}
         run: |
-          VER="${INPUT_VER:-v0.1.0-alpha.4}"
+          VER="${INPUT_VER:-v0.1.0-alpha.5}"
           python macos/smoke_test.py --dmg "/tmp/scholium-macos-build/Scholium-${VER}-macos-arm64.dmg"
 
       - name: Upload macOS DMG artifact

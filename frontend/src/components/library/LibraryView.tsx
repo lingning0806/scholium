@@ -629,7 +629,7 @@ export function LibraryView() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-semibold text-[var(--text-primary)]">版本与更新</span>
                 <span className="font-index text-[var(--text-secondary)]">
-                  当前 v{updateInfo?.current_version ?? "0.1.0-alpha.4"}
+                  当前 v{updateInfo?.current_version ?? "0.1.0-alpha.5"}
                 </span>
               </div>
               {offlineTrial ? (
