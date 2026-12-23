@@ -749,6 +749,36 @@ export function ReflowPane({
     };
   }, [notePopover, termPopover, clearHoverTimers]);
 
+  // Alt+Left returns to body paragraph after jumping to a footnote/endnote page.
+  useEffect(() => {
+    if (!jumpReturn || paneState.currentPage === jumpReturn.fromPage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.key !== "ArrowLeft") return;
+      if (isImeEvent(e)) return;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      const origin = jumpReturn;
+      setJumpReturn(null);
+      jumpToPage(
+        origin.fromPage,
+        null,
+        slot,
+        origin.rawMarker ? { phrase: origin.rawMarker, search: true } : undefined
+      );
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [jumpReturn, paneState.currentPage, setJumpReturn, jumpToPage, slot]);
+
   // Dismiss reflow selection toolbar on resize, outside click, or non-IME Escape.
   useEffect(() => {
     if (!popover) return;
@@ -1736,13 +1766,16 @@ export function ReflowPane({
           data-return-origin-bar="true"
           role="group"
           aria-label="返回原正文"
-          className="flex shrink-0 items-center justify-center gap-3 border-b px-3 py-1.5 text-xs whitespace-nowrap"
+          className="flex shrink-0 items-center justify-center gap-2.5 border-b px-3 py-1.5 text-xs whitespace-nowrap"
           style={{
             borderColor: "var(--border-hairline)",
             backgroundColor: "var(--bg-elevated)",
             color: "var(--text-secondary)",
           }}
         >
+          <span className="hidden sm:inline" style={{ color: "var(--text-muted)" }}>
+            已从正文 p.{jumpReturn.fromPage} 跳至注释页
+          </span>
           <button
             type="button"
             onClick={() => {
@@ -1764,6 +1797,9 @@ export function ReflowPane({
               {jumpReturn.label ? ` · 注 ${jumpReturn.label}` : ""}
             </span>
           </button>
+          <span className="hidden sm:inline font-index text-[10px] opacity-70" style={{ color: "var(--text-muted)" }}>
+            Alt+←
+          </span>
           <button
             type="button"
             aria-label="关闭返回提示"

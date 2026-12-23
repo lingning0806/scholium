@@ -71,6 +71,14 @@ CLOUD_API_PRESETS: list[CloudApiPreset] = [
         requires_key=True,
     ),
     CloudApiPreset(
+        id="bailian",
+        label="阿里云百炼",
+        provider="openai_compat",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        default_model="qwen-plus",
+        requires_key=True,
+    ),
+    CloudApiPreset(
         id="openrouter",
         label="OpenRouter",
         provider="openai_compat",

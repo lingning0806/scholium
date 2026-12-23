@@ -315,6 +315,7 @@ export function QaSidebar() {
 
   // 星映式连接设置抽屉状态
   const [connOpen, setConnOpen] = useState(false);
+  const [advancedConnOpen, setAdvancedConnOpen] = useState(false);
   const [applyGuide,setApplyGuide] = useState(false);
   const requested = useReaderStore(s=>s.connectionRequested);
   const [mcpOpen, setMcpOpen] = useState(false);
@@ -330,9 +331,17 @@ export function QaSidebar() {
   const ime = useImeCompositionGuard();
   useEffect(()=>{
     if (offlineTrial || !requested || !aiConfig || streaming || activeRightTab!=="qa") return;
-    setDraft(aiConfig); setApplyGuide(false); setConnOpen(true); setTestResult(null); setSaveNotice(null);
+    const isCustom =
+      aiConfig.qa_provider === "openai_compat" &&
+      !cloudPresets.some((p) => p.provider === "openai_compat" && p.base_url === aiConfig.openai_base_url);
+    setDraft(aiConfig);
+    setAdvancedConnOpen(isCustom);
+    setApplyGuide(false);
+    setConnOpen(true);
+    setTestResult(null);
+    setSaveNotice(null);
     useReaderStore.setState({connectionRequested:false});
-  },[requested,aiConfig,streaming,activeRightTab]);
+  },[requested,aiConfig,cloudPresets,streaming,activeRightTab]);
   const messagesRef = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const [paused, setPaused] = useState(false);
@@ -417,11 +426,18 @@ export function QaSidebar() {
   if (!activeBookId) return null;
 
   const openDrawer = () => {
+    const nextOpen = !connOpen;
     setApplyGuide(false);
-    setDraft(connOpen ? null : aiConfig);
+    setDraft(nextOpen ? aiConfig : null);
+    if (nextOpen && aiConfig) {
+      const isCustom =
+        aiConfig.qa_provider === "openai_compat" &&
+        !cloudPresets.some((p) => p.provider === "openai_compat" && p.base_url === aiConfig.openai_base_url);
+      setAdvancedConnOpen(isCustom);
+    }
     setSaveNotice(null);
     setTestResult(null);
-    setConnOpen((v) => !v);
+    setConnOpen(nextOpen);
   };
 
   const handleSaveConfig = async () => {
@@ -671,6 +687,11 @@ export function QaSidebar() {
   const endpoint = draft?.qa_provider === "deepseek" ? draft.deepseek_base_url : draft?.openai_base_url;
   const preset = cloudPresets.find(p => p.provider === draft?.qa_provider &&
     (p.provider === "gemini" || p.base_url === endpoint));
+  const currentApiKey = draft
+    ? (draft.qa_provider === "deepseek" ? draft.deepseek_api_key : draft.openai_api_key)
+    : "";
+  const isMaskedApiKey = currentApiKey.includes("••••");
+  const isCustomCompat = draft?.qa_provider === "openai_compat" && !preset;
   const draftCliFamilies = draft ? harnessCatalog[draft.qa_provider] ?? [] : [];
 
   return (
@@ -863,6 +884,7 @@ export function QaSidebar() {
                           type="button"
                           onClick={() => {
                             setTestResult(null);
+                            setAdvancedConnOpen(false);
                             if (cp.provider === "gemini") {
                               setDraft({ ...draft, qa_provider: "gemini", qa_model: cp.default_model, qa_effort: "none" });
                             } else if (cp.provider === "deepseek") {
@@ -893,6 +915,32 @@ export function QaSidebar() {
                           {cp.label}
                         </button>
                       ))}
+                    <button
+                      aria-pressed={isCustomCompat}
+                      type="button"
+                      onClick={() => {
+                        setTestResult(null);
+                        const matchesBuiltin = cloudPresets.some(
+                          (cp) => cp.provider === "openai_compat" && cp.base_url === draft.openai_base_url
+                        );
+                        setDraft({
+                          ...draft,
+                          qa_provider: "openai_compat",
+                          openai_base_url: matchesBuiltin ? "" : draft.openai_base_url,
+                          openai_api_key: matchesBuiltin && draft.openai_api_key.includes("••••") ? "" : draft.openai_api_key,
+                          qa_model: matchesBuiltin ? "" : (draft.openai_model || draft.qa_model),
+                          openai_model: matchesBuiltin ? "" : (draft.openai_model || draft.qa_model),
+                        });
+                        setAdvancedConnOpen(true);
+                      }}
+                      className="border px-2 py-1 rounded-sm text-xs cursor-pointer aria-pressed:font-bold"
+                      style={{
+                        borderColor: isCustomCompat ? "var(--accent-gold)" : "var(--border-hairline)",
+                        backgroundColor: isCustomCompat ? "var(--accent-gold-soft)" : "var(--bg-surface)",
+                      }}
+                    >
+                      自定义兼容 API
+                    </button>
                   </div>
                   {draft.qa_provider === "gemini" ? (
                     <div className="space-y-1.5">
@@ -917,27 +965,46 @@ export function QaSidebar() {
                   ) : (
                     <>
                       <label className="block leading-relaxed">
-                        {preset?.label ?? "自定义服务"} 的 API Key
+                        <span className="flex items-center justify-between gap-2">
+                          <span>{preset?.label ?? "自定义服务"} 的 API Key</span>
+                          {isMaskedApiKey ? (
+                            <span className="text-[11px] font-medium shrink-0" style={{ color: "#2F6F4E" }}>
+                              已保存（脱敏显示，留空不改）
+                            </span>
+                          ) : null}
+                        </span>
                         <input type="password" autoComplete="off" placeholder="粘贴服务商提供的密钥，留空保留已有密钥"
-                          value={draft.qa_provider === "deepseek" ? draft.deepseek_api_key : draft.openai_api_key}
+                          value={currentApiKey}
                           onChange={e => setDraft({ ...draft, [draft.qa_provider === "deepseek" ? "deepseek_api_key" : "openai_api_key"]: e.target.value })}
                           className="block mt-1 w-full border border-[var(--border-hairline)] rounded-sm px-2 py-2 bg-[var(--bg-elevated)]"/>
                       </label>
                       <p className="leading-relaxed break-all text-[var(--text-secondary)]">
-                        密钥用于连接 {endpoint}。保存后写入本机书库，请勿同步含密钥的配置。
+                        {endpoint ? `密钥用于连接 ${endpoint}。` : "请先在下方填写兼容接口地址（Base URL）。"}
+                        保存后写入本机书库，请勿同步含密钥的配置。
                         测试会发出请求，提问时会发送问题和相关原文，可能计费。
                       </p>
-                      <details>
-                        <summary className="cursor-pointer break-all">高级设置 · {draft.qa_model}</summary>
+                      <details
+                        open={advancedConnOpen}
+                        onToggle={(e) => setAdvancedConnOpen(e.currentTarget.open)}
+                      >
+                        <summary className="cursor-pointer break-all">高级设置 · {draft.qa_model || "未填写模型"}</summary>
                         <label className="block mt-2">接口地址
-                          <input type="text" value={endpoint} placeholder="Base URL"
+                          <input type="text" value={endpoint} placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
                             onChange={e => setDraft(draft.qa_provider === "deepseek"
-                              ? { ...draft, deepseek_base_url: e.target.value, deepseek_api_key: "" }
-                              : { ...draft, openai_base_url: e.target.value, openai_api_key: "" })}
+                              ? {
+                                  ...draft,
+                                  deepseek_base_url: e.target.value,
+                                  deepseek_api_key: draft.deepseek_api_key.includes("••••") ? "" : draft.deepseek_api_key,
+                                }
+                              : {
+                                  ...draft,
+                                  openai_base_url: e.target.value,
+                                  openai_api_key: draft.openai_api_key.includes("••••") ? "" : draft.openai_api_key,
+                                })}
                             className="w-full border px-2 py-1 font-index"/>
                         </label>
-                        <label className="block mt-2">模型名称
-                          <input type="text" value={draft.qa_model} placeholder="Model"
+                        <label className="block mt-2">模型名称（英文 Model ID）
+                          <input type="text" value={draft.qa_model} placeholder="例如 qwen-plus / deepseek-v4.1-flash-1214"
                             onChange={e => setDraft({ ...draft, qa_model: e.target.value,
                               openai_model: draft.qa_provider === "openai_compat" ? e.target.value : draft.openai_model })}
                             className="w-full border px-2 py-1 font-index"/>

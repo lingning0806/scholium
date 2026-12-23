@@ -6,6 +6,7 @@ from typing import AsyncIterator
 import httpx
 
 from app.llm.base import LLMProvider, LLMUsage, StreamChunk
+from app.llm.protocol_filter import ProtocolTagStreamFilter
 
 
 class OpenAICompatProvider(LLMProvider):
@@ -59,6 +60,7 @@ class OpenAICompatProvider(LLMProvider):
         usage = LLMUsage()
         finish_reason: str | None = None
         received = False
+        protocol_filter = ProtocolTagStreamFilter()
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=False) as client:
                 async with client.stream(
@@ -72,8 +74,13 @@ class OpenAICompatProvider(LLMProvider):
                         raise RuntimeError(f"Gemini API HTTP {resp.status_code}，请检查密钥、模型权限或配额。")
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")
+                        hint = ""
+                        if resp.status_code == 404 and (
+                            "model_not_found" in body or "Model not exist" in body
+                        ):
+                            hint = "（提示：模型名称请填写服务商的英文 Model ID，如 qwen-plus / deepseek-v4.1-flash-1214，不要填带空格的页面展示名）"
                         raise RuntimeError(
-                            f"{self.provider_name} HTTP {resp.status_code}: {body[:400]}"
+                            f"{self.provider_name} HTTP {resp.status_code}: {body[:400]}{hint}"
                         )
                     async for line in resp.aiter_lines():
                         line = line.strip()
@@ -103,8 +110,10 @@ class OpenAICompatProvider(LLMProvider):
                             delta_obj = choices[0].get("delta") or {}
                             content = delta_obj.get("content") or ""
                             if content:
-                                received = True
-                                yield StreamChunk(delta=content, done=False)
+                                clean = protocol_filter.feed(content)
+                                if clean:
+                                    received = True
+                                    yield StreamChunk(delta=clean, done=False)
         except httpx.TimeoutException as exc:
             raise RuntimeError(
                 f"{self.provider_name}（{self.model}）请求超时（>{self.timeout_seconds}s），请稍后重试或切换更快的模型。"
@@ -113,6 +122,11 @@ class OpenAICompatProvider(LLMProvider):
             raise RuntimeError(
                 f"{self.provider_name}（{self.model}）网络连接中断，请检查网络与服务地址后重试。"
             ) from exc
+
+        tail = protocol_filter.flush()
+        if tail:
+            received = True
+            yield StreamChunk(delta=tail, done=False)
 
         usage.finish_reason = finish_reason
         if self.provider_name == "gemini" and not received:

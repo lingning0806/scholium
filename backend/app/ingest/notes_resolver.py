@@ -13,21 +13,49 @@ from app.schemas.bookpack import (
     TocNode,
 )
 
-# Inline body marker: 〔3〕, [3], or ①–⑳ (excludes Stegmüller/Bekker/year tags like 〔A189/B234〕 or [1994]).
+# Inline body marker: 〔3〕, 〔注3〕, 〔译注3〕, [3], [原注3], or ①–㊿ (excludes Stegmüller/Bekker/year tags like 〔A189/B234〕 or [1994]).
 _INLINE_NOTE_RE = re.compile(
-    r"(〔(\d{1,3})〕|\[(\d{1,3})\]|([\u2460-\u2473]))"
+    r"(〔((?:译注|原注|注)?\d{1,3})〕|\[((?:译注|原注|注)?\d{1,3})\]|([\u2460-\u2473\u3251-\u325f\u32b1-\u32bf]))"
 )
 
 # Definition line start inside page footnote blocks or chapter-endnote sections.
 _NOTE_DEF_RE = re.compile(
-    r"^\s*(?:〔(\d{1,3})〕|\[(\d{1,3})\]|([\u2460-\u2473])|(\d{1,3})(?:[.)、]|(?=\s+(?!年|月|日|世纪)\S)))\s*(.+)$",
+    r"^\s*(?:〔((?:译注|原注|注)?\d{1,3})〕|\[((?:译注|原注|注)?\d{1,3})\]|([\u2460-\u2473\u3251-\u325f\u32b1-\u32bf])|(\d{1,3})(?:[.)、]|(?=\s+(?!年|月|日|世纪)\S)))\s*(.+)$",
     re.DOTALL,
 )
 
 # Block-start numbered entry in an endnote section for back-linking to body markers.
 _ENDNOTE_HEAD_RE = re.compile(
-    r"^\s*(〔((?:译注|原注|注)\d{1,3}|\d{1,3})〕|\[((?:译注|原注|注)\d{1,3}|\d{1,3})\]|((?:译注|原注|注)\d{1,3})(?:[.)、]|(?=\s+\S))|([\u2460-\u2473])|(\d{1,3})(?:[.)、]|(?=\s+(?!年|月|日|世纪|卷|章|节|页|版|次|个|种)\S)))"
+    r"^\s*(〔((?:译注|原注|注)\d{1,3}|\d{1,3})〕|\[((?:译注|原注|注)\d{1,3}|\d{1,3})\]|((?:译注|原注|注)\d{1,3})(?:[.)、]|(?=\s+\S))|([\u2460-\u2473\u3251-\u325f\u32b1-\u32bf])|(\d{1,3})(?:[.)、]|(?=\s+(?!年|月|日|世纪|卷|章|节|页|版|次|个|种)\S)))"
 )
+
+_UNICODE_SUP_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+_UNICODE_SUP_NUM_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}")
+
+
+def _circled_to_int(ch: str) -> int | None:
+    if not ch or len(ch) != 1:
+        return None
+    cp = ord(ch)
+    if 0x2460 <= cp <= 0x2473:  # ①–⑳ (1–20)
+        return cp - 0x2460 + 1
+    if 0x3251 <= cp <= 0x325F:  # ㉑–㉟ (21–35)
+        return cp - 0x3251 + 21
+    if 0x32B1 <= cp <= 0x32BF:  # ㊱–㊿ (36–50)
+        return cp - 0x32B1 + 36
+    return None
+
+
+def _normalize_bracket_label(raw: str) -> str | None:
+    s = raw.strip()
+    if s.isdigit():
+        val = int(s)
+        return str(val) if 1 <= val <= 300 else None
+    m = re.fullmatch(r"(译注|原注|注)(\d{1,3})", s)
+    if m:
+        val = int(m.group(2))
+        return f"{m.group(1)}{val}" if 1 <= val <= 300 else None
+    return None
 
 _NOTES_SECTION_RE = re.compile(
     r"(?:注释|尾注|脚注|\bNotes?\b|\bEndnotes?\b|\bAnmerkungen\b)",
@@ -65,19 +93,32 @@ def _extract_inline_markers(blocks: list[ReflowBlock]) -> list[tuple[str, str]]:
         for match in _INLINE_NOTE_RE.finditer(blk.text):
             raw_marker = match.group(1)
             if match.group(2):
-                label = match.group(2)
+                label = _normalize_bracket_label(match.group(2))
             elif match.group(3):
-                label = match.group(3)
+                label = _normalize_bracket_label(match.group(3))
             else:
-                ch = match.group(4)
-                label = str(ord(ch) - 0x2460 + 1)
-            if int(label) <= 0 or int(label) > 300:
-                continue
-            if label in seen:
+                val = _circled_to_int(match.group(4))
+                label = str(val) if val is not None else None
+            if not label or label in seen:
                 continue
             seen.add(label)
             refs.append((label, raw_marker))
     return refs
+
+
+def _extract_unicode_sup_markers(blocks: list[ReflowBlock]) -> list[tuple[str, str, str, int, int]]:
+    """Extract Unicode superscript numeral candidates (e.g. `¹`, `²³`) with exact spans."""
+    out: list[tuple[str, str, str, int, int]] = []
+    for blk in blocks:
+        if blk.kind == "footnote":
+            continue
+        for m in _UNICODE_SUP_NUM_RE.finditer(blk.text):
+            raw = m.group(0)
+            ascii_num = raw.translate(_UNICODE_SUP_TRANS)
+            val = int(ascii_num)
+            if 1 <= val <= 300:
+                out.append((str(val), raw, blk.block_id, m.start(), m.end()))
+    return out
 
 
 def _extract_sup_markers(blocks: list[ReflowBlock]) -> list[tuple[str, str, str, int, int]]:
@@ -134,30 +175,47 @@ def _parse_note_entries(
         for ln_idx, line in enumerate(lines):
             m = _NOTE_DEF_RE.match(line)
             if m:
-                bracket_num = m.group(1) or m.group(2)
+                bracket_lbl = m.group(1) or m.group(2)
                 circled = m.group(3)
                 bare_num = m.group(4)
                 body = (m.group(5) or "").strip()
-                if bracket_num:
-                    lbl = str(int(bracket_num))
+                if bracket_lbl:
+                    lbl = _normalize_bracket_label(bracket_lbl)
+                    if not lbl:
+                        continue
                 elif circled:
-                    lbl = str(ord(circled) - 0x2460 + 1)
+                    val = _circled_to_int(circled)
+                    if val is None:
+                        continue
+                    lbl = str(val)
                 else:
                     lbl = str(int(bare_num))
-                num = int(lbl)
                 is_bare = bare_num is not None
-                plausible = 1 <= num <= 300 and (
-                    not is_bare
-                    or last_num is None
-                    or 0 < num - last_num <= 12
-                )
-                # Bare numbers mid-block can occur on line wraps; require start of block or sequential increment.
-                if plausible and (not is_bare or ln_idx == 0 or (last_num is not None and num == last_num + 1)):
+                if lbl.isdigit():
+                    num = int(lbl)
+                    plausible = 1 <= num <= 300 and (
+                        not is_bare
+                        or last_num is None
+                        or 0 < num - last_num <= 12
+                    )
+                    has_bare_punct = is_bare and bool(re.match(r"^\d{1,3}[.)、]", line))
+                    if plausible and (
+                        not is_bare
+                        or ln_idx == 0
+                        or (last_num is None and has_bare_punct)
+                        or (last_num is not None and num == last_num + 1)
+                    ):
+                        flush()
+                        current_label = lbl
+                        current_page = pg_num
+                        current_text = body
+                        last_num = num
+                        continue
+                else:
                     flush()
                     current_label = lbl
                     current_page = pg_num
                     current_text = body
-                    last_num = num
                     continue
             if allow_symbol_letter:
                 sm = _SYMBOL_LETTER_DEF_RE.match(line)
@@ -300,17 +358,18 @@ def _cached_body_backrefs(
         )
         if not joined:
             continue
-        # Rejoin markers split across PDF line/block boundaries (e.g. "〔\n15〕").
-        joined = re.sub(r"([〔\[])\s*(\d{1,3})\s*([〕\]])", r"\1\2\3", joined)
+        # Rejoin markers split across PDF line/block boundaries (e.g. "〔\n15〕" or "〔注\n2〕").
+        joined = re.sub(r"([〔\[])\s*((?:译注|原注|注)?\d{1,3})\s*([〕\]])", r"\1\2\3", joined)
         for match in _INLINE_NOTE_RE.finditer(joined):
             raw_marker = match.group(1)
             if match.group(2):
-                label = str(int(match.group(2)))
+                label = _normalize_bracket_label(match.group(2))
             elif match.group(3):
-                label = str(int(match.group(3)))
+                label = _normalize_bracket_label(match.group(3))
             else:
-                label = str(ord(match.group(4)) - 0x2460 + 1)
-            if int(label) <= 0 or int(label) > 300 or label in refs:
+                val = _circled_to_int(match.group(4))
+                label = str(val) if val is not None else None
+            if not label or label in refs:
                 continue
             snippet = _compact_snippet(joined, match.start(), match.end())
             refs[label] = (pno, raw_marker, snippet)
@@ -345,7 +404,10 @@ def _build_endnote_backrefs(
         elif m.group(4):
             label = m.group(4)
         elif m.group(5):
-            label = str(ord(m.group(5)) - 0x2460 + 1)
+            val = _circled_to_int(m.group(5))
+            if val is None:
+                continue
+            label = str(val)
         else:
             label = str(int(m.group(6)))
         hit = backref_map.get(label)
@@ -453,7 +515,7 @@ def resolve_page_notes(
                 return backrefs
 
     markers = _extract_inline_markers(reflow_blocks)
-    sup_candidates = _extract_sup_markers(reflow_blocks)
+    sup_candidates = _extract_sup_markers(reflow_blocks) + _extract_unicode_sup_markers(reflow_blocks)
     if not markers and not sup_candidates:
         return []
 

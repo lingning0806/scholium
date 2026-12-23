@@ -21,6 +21,7 @@ from app.pipelines.ocr_book import RULES, description, mark_refs, materialize_oc
 from app.pipelines.ocr_reading import ocr_citations, ocr_stream, selection_matches, transcript
 from app.pipelines.page_ocr import read_cached, source
 from app.pipelines.page_repair import RepairConflict, check_source
+from app.llm.protocol_filter import strip_protocol_tags
 from app.llm.router import resolve_provider
 from app.pipelines.context_assembler import (
     AssembledContext,
@@ -825,7 +826,14 @@ async def stream_qa(
             )
             return
 
-        body = "".join(chunks).strip() or prefix.strip() or "待核实，当前没有收到可用的回答。"
+        raw_body = "".join(chunks).strip() or prefix.strip()
+        cleaned_body = strip_protocol_tags(raw_body).strip() if raw_body else ""
+        if cleaned_body:
+            body = cleaned_body
+        elif raw_body:
+            body = "待核实，模型末轮仅返回了内部工具调用标记，未生成有效回答，请重试或切换模型。"
+        else:
+            body = "待核实，当前没有收到可用的回答。"
         raw_answer = f"{label}\n\n{body}"
         allowed_scope = (
             None
