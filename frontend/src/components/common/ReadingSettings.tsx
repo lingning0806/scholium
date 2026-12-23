@@ -16,6 +16,8 @@ const widths = {
 type WidthMode = keyof typeof widths;
 const marginOptions = { show: "常显", hover: "悬停", hide: "隐藏" } as const;
 type MarginMode = keyof typeof marginOptions;
+const scholiaOptions = { expanded: "默认展开", collapsed: "安静折叠" } as const;
+type ScholiaDisplayMode = keyof typeof scholiaOptions;
 type TextStyle = {
   size: number;
   font: keyof typeof fonts;
@@ -25,9 +27,10 @@ type TextStyle = {
   marginMarkers?: MarginMode;
   termHints?: boolean;
   fullPageBreaks?: boolean;
+  scholiaDisplay?: ScholiaDisplayMode;
 };
 const defaults: Record<"reflow" | "guide" | "qa", TextStyle> = {
-  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard", marginMarkers: "show", termHints: false, fullPageBreaks: false },
+  reflow: { size: 18, font: "serif", leading: 1.9, gap: 14, width: "standard", marginMarkers: "show", termHints: false, fullPageBreaks: false, scholiaDisplay: "expanded" },
   guide: { size: 16, font: "sans", leading: 1.85, gap: 12 },
   qa: { size: 14, font: "sans", leading: 1.72, gap: 7 },
 };
@@ -71,6 +74,9 @@ function readStyles() {
         if (typeof value.fullPageBreaks === "boolean") {
           result.reflow.fullPageBreaks = value.fullPageBreaks;
         }
+        if (typeof value.scholiaDisplay === "string" && Object.hasOwn(scholiaOptions, value.scholiaDisplay)) {
+          result.reflow.scholiaDisplay = value.scholiaDisplay as ScholiaDisplayMode;
+        }
       }
       for (const field of ["size", "leading", "gap"] as const) {
         const n = value[field];
@@ -86,6 +92,21 @@ function readStyles() {
 let styles = readStyles();
 const termHintListeners = new Set<(enabled: boolean) => void>();
 const fullPageBreakListeners = new Set<(enabled: boolean) => void>();
+const scholiaDisplayListeners = new Set<(mode: ScholiaDisplayMode) => void>();
+
+export function useReflowScholiaDisplay(): ScholiaDisplayMode {
+  const [mode, setMode] = useState<ScholiaDisplayMode>(
+    () => styles.reflow.scholiaDisplay ?? "expanded"
+  );
+  useEffect(() => {
+    setMode(styles.reflow.scholiaDisplay ?? "expanded");
+    scholiaDisplayListeners.add(setMode);
+    return () => {
+      scholiaDisplayListeners.delete(setMode);
+    };
+  }, []);
+  return mode;
+}
 
 export function useReflowTermHints(): boolean {
   const [enabled, setEnabled] = useState<boolean>(() => Boolean(styles.reflow.termHints));
@@ -179,6 +200,8 @@ export function ReadingSettings({
       for (const listener of termHintListeners) listener(nextHint);
       const nextFullBreaks = Boolean(styles.reflow.fullPageBreaks);
       for (const listener of fullPageBreakListeners) listener(nextFullBreaks);
+      const nextScholia = styles.reflow.scholiaDisplay ?? "expanded";
+      for (const listener of scholiaDisplayListeners) listener(nextScholia);
     }
     setTemporary(!savePreference(key, JSON.stringify(styles)));
   }
@@ -271,6 +294,23 @@ export function ReadingSettings({
               onClick={() => update({ fullPageBreaks: true })}>
               完整页眉
             </button>
+          </div>
+        </div>
+      )}
+      {section === "reflow" && (
+        <div className="flex items-center gap-3">
+          <span>夹批</span>
+          <div className="type-options flex-1" role="group" aria-label="段下夹批显示">
+            {(Object.keys(scholiaOptions) as ScholiaDisplayMode[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={(active.scholiaDisplay ?? "expanded") === mode}
+                onClick={() => update({ scholiaDisplay: mode })}
+              >
+                {scholiaOptions[mode]}
+              </button>
+            ))}
           </div>
         </div>
       )}

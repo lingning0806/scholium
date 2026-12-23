@@ -55,11 +55,17 @@ class CreateHighlightRequest(BaseModel):
     ocr_revision: str | None = None
     doc_slot: str = "primary"
     edition_id: str | None = None
+    block_id: str | None = None
+    segment_id: str | None = None
     page_num: int
     text: str
     rects: list[list[float]] = []
     note: str = ""
     color: str = "gold"
+
+
+def _highlight_edition_id(h: HighlightItem) -> str:
+    return h.edition_id or ("companion" if h.doc_slot == "companion" else "primary")
 
 
 def _build_harness_prompts(
@@ -559,6 +565,19 @@ async def stream_qa(
         )
     )
 
+    all_highlights = store.get_highlights(book_id)
+    edition_highlights = [
+        h for h in all_highlights if _highlight_edition_id(h) == active_ed
+    ]
+    if sources:
+        edition_highlights = [
+            h
+            for h in edition_highlights
+            if h.ocr_revision is None
+            or h.ocr_revision == scope
+            or (h.page_num in sources and h.ocr_revision == sources[h.page_num].revision)
+        ]
+
     assembled = assemble_qa_context(
         book_title=manifest.title,
         pages_doc=pages_doc,
@@ -574,6 +593,7 @@ async def stream_qa(
         ocr_revision=scope, book_ocr=req.include_ocr,
         active_edition_id=active_ed,
         parallel_excerpt=parallel_excerpt,
+        highlights=edition_highlights,
     )
     label_source = "【OCR 转写】"
     if sources:
@@ -947,6 +967,8 @@ def add_highlight(
         highlight_id=f"hl-{uuid.uuid4().hex[:10]}",
         doc_slot=doc_slot,  # type: ignore[arg-type]
         edition_id=resolved_edition_id,
+        block_id=(req.block_id or "").strip() or None,
+        segment_id=(req.segment_id or "").strip() or None,
         page_num=req.page_num,
         text=req.text.strip(),
         rects=req.rects,

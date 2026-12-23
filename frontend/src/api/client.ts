@@ -685,6 +685,8 @@ export const api = {
     payload: {
       doc_slot?: "primary" | "companion";
       edition_id?: string | null;
+      block_id?: string | null;
+      segment_id?: string | null;
       page_num: number;
       text: string;
       rects: number[][];

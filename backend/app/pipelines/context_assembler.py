@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from rank_bm25 import BM25Okapi
 
 from app.ingest.chunker import estimate_tokens
-from app.schemas.bookpack import PageData, PagesDocument, StructureMap
+from app.schemas.bookpack import HighlightItem, PageData, PagesDocument, StructureMap
 from app.schemas.prelude import ChapterBrief, GlossaryEntry
 from app.schemas.qa import ContextManifest, QaMessage, ReadingChoice, SelectionContext
 from app.pipelines.reading_modes import choose_mode, prompt_text, qa_instruction, source_rules, turn_focus
@@ -85,6 +85,7 @@ def assemble_qa_context(
     book_ocr: bool = False,
     active_edition_id: str = "primary",
     parallel_excerpt: ParallelContextExcerpt | None = None,
+    highlights: list[HighlightItem] | None = None,
 ) -> AssembledContext:
     """按 L0–L5 硬预算拼装全书语境，绝不灌入万字导读全文。"""
     # Never replay OCR selections into native turns, other pages or new scans.
@@ -106,7 +107,25 @@ def assemble_qa_context(
 
     selected_text = selection.selected_text.strip() if selection else ""
     focus_body = _extract_focus_excerpt(pages_by_num, safe_page_num, selected_text)
+    notes_text, written_notes_cnt, hl_only_cnt = _select_personal_notes(
+        highlights, safe_page_num, selection, max_tokens=450
+    )
+    notes_layer_label = (
+        (
+            f"L0.2 个人笔记（文字 {written_notes_cnt} · 高亮 {hl_only_cnt}）"
+            if hl_only_cnt > 0
+            else f"L0.2 个人笔记 {written_notes_cnt} 条"
+        )
+        if notes_text
+        else ""
+    )
     if ocr_revision and not book_ocr:
+        personal_note_rule = (
+            "\n读者本人的批注/夹批属于个人阅读记录，不是作者原文证据；"
+            "引用或回应读者的想法、疑问或假说时必须标注[个人笔记]，严禁将[个人笔记]当作[原书页码实证]。"
+            if notes_text
+            else ""
+        )
         system_prompt = prompt_text(
             f"你是《{book_title}》的中文学术伴读助手。\n"
             + qa_instruction(mode, previous).replace("【原文】", "【OCR 转写】")
@@ -114,16 +133,24 @@ def assemble_qa_context(
             "字词、断行和标点可能误识，尤其否定、数字、专名和术语须提示对照原图。"
             "引文用【OCR 转写】「连续短语」[[p:N]]，N 用本页物理页码。仅转述时只标页码。"
             "不得标注原书实证或声称已核对原件。缺证据时说待核实并指出需回看的地方。"
+            + personal_note_rule
         )
         user_turn = (
             f"[PAGE {safe_page_num}] 本页 OCR 转写节选（未经校订）：\n"
             f"{_truncate_to_tokens(focus_body, 950)}\n\n"
+            + (
+                f"=== 读者个人笔记（仅代表读者思考，非原文证据，引用须标 [个人笔记]）===\n{notes_text}\n\n"
+                if notes_text
+                else ""
+            )
             + (f"划选转写：{_truncate_to_tokens(selected_text, 500)}\n" if selected_text else "")
             + f"{turn_focus(mode)}\n用户问题：{question.strip()}"
         )
         history_msgs = _recent_messages(history)
         messages = [*history_msgs, {"role": "user", "content": prompt_text(user_turn)}]
         layers = [f"L0 本页 OCR 转写（p.{safe_page_num}，待对照原图）"]
+        if notes_layer_label:
+            layers.append(notes_layer_label)
         if history_msgs:
             layers.append(f"L5 本页同版对话 {len(history_msgs)} 条")
         manifest = ContextManifest(
@@ -165,6 +192,8 @@ def assemble_qa_context(
 
     l0_text = _truncate_to_tokens("\n\n".join(l0_parts), 950)
     layers_summary.append(f"L0 焦点原文（p.{safe_page_num} 及邻页衔接）")
+    if notes_layer_label:
+        layers_summary.append(notes_layer_label)
 
     # === L1 全书压缩骨架（≤ 550 tokens） ===
     chap_lines = [
@@ -350,6 +379,7 @@ def assemble_qa_context(
     evidence = source_rules(
         terms=bool(l3_text or "术语主库：" in l35_text),
         library="权威词典（" in l35_text or "批判版原典（" in l35_text,
+        personal_notes=bool(notes_text),
     )
     system_prompt = (
         f"你是《{book_title}》的中文学术伴读助手。\n"
@@ -366,6 +396,11 @@ def assemble_qa_context(
     user_turn = (
         f"=== L0 焦点阅读语境 ===\n{l0_text}\n\n"
         + (f"=== L0.5 并行版本对照原文（{parallel_excerpt.label} · {parallel_excerpt.short_label}）===\n{l05_text}\n\n" if l05_text and parallel_excerpt is not None else "")
+        + (
+            f"=== 读者个人笔记（仅代表读者思考，非原文证据，引用须标 [个人笔记]）===\n{notes_text}\n\n"
+            if notes_text
+            else ""
+        )
         + (f"划选原文：{_truncate_to_tokens(selected_text, 500)}\n" if selected_text else "")
         + f"{turn_focus(mode)}\n用户问题：{question.strip()}"
     )
@@ -403,6 +438,146 @@ def assemble_qa_context(
         allowed_pages=allowed_pages,
         allowed_edition_pages=allowed_edition_pages,
     )
+
+
+def _bboxes_intersect(a: list[float], b: list[float]) -> bool:
+    if len(a) != 4 or len(b) != 4:
+        return False
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _overlaps_selection(h: HighlightItem, selection: SelectionContext | None) -> bool:
+    if selection is None:
+        return False
+    if h.segment_id and selection.segment_id and h.segment_id == selection.segment_id:
+        return True
+    if h.page_num != selection.page_num:
+        return False
+    if h.block_id and selection.block_id and h.block_id == selection.block_id:
+        return True
+
+    h_compact = re.sub(r"\s+", "", h.text or "").lower()
+    s_compact = re.sub(r"\s+", "", selection.selected_text or "").lower()
+    if len(h_compact) >= 2 and len(s_compact) >= 2:
+        if h_compact in s_compact or s_compact in h_compact:
+            return True
+        h_toks = set(tokenize_multilingual(h.text or ""))
+        s_toks = set(tokenize_multilingual(selection.selected_text or ""))
+        if h_toks and s_toks:
+            denom = min(len(h_toks), len(s_toks))
+            if denom > 0 and len(h_toks & s_toks) / denom >= 0.35:
+                return True
+
+    if h.rects and selection.rects:
+        for hr in h.rects:
+            for sr in selection.rects:
+                if _bboxes_intersect(hr, sr):
+                    return True
+    return False
+
+
+def _format_personal_note_line(h: HighlightItem) -> tuple[str, bool]:
+    note_body = (h.note or "").strip()
+    quote = re.sub(r"\s+", " ", (h.text or "").strip())[:120]
+    study = h.study
+    if note_body:
+        parts = [f"个人笔记 · p.{h.page_num}"]
+        if study and study.kind:
+            parts.append(study.kind)
+        if study and study.locator:
+            parts.append(study.locator.strip())
+        header = " · ".join(parts)
+        prefix = f"针对「{quote}」：" if quote else ""
+        return prompt_text(f"- [{header}] {prefix}{note_body}"), True
+
+    if study and (study.translation or "").strip():
+        trans = re.sub(r"\s+", " ", study.translation.strip())[:180]
+        prefix = f"针对「{quote}」：" if quote else ""
+        return prompt_text(f"- [个人笔记 · p.{h.page_num} · 译文] {prefix}{trans}"), True
+
+    hl_quote = re.sub(r"\s+", " ", (h.text or "").strip())[:140]
+    return prompt_text(f"- [个人高亮 · p.{h.page_num}] 「{hl_quote}」（仅高亮，无文字批注）"), False
+
+
+def _select_personal_notes(
+    highlights: list[HighlightItem] | None,
+    safe_page_num: int,
+    selection: SelectionContext | None,
+    max_tokens: int = 450,
+) -> tuple[str, int, int]:
+    """按严格优先级筛选并格式化读者个人笔记：文字笔记恒优先于纯高亮，重叠选区优先。"""
+    if not highlights:
+        return "", 0, 0
+
+    tiered: list[tuple[int, str, HighlightItem, bool]] = []
+    for h in highlights:
+        has_written = bool((h.note or "").strip())
+        has_translation = bool(h.study and (h.study.translation or "").strip())
+        if not has_written and not has_translation and not (h.text or "").strip():
+            continue
+        overlaps = _overlaps_selection(h, selection)
+        same_page = h.page_num == safe_page_num
+        adj_page = h.page_num in (safe_page_num - 1, safe_page_num + 1)
+
+        if has_written and overlaps:
+            tier = 4
+        elif has_written and same_page:
+            tier = 3
+        elif (not has_written) and overlaps:
+            tier = 2
+        elif has_written and adj_page:
+            tier = 1
+        elif (not has_written) and same_page:
+            tier = 0
+        else:
+            continue
+
+        is_written_like = has_written or has_translation
+        tiered.append((tier, h.created_at or "", h, is_written_like))
+
+    if not tiered:
+        return "", 0, 0
+
+    tiered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    # First reserve budget for tiers 4..1, then fill tier 0 (same-page plain highlights, max 2)
+    # so plain highlights can never crowd out written notes.
+    kept_lines: list[str] = []
+    written_count = 0
+    hl_only_count = 0
+    tier0_count = 0
+    used_tokens = 0
+
+    for tier, _, h, is_written_like in tiered:
+        if tier == 0 and tier0_count >= 2:
+            continue
+        line, counts_as_written = _format_personal_note_line(h)
+        tok = estimate_tokens(line)
+        if used_tokens + tok > max_tokens:
+            if not kept_lines:
+                kept_lines.append(_truncate_to_tokens(line, max_tokens))
+                if counts_as_written:
+                    written_count += 1
+                else:
+                    hl_only_count += 1
+                used_tokens = max_tokens
+            elif tier > 0 and is_written_like:
+                remaining = max_tokens - used_tokens
+                if remaining >= 24:
+                    kept_lines.append(_truncate_to_tokens(line, remaining))
+                    written_count += 1
+                    used_tokens = max_tokens
+            continue
+        kept_lines.append(line)
+        used_tokens += tok
+        if counts_as_written:
+            written_count += 1
+        else:
+            hl_only_count += 1
+        if tier == 0:
+            tier0_count += 1
+
+    return "\n".join(kept_lines), written_count, hl_only_count
 
 
 def _recent_messages(history: list[QaMessage]) -> list[dict[str, str]]:

@@ -17,7 +17,7 @@ const StreamingContext = createContext<boolean>(false);
 const REMARK_PLUGINS = [remarkGfm];
 
 const TOKEN_RE =
-  /(\[\[ed:[^\]:]+:\d+\]\]|\[\[p:\d+\]\]|\[原书页码实证\]|\[原书实证(?:\s*p\.\d+)?\]|\[本地库原典实查\]|\[术语库命中\]|\[外部背景\/模型解释\])/g;
+  /(\[\[ed:[^\]:]+:\d+\]\]|\[\[p:\d+\]\]|\[原书页码实证\]|\[原书实证(?:\s*p\.\d+)?\]|\[本地库原典实查\]|\[术语库命中\]|\[个人笔记\]|\[外部背景\/模型解释\])/g;
 
 function parseInlineTokens(
   text: string,
@@ -84,6 +84,13 @@ function parseInlineTokens(
       return (
         <span key={`ev-${idx}`} className="mx-0.5 inline-block">
           <EvidenceBadge tier="term_bank" />
+        </span>
+      );
+    }
+    if (part === "[个人笔记]") {
+      return (
+        <span key={`ev-${idx}`} className="mx-0.5 inline-block">
+          <EvidenceBadge tier="personal_note" />
         </span>
       );
     }

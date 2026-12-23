@@ -75,7 +75,7 @@ GUIDE_COMMON = (
 )
 
 
-def source_rules(*, terms: bool, library: bool) -> str:
+def source_rules(*, terms: bool, library: bool, personal_notes: bool = False) -> str:
     rules = [
         "来源标记紧随相关判断，勿另起一段列标签，不必凑齐。"
         "原文依据用[原书页码实证]，你的阐释用[外部背景/模型解释]。"
@@ -84,6 +84,11 @@ def source_rules(*, terms: bool, library: bool) -> str:
         rules.append("仅实际引用给出的术语条目时用[术语库命中]。")
     if library:
         rules.append("仅实际引用给出的本地工具书或批判版摘录时用[本地库原典实查]。")
+    if personal_notes:
+        rules.append(
+            "读者本人的批注/夹批属于个人阅读记录，不是作者原文证据；"
+            "引用或回应读者的想法、疑问或假说时必须标注[个人笔记]，严禁将[个人笔记]当作[原书页码实证]。"
+        )
     if not (library or terms):
         rules.append("本轮无术语或馆藏命中，严禁宣称查过。")
     rules.append(

@@ -20,6 +20,7 @@ import { citationRects } from "./citationRects";
 import { api } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
 import { highlightEditionId, type DocSlot, type HighlightItem, type SelectionContext } from "../../types/bookpack";
+import { isImeEvent } from "../../utils/ime";
 
 GlobalWorkerOptions.workerSrc = pdfWorker;
 
@@ -680,14 +681,19 @@ export function PdfPane({
     const outside = (e: PointerEvent) => {
       if (!(e.target instanceof Element && e.target.closest("[data-selection-tools]"))) close();
     };
-    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || isImeEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    };
     window.addEventListener("resize", close);
     document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", escape);
+    document.addEventListener("keydown", escape, true);
     return () => {
       window.removeEventListener("resize", close);
       document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("keydown", escape);
+      document.removeEventListener("keydown", escape, true);
     };
   }, [popover]);
   const [activePulse, setActivePulse] = useState<{

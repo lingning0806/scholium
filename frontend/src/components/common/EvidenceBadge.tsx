@@ -30,6 +30,11 @@ const TIER_META: Record<
     colorVar: "var(--accent-slate)",
     softVar: "var(--accent-slate-soft)",
   },
+  personal_note: {
+    label: "个人笔记",
+    colorVar: "var(--accent-note)",
+    softVar: "var(--accent-note-soft)",
+  },
   model_inference: {
     label: "外部背景/模型解释",
     colorVar: "var(--text-secondary)",

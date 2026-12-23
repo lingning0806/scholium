@@ -38,7 +38,9 @@ import { PageSources } from "../common/EvidenceBadge";
 import { ScholarlyMarkdown } from "../common/ScholarlyMarkdown";
 
 import { usePageOcr } from "./usePageOcr";
-import { PageNotes } from "./PageNotes";
+import { flushPageNoteDraft, PageNotes } from "./PageNotes";
+import { useImeCompositionGuard } from "../../utils/ime";
+import { flushAllPendingNotes } from "../../utils/noteFlushRegistry";
 import { endpoint as modelEndpoint, modelUse, serviceAdvice } from "./modelAdvice";
 import { ModelAdvice, ModelAssignments, modelLabel, modelOptions, readingNames, resolveEffectiveQaModel } from "./ReadingModels";
 import { HarnessModelPicker } from "./HarnessModelPicker";
@@ -325,6 +327,7 @@ export function QaSidebar() {
 
   const abortRef = useRef<AbortController | null>(null);
   const connectionDialog = useRef<HTMLDialogElement>(null);
+  const ime = useImeCompositionGuard();
   useEffect(()=>{
     if (offlineTrial || !requested || !aiConfig || streaming || activeRightTab!=="qa") return;
     setDraft(aiConfig); setApplyGuide(false); setConnOpen(true); setTestResult(null); setSaveNotice(null);
@@ -564,6 +567,22 @@ export function QaSidebar() {
     const currentPage = activeSelection?.page_num ?? panes.primary.currentPage;
 
     try {
+      const flushRes = await flushAllPendingNotes(async () => {
+        const flushedCurrent = await flushPageNoteDraft(activeBookId, currentPage, activeEditionId);
+        if (panes.primary.currentPage !== currentPage) {
+          const flushedView = await flushPageNoteDraft(
+            activeBookId,
+            panes.primary.currentPage,
+            activeEditionId
+          );
+          return flushedCurrent || flushedView;
+        }
+        return flushedCurrent;
+      });
+      if (flushRes.failed > 0) {
+        setErrorMsg(`部分未保存批注未能自动保存：${flushRes.errors[0] || "请稍后重试"}`);
+      }
+
       await streamQaRequest(
         activeBookId,
         {
@@ -1496,8 +1515,10 @@ export function QaSidebar() {
                 disabled={needOcr}
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
+                onCompositionStart={ime.onCompositionStart}
+                onCompositionEnd={ime.onCompositionEnd}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (e.key === "Enter" && !e.shiftKey && !ime.isComposingOrRecent(e)) {
                     e.preventDefault();
                     void handleSend();
                   }

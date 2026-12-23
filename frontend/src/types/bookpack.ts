@@ -4,6 +4,7 @@ export type EvidenceTier =
   | "reviewed"
   | "local_library"
   | "term_bank"
+  | "personal_note"
   | "model_inference";
 
 export type DocSlot = "primary" | "companion";
@@ -429,6 +430,8 @@ export interface HighlightItem {
   highlight_id: string;
   doc_slot: string;
   edition_id?: string | null;
+  block_id?: string | null;
+  segment_id?: string | null;
   page_num: number;
   text: string;
   rects: number[][];
@@ -445,6 +448,7 @@ export interface SelectionContext {
   ocr_revision?: string | null;
   doc_slot: DocSlot;
   edition_id?: string | null;
+  block_id?: string | null;
   segment_id?: string | null;
   page_num: number;
   selected_text: string;

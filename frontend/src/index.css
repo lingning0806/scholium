@@ -494,21 +494,25 @@ button:focus-visible, summary:focus-visible {
   font-family: var(--font-serif);
   font-weight: 600;
   color: var(--text-primary);
-  line-height: 1.45;
-  margin-top: calc(var(--reflow-gap, 14px) * 1.6);
-  margin-bottom: calc(var(--reflow-gap, 14px) * 0.8);
+  line-height: 1.42;
+  break-after: avoid;
+  page-break-after: avoid;
+  margin-top: calc(var(--reflow-gap, 14px) * 1.65);
+  margin-bottom: calc(var(--reflow-gap, 14px) * 0.78);
 }
 
 .reflow-prose h2 {
-  font-size: 1.28em;
+  font-size: 1.3em;
+  letter-spacing: 0.01em;
 }
 
 .reflow-prose h3 {
-  font-size: 1.12em;
+  font-size: 1.14em;
 }
 
 .reflow-prose h4 {
   font-size: 1.02em;
+  color: var(--text-secondary);
 }
 
 .reflow-prose em {
@@ -596,17 +600,24 @@ button:focus-visible, summary:focus-visible {
 }
 
 .reflow-footnotes {
-  margin-top: calc(var(--reflow-gap, 14px) * 1.3);
-  padding-top: 0.75em;
+  margin-top: calc(var(--reflow-gap, 14px) * 1.4);
+  padding-top: 0.85em;
+  padding-left: 0.85em;
   border-top: 1px solid var(--border-hairline);
+  border-left: 2px solid var(--border-subtle);
   font-size: 0.82em;
-  line-height: 1.65;
+  line-height: 1.68;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .reflow-footnotes p {
-  margin: 0 0 0.45em 0;
+  margin: 0 0 0.62em 0;
   text-indent: 0;
+}
+
+.reflow-footnotes p:last-child {
+  margin-bottom: 0;
 }
 
 .reflow-prose mark[data-reflow-citation] {
@@ -741,16 +752,24 @@ button:focus-visible, summary:focus-visible {
   background: var(--selection-bg);
 }
 
-/* Multi-edition per-paragraph parallel controls */
-.reflow-segment-wrap {
+/* Multi-edition per-paragraph parallel & scholia gutter controls */
+.reflow-segment-wrap,
+.reflow-block-wrap {
   position: relative;
 }
 
-.reflow-parallel-pill {
+.reflow-block-gutter {
   position: absolute;
-  top: -16px;
+  top: -18px;
   right: 0;
-  z-index: 2;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.reflow-parallel-pill,
+.reflow-scholia-pill {
   padding: 1px 6px;
   border: 1px solid var(--border-hairline);
   border-radius: 999px;
@@ -760,24 +779,33 @@ button:focus-visible, summary:focus-visible {
   font-size: 10px;
   line-height: 1.5;
   cursor: pointer;
+  white-space: nowrap;
   opacity: 0;
   transition: opacity 150ms ease, color 150ms ease, border-color 150ms ease, background-color 150ms ease;
 }
 
 @container reflow-sheet (min-width: 580px) {
-  .reflow-parallel-pill {
+  .reflow-block-gutter {
     right: calc(100% + 10px);
     left: auto;
-    top: 4px;
-    max-width: 38px;
+    top: 3px;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+  }
+
+  .reflow-parallel-pill,
+  .reflow-scholia-pill {
+    max-width: 56px;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
   }
 }
 
-.reflow-segment-wrap:is(:hover, :focus-within) > .reflow-parallel-pill,
-.reflow-parallel-pill:is(:hover, :focus-visible, [aria-pressed="true"]) {
+.reflow-block-wrap:is(:hover, :focus-within) .reflow-parallel-pill,
+.reflow-block-wrap:is(:hover, :focus-within) .reflow-scholia-pill,
+.reflow-parallel-pill:is(:hover, :focus-visible, [aria-pressed="true"]),
+.reflow-scholia-pill:is(:hover, :focus-visible, [data-has-notes="true"], [aria-pressed="true"]) {
   opacity: 0.96;
 }
 
@@ -787,10 +815,77 @@ button:focus-visible, summary:focus-visible {
   color: var(--accent-gold);
 }
 
+.reflow-scholia-pill[data-has-notes="true"] {
+  border-color: var(--accent-note);
+  background: var(--accent-note-soft);
+  color: var(--accent-note);
+  opacity: 0.85;
+}
+
+.reflow-scholia-pill[aria-pressed="true"] {
+  border-color: var(--accent-note);
+  background: var(--accent-note-soft);
+  color: var(--accent-note);
+  font-weight: 600;
+}
+
 @media (hover: none) {
-  .reflow-parallel-pill {
-    opacity: 0.65;
+  .reflow-parallel-pill,
+  .reflow-scholia-pill {
+    opacity: 0.72;
   }
+}
+
+.reflow-scholia-tray {
+  margin-top: calc(var(--reflow-gap, 14px) * -0.15);
+  margin-bottom: var(--reflow-gap, 14px);
+  padding: 10px 14px;
+  border-left: 3px solid var(--accent-note);
+  border-top: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 3px 8px 8px 3px;
+  background: var(--bg-surface);
+  font-family: var(--font-sans);
+  font-size: 0.84em;
+  line-height: 1.62;
+  color: var(--text-primary);
+}
+
+.reflow-scholia-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding-bottom: 5px;
+  border-bottom: 1px dashed var(--border-subtle);
+}
+
+.reflow-scholia-item {
+  padding: 6px 10px;
+  border-left: 2px solid var(--accent-gold);
+  border-radius: 2px 4px 4px 2px;
+  background: var(--bg-elevated);
+}
+
+[data-theme="dark"] .reflow-scholia-item {
+  border-top: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+[data-theme="dark"] .reflow-scholia-action {
+  color: #bdd0e6;
+}
+
+[data-theme="dark"] .reflow-scholia-action:hover {
+  color: var(--text-primary);
+}
+
+[data-theme="dark"] .reflow-scholia-action-danger:hover {
+  color: var(--accent-vermilion);
 }
 
 .reflow-parallel-card {

@@ -4,12 +4,16 @@ import { create } from "zustand";
 import { api, offlineTrial } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
 import { highlightEditionId, type HighlightItem, type OcrEngine, type OcrEngines } from "../../types/bookpack";
+import { useImeCompositionGuard } from "../../utils/ime";
+import { registerNoteFlusher } from "../../utils/noteFlushRegistry";
 import { OcrVersions, onRevision } from "./OcrVersions";
 import { OcrProgress } from "./OcrProgress";
 import { usePageOcr } from "./usePageOcr";
 
 // Unsubmitted notes live only in this tab, outside the switching sidebar.
 const useDrafts = create<{ byBook: Record<string, Record<number, string>> }>(() => ({ byBook: {} }));
+const _inFlightPageFlushes = new Map<string, Promise<boolean>>();
+
 export function discardNoteDrafts(book: string) {
   useDrafts.setState(({byBook}) => {
     const next = { ...byBook };
@@ -18,6 +22,46 @@ export function discardNoteDrafts(book: string) {
     }
     return { byBook: next };
   });
+}
+
+/** Flush an unsubmitted sidebar page-note draft even when PageNotes is unmounted (e.g. user switched back to QA). */
+export async function flushPageNoteDraft(
+  bookId: string,
+  pageNum: number,
+  editionId = "primary"
+): Promise<boolean> {
+  const draftKey = editionId === "primary" ? bookId : `${bookId}::${editionId}`;
+  const raw = useDrafts.getState().byBook[draftKey]?.[pageNum] ?? "";
+  const cleaned = raw.trim();
+  if (!cleaned) return false;
+
+  const lockKey = `${draftKey}::${pageNum}`;
+  const existing = _inFlightPageFlushes.get(lockKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    await api.addHighlight(bookId, {
+      doc_slot: editionId === "companion" ? "companion" : "primary",
+      edition_id: editionId !== "primary" ? editionId : undefined,
+      page_num: pageNum,
+      rects: [],
+      text: "",
+      note: cleaned,
+    });
+    useDrafts.setState(({ byBook }) => {
+      if (byBook[draftKey]?.[pageNum] !== raw) return { byBook };
+      const pages = { ...byBook[draftKey] };
+      delete pages[pageNum];
+      return { byBook: { ...byBook, [draftKey]: pages } };
+    });
+    await useReaderStore.getState().refreshHighlights(bookId);
+    return true;
+  })().finally(() => {
+    _inFlightPageFlushes.delete(lockKey);
+  });
+
+  _inFlightPageFlushes.set(lockKey, task);
+  return task;
 }
 
 // Session only. Never copy local engine paths into a bookpack or shared settings.
@@ -44,9 +88,12 @@ export function PageNotes({ book, page, noText, editionId = "primary" }: { book:
   const editor = useRef<HTMLTextAreaElement>(null);
   const current = useRef(page);
   const viewport = useRef<HTMLElement>(null);
+  const ime = useImeCompositionGuard();
   current.current = page;
   const draftKey = editionId === "primary" ? book : `${book}::${editionId}`;
   const notes = highlights.filter(h => h.page_num === page && highlightEditionId(h) === editionId && (h.note || h.study));
+  const editStateRef = useRef({ editingId, editDraft, notes, itemBusy, book });
+  editStateRef.current = { editingId, editDraft, notes, itemBusy, book };
   const draft = useDrafts(s => s.byBook[draftKey]?.[page] ?? "");
   function updateDraft(value: string, expected?: string) {
     useDrafts.setState(({byBook}) => {
@@ -101,6 +148,20 @@ export function PageNotes({ book, page, noText, editionId = "primary" }: { book:
     setConfirmDeleteId(null);
     setItemError("");
   }, [book, page, editionId]);
+
+  useEffect(() => {
+    return registerNoteFlusher(async () => {
+      const st = editStateRef.current;
+      if (!st.editingId || st.itemBusy) return false;
+      const target = st.notes.find((n) => n.highlight_id === st.editingId);
+      const cleaned = st.editDraft.trim();
+      if (!target || !cleaned || cleaned === target.note) return false;
+      await api.reviseNote(st.book, target, cleaned);
+      setEditingId(null);
+      await refreshHighlights(st.book);
+      return true;
+    });
+  }, [refreshHighlights]);
 
   async function recognize() {
     if (pending || !engine || !language) return;
@@ -278,8 +339,10 @@ export function PageNotes({ book, page, noText, editionId = "primary" }: { book:
         <p className="text-[var(--text-secondary)]">草稿仅在当前标签页暂存，刷新或关闭前请保存（支持 ⌘/Ctrl+Enter 提交）。</p>
         <textarea ref={editor} className={field + " w-full resize-y"} rows={3} placeholder="记录本页疑问或校读笔记…"
           disabled={saving} value={draft} onChange={e => updateDraft(e.target.value)}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={e => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isComposingOrRecent(e)) {
               e.preventDefault();
               void saveNote();
             }
@@ -349,8 +412,10 @@ export function PageNotes({ book, page, noText, editionId = "primary" }: { book:
                 <div className="space-y-1.5 pt-1">
                   <textarea aria-label="修订本页笔记" className={field + " w-full resize-y"} rows={3}
                     disabled={itemBusy} value={editDraft} onChange={e => setEditDraft(e.target.value)}
+                    onCompositionStart={ime.onCompositionStart}
+                    onCompositionEnd={ime.onCompositionEnd}
                     onKeyDown={e => {
-                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isComposingOrRecent(e)) {
                         e.preventDefault();
                         void saveItemEdit(note);
                       }

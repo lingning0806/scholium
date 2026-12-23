@@ -14,6 +14,7 @@ class EvidenceTier(str, Enum):
     BOOK_TEXT = "book_text"  # [原书页码实证]
     LOCAL_LIBRARY = "local_library"  # [本地库原典实查]
     TERM_BANK = "term_bank"  # [术语库命中]
+    PERSONAL_NOTE = "personal_note"  # [个人笔记]
     MODEL_INFERENCE = "model_inference"  # [外部背景/模型解释]
 
 
@@ -319,6 +320,8 @@ class HighlightItem(BaseModel):
     highlight_id: str
     doc_slot: str = "primary"
     edition_id: str | None = None
+    block_id: str | None = None
+    segment_id: str | None = None
     page_num: int
     text: str
     rects: list[list[float]] = Field(default_factory=list)

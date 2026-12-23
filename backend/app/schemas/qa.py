@@ -23,6 +23,7 @@ class SelectionContext(BaseModel):
     ocr_revision: str | None = None
     doc_slot: Literal["primary", "companion"] = "primary"
     edition_id: str | None = None
+    block_id: str | None = None
     segment_id: str | None = None
     page_num: int
     selected_text: str

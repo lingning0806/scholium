@@ -17,12 +17,14 @@ import {
   type SelectionContext,
 } from "../../types/bookpack";
 import { EvidenceBadge, PageAnchor } from "../common/EvidenceBadge";
-import { useReflowFullPageBreaks, useReflowTermHints } from "../common/ReadingSettings";
+import { useReflowFullPageBreaks, useReflowScholiaDisplay, useReflowTermHints } from "../common/ReadingSettings";
+import { isImeEvent } from "../../utils/ime";
 import { watchOcrRevisions } from "./usePageOcr";
 import { QuickDefinition } from "./Dictionary";
 import { anchorSelectionPopover, TermContextCard } from "./TermContextCard";
 import { anchorNotePopover, InlineNotePopover, type InlineNoteAnchor } from "./InlineNotePopover";
 import { ParallelBlockCard } from "./ParallelBlockCard";
+import { ParagraphScholia, type ScholiaDraftContext } from "./ParagraphScholia";
 import { StudyTools, type StudyDraftPrefill, type StudyHandle } from "./StudyTools";
 
 interface AnchorRect {
@@ -40,6 +42,15 @@ interface PopoverState {
   maxHeight: number;
   anchorRect: AnchorRect;
   selection: SelectionContext;
+  fromParallelCard?: boolean;
+}
+
+interface ActiveScholiaComposer {
+  key: string;
+  pageNum: number;
+  blockId: string;
+  segmentId?: string | null;
+  context: ScholiaDraftContext;
 }
 
 type InlineNoteState =
@@ -610,6 +621,7 @@ export function ReflowPane({
   const contentRevision = useReaderStore(s => s.contentRevision);
   const termHintsEnabled = useReflowTermHints();
   const fullPageBreaks = useReflowFullPageBreaks();
+  const scholiaDisplay = useReflowScholiaDisplay();
   const { setCurrentPage, setActiveSelection, setRightCollapsed, setActiveRightTab,
     setDictionaryQuery, setDictionaryContext, jumpToPage, jumpToEditionPage, refreshHighlights, setJumpReturn,
     setSegmentParallelState, bumpParallelRevision } = useReaderStore.getState();
@@ -653,7 +665,7 @@ export function ReflowPane({
   const suppressObserverUntil = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
   const viewportAnchorRef = useRef<ViewportAnchor | null>(null);
-  const parallelScrollAnchorRef = useRef<{ segmentId: string; prevTop: number } | null>(null);
+  const blockScrollAnchorRef = useRef<{ selector: string; prevTop: number } | null>(null);
   const scrollSyncRafRef = useRef<number | null>(null);
   const userScrolledNonceRef = useRef<number>(0);
   const activeJumpRef = useRef<typeof pendingJump>(null);
@@ -680,6 +692,8 @@ export function ReflowPane({
   const [popover, setPopover] = useState<PopoverState | null>(null);
   const [inlineNote, setInlineNote] = useState<InlineNoteState | null>(null);
   const [inlineNoteDirty, setInlineNoteDirty] = useState(false);
+  const [scholiaExpandedMap, setScholiaExpandedMap] = useState<Record<string, boolean>>({});
+  const [activeScholiaComposer, setActiveScholiaComposer] = useState<ActiveScholiaComposer | null>(null);
   const [highlightToast, setHighlightToast] = useState<HighlightToastState | null>(null);
   const [notePopover, setNotePopover] = useState<NotePopoverState | null>(null);
   const [termPopover, setTermPopover] = useState<TermPopoverState | null>(null);
@@ -722,15 +736,44 @@ export function ReflowPane({
       closeAll();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeAll();
+      if (e.key !== "Escape" || isImeEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeAll();
     };
     document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [notePopover, termPopover, clearHoverTimers]);
+
+  // Dismiss reflow selection toolbar on resize, outside click, or non-IME Escape.
+  useEffect(() => {
+    if (!popover) return;
+    const close = () => setPopover(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (!(e.target instanceof Element && e.target.closest("[data-selection-tools]"))) {
+        close();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || isImeEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      window.getSelection()?.removeAllRanges();
+    };
+    window.addEventListener("resize", close);
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("resize", close);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [popover]);
 
   // A prior PDF jump may predate manual scrolling before the mode switch.
   const staleOpeningNonce = useRef(pendingJump?.pageNum !== initialCenter ? pendingJump?.nonce : undefined);
@@ -784,12 +827,14 @@ export function ReflowPane({
     setParallelStateData({ key: "", map: {}, error: null, covered: null, total: null });
     setPopover(null);
     setInlineNote(null);
+    setActiveScholiaComposer(null);
+    setScholiaExpandedMap({});
     setHighlightToast(null);
     setNotePopover(null);
     setTermPopover(null);
     setLoadError(null);
     viewportAnchorRef.current = null;
-    parallelScrollAnchorRef.current = null;
+    blockScrollAnchorRef.current = null;
     mountedAnchorRef.current = false;
     handledJumpRef.current = 0;
     userScrolledNonceRef.current = 0;
@@ -1098,20 +1143,18 @@ export function ReflowPane({
       }
     }
 
-    const segAnchor = parallelScrollAnchorRef.current;
-    if (segAnchor && el) {
-      const targetEl = el.querySelector<HTMLElement>(
-        `[data-segment-id="${segAnchor.segmentId}"]`
-      );
+    const blkAnchor = blockScrollAnchorRef.current;
+    if (blkAnchor && el) {
+      const targetEl = el.querySelector<HTMLElement>(blkAnchor.selector);
       if (targetEl) {
-        const diff = targetEl.getBoundingClientRect().top - segAnchor.prevTop;
+        const diff = targetEl.getBoundingClientRect().top - blkAnchor.prevTop;
         if (Math.abs(diff) > 1) {
           applyProgrammaticScroll(el, diff, 250);
         }
       }
-      parallelScrollAnchorRef.current = null;
+      blockScrollAnchorRef.current = null;
     }
-  }, [activeJump, pages, windowRange, pageCount, initialCenter, parallelStates, interleavedMode, parallelStateData, slot, setCurrentPage, applyProgrammaticScroll]);
+  }, [activeJump, pages, windowRange, pageCount, initialCenter, parallelStates, interleavedMode, parallelStateData, scholiaExpandedMap, activeScholiaComposer, scholiaDisplay, slot, setCurrentPage, applyProgrammaticScroll]);
 
   // Track visible page by maximum visible pixel height to keep TOC, page box, and progress synced.
   useEffect(() => {
@@ -1156,22 +1199,77 @@ export function ReflowPane({
     return edges;
   }, [pages]);
 
+  const captureBlockAnchor = useCallback((selector: string) => {
+    const el = containerRef.current;
+    if (!el) return;
+    const targetEl = el.querySelector<HTMLElement>(selector);
+    if (targetEl) {
+      blockScrollAnchorRef.current = {
+        selector,
+        prevTop: targetEl.getBoundingClientRect().top,
+      };
+    }
+  }, []);
+
   const updateSegmentStateWithAnchor = useCallback(
     (segmentId: string, nextState: ParallelBlockState) => {
       if (!compareEditionId) return;
-      const el = containerRef.current;
-      if (el) {
-        const segEl = el.querySelector<HTMLElement>(`[data-segment-id="${segmentId}"]`);
-        if (segEl) {
-          parallelScrollAnchorRef.current = {
-            segmentId,
-            prevTop: segEl.getBoundingClientRect().top,
-          };
-        }
-      }
+      captureBlockAnchor(`[data-segment-id="${segmentId}"]`);
       setSegmentParallelState(makeParallelKey(editionId, segmentId, compareEditionId), nextState);
     },
-    [compareEditionId, editionId, setSegmentParallelState]
+    [captureBlockAnchor, compareEditionId, editionId, setSegmentParallelState]
+  );
+
+  const toggleScholiaWithAnchor = useCallback(
+    (pageNum: number, blockId: string, nextExpanded: boolean) => {
+      captureBlockAnchor(`[data-reflow-page="${pageNum}"] [data-block-id="${blockId}"]`);
+      setScholiaExpandedMap((prev) => ({ ...prev, [`${pageNum}:${blockId}`]: nextExpanded }));
+    },
+    [captureBlockAnchor]
+  );
+
+  const openScholiaComposer = useCallback(
+    (
+      pageNum: number,
+      blockId: string,
+      segmentId: string | null | undefined,
+      selection: SelectionContext | null
+    ) => {
+      captureBlockAnchor(`[data-reflow-page="${pageNum}"] [data-block-id="${blockId}"]`);
+      const key = `${pageNum}:${blockId}`;
+      setScholiaExpandedMap((prev) => ({ ...prev, [key]: true }));
+      setInlineNote(null);
+      setNotePopover(null);
+      setTermPopover(null);
+      setHighlightToast(null);
+      setActiveScholiaComposer({
+        key,
+        pageNum,
+        blockId,
+        segmentId: segmentId ?? null,
+        context: { selection },
+      });
+    },
+    [captureBlockAnchor]
+  );
+
+  const handleAskScholium = useCallback(
+    (hl: HighlightItem, blockText: string, pageNum: number, blockId: string, segmentId?: string | null) => {
+      const selText = hl.text.trim() || blockText.trim().slice(0, 160);
+      setActiveSelection({
+        doc_slot: editionId === "companion" ? "companion" : "primary",
+        edition_id: editionId !== "primary" ? editionId : undefined,
+        block_id: hl.block_id ?? blockId,
+        segment_id: hl.segment_id ?? segmentId ?? undefined,
+        page_num: hl.page_num || pageNum,
+        selected_text: selText,
+        rects: hl.rects ?? [],
+        ocr_revision: hl.ocr_revision ?? undefined,
+      });
+      setRightCollapsed(false);
+      setActiveRightTab("qa");
+    },
+    [editionId, setActiveRightTab, setActiveSelection, setRightCollapsed]
   );
 
   // A cross-page citation is valid only if both supplied segments match.
@@ -1329,6 +1427,62 @@ export function ReflowPane({
     };
   }, [pages, citations, highlightsByPage, activeJump]);
 
+  const scholiaByPageBlock = useMemo(() => {
+    const out = new Map<string, HighlightItem[]>();
+    const push = (pageNum: number, blockId: string, hl: HighlightItem) => {
+      const k = `${pageNum}:${blockId}`;
+      const list = out.get(k);
+      if (list) list.push(hl);
+      else out.set(k, [hl]);
+    };
+
+    for (const pg of pages) {
+      const bodyBlocks = pg.blocks.filter((b) => b.kind !== "footnote");
+      if (!bodyBlocks.length) continue;
+      const bodyIds = new Set(bodyBlocks.map((b) => b.block_id));
+      const lastBlockBySeg = new Map<string, string>();
+      for (const b of bodyBlocks) {
+        if (b.segment_id) lastBlockBySeg.set(b.segment_id, b.block_id);
+      }
+      const pgMarks = marksByPage.get(pg.page_num);
+      const tailBlockByHl = new Map<string, string>();
+      const anyBlockByHl = new Map<string, string>();
+      if (pgMarks) {
+        for (const [blkId, spans] of pgMarks.entries()) {
+          if (!bodyIds.has(blkId)) continue;
+          for (const sp of spans) {
+            if (sp.kind !== "highlight" || !sp.highlight) continue;
+            const hid = sp.highlight.highlight_id;
+            if (!anyBlockByHl.has(hid)) anyBlockByHl.set(hid, blkId);
+            if (sp.isHighlightTail) tailBlockByHl.set(hid, blkId);
+          }
+        }
+      }
+
+      const pgHighlights = highlightsByPage[pg.page_num] ?? [];
+      for (const h of pgHighlights) {
+        const hasScholiaContent = Boolean(h.note?.trim() || h.study?.translation?.trim());
+        if (!hasScholiaContent) continue;
+        if (h.ocr_revision && h.ocr_revision !== pg.ocr_revision) continue;
+
+        let targetBlockId: string | undefined;
+        if (h.block_id && bodyIds.has(h.block_id)) {
+          targetBlockId = h.block_id;
+        } else if (h.segment_id && lastBlockBySeg.has(h.segment_id)) {
+          targetBlockId = lastBlockBySeg.get(h.segment_id);
+        } else if (tailBlockByHl.has(h.highlight_id)) {
+          targetBlockId = tailBlockByHl.get(h.highlight_id);
+        } else if (anyBlockByHl.has(h.highlight_id)) {
+          targetBlockId = anyBlockByHl.get(h.highlight_id);
+        }
+        if (targetBlockId) {
+          push(pg.page_num, targetBlockId, h);
+        }
+      }
+    }
+    return out;
+  }, [pages, highlightsByPage, marksByPage]);
+
   const loadEarlier = useCallback(() => {
     if (windowRange[0] <= 1 || loading) return;
     setWindowRange(([s, e]) => [Math.max(1, s - 10), e]);
@@ -1341,7 +1495,13 @@ export function ReflowPane({
 
   const handleMouseUp = (event: React.MouseEvent) => {
     const targetEl = event.target as Element;
-    if (targetEl.closest("[data-selection-tools]") || targetEl.closest("[data-parallel-controls]")) return;
+    if (
+      targetEl.closest("[data-selection-tools]") ||
+      targetEl.closest("[data-parallel-controls]") ||
+      targetEl.closest("[data-scholia-controls]")
+    ) {
+      return;
+    }
     setSaveError("");
     setPopover(null);
     const sel = window.getSelection();
@@ -1357,11 +1517,14 @@ export function ReflowPane({
     const parallelCardEl = el.closest<HTMLElement>("[data-parallel-card][data-parallel-edition]");
     let pgNum = 0;
     let selEditionId: string | undefined = editionId !== "primary" ? editionId : undefined;
+    let selBlockId: string | undefined;
     let selSegmentId: string | undefined;
     let rects: number[][] = [];
     let ocrRevision: string | undefined;
+    let fromParallelCard = false;
 
     if (parallelCardEl) {
+      fromParallelCard = true;
       const targetParaEl = el.closest<HTMLElement>("[data-target-segment-id]");
       pgNum =
         Number(targetParaEl?.dataset.targetPage) ||
@@ -1378,12 +1541,20 @@ export function ReflowPane({
       pgNum = Number(pageEl.dataset.reflowPage);
       if (!pgNum) return;
 
-      rects = Array.from(pageEl.querySelectorAll<HTMLElement>("[data-block-bbox]"))
-        .filter((block) => range.intersectsNode(block))
-        .map((block) => JSON.parse(block.dataset.blockBbox!) as number[]);
+      const hitBlocks = Array.from(pageEl.querySelectorAll<HTMLElement>("[data-block-bbox]"))
+        .filter((block) => range.intersectsNode(block));
+      rects = hitBlocks.map((block) => JSON.parse(block.dataset.blockBbox!) as number[]);
       if (!rects.length) return;
       ocrRevision = pageEl.dataset.ocrRevision || undefined;
-      selSegmentId = el.closest<HTMLElement>("[data-segment-id]")?.dataset.segmentId || undefined;
+      const lastHitBlock = hitBlocks.at(-1);
+      selBlockId =
+        el.closest<HTMLElement>("[data-block-id]")?.dataset.blockId ||
+        lastHitBlock?.dataset.blockId ||
+        undefined;
+      selSegmentId =
+        el.closest<HTMLElement>("[data-segment-id]")?.dataset.segmentId ||
+        lastHitBlock?.closest<HTMLElement>("[data-segment-id]")?.dataset.segmentId ||
+        undefined;
     }
 
     const rawRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
@@ -1394,6 +1565,7 @@ export function ReflowPane({
     const pos = anchorSelectionPopover(first, last, pane, hasContextCard);
     setPopover({
       ...pos,
+      fromParallelCard,
       anchorRect: {
         left: first.left,
         top: first.top,
@@ -1403,6 +1575,7 @@ export function ReflowPane({
       selection: {
         doc_slot: slot,
         edition_id: selEditionId,
+        block_id: selBlockId,
         segment_id: selSegmentId,
         page_num: pgNum,
         selected_text: txt,
@@ -1432,6 +1605,8 @@ export function ReflowPane({
         edition_id:
           popover.selection.edition_id ??
           (editionId !== "primary" ? editionId : undefined),
+        block_id: popover.selection.block_id ?? undefined,
+        segment_id: popover.selection.segment_id ?? undefined,
         page_num: popover.selection.page_num,
         text: popover.selection.selected_text,
         rects: popover.selection.rects,
@@ -1470,6 +1645,19 @@ export function ReflowPane({
       selection: popover.selection,
       anchor: anchorNotePopover(new DOMRect(r.left, r.top, r.width, r.height)),
     });
+    setPopover(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const openScholiaFromPopover = () => {
+    if (!popover || popover.fromParallelCard) return;
+    const sel = popover.selection;
+    const blkId = sel.block_id;
+    if (!blkId) {
+      openInlineCreate();
+      return;
+    }
+    openScholiaComposer(sel.page_num, blkId, sel.segment_id, sel);
     setPopover(null);
     window.getSelection()?.removeAllRanges();
   };
@@ -1728,6 +1916,12 @@ export function ReflowPane({
                   const segId = blk.kind !== "footnote" ? blk.segment_id ?? null : null;
                   const parallelEnabled = Boolean(segId && canCompare && compareEditionId);
                   const blkKey = `${pg.page_num}:${blk.block_id}`;
+                  const blockScholia =
+                    blk.kind !== "footnote" ? scholiaByPageBlock.get(blkKey) ?? [] : [];
+                  const composerHere = activeScholiaComposer?.key === blkKey;
+                  const scholiaExpanded =
+                    composerHere ||
+                    (scholiaExpandedMap[blkKey] ?? (scholiaDisplay === "expanded" && blockScholia.length > 0));
                   const edge = segId ? segmentEdges.get(segId) : undefined;
                   const isFirstFrag = !edge || edge.first === blkKey;
                   const isLastFrag = !edge || edge.last === blkKey;
@@ -1744,7 +1938,7 @@ export function ReflowPane({
                         key={`pflip-${blk.block_id}`}
                         data-segment-id={segId}
                         data-parallel-state="flipped"
-                        className="reflow-segment-wrap"
+                        className="reflow-block-wrap reflow-segment-wrap"
                       >
                         <ParallelBlockCard
                           mode="flipped"
@@ -1849,44 +2043,90 @@ export function ReflowPane({
                     );
                   }
 
-                  if (!parallelEnabled || !segId || !compareEditionId) {
+                  if (blk.kind === "footnote") {
                     return renderedEl;
                   }
 
+                  const showParallelPill = Boolean(parallelEnabled && segId && compareEditionId && isFirstFrag);
+                  const showScholiaPill = blk.kind !== "table" || blockScholia.length > 0 || composerHere;
+
                   return (
                     <div
-                      key={`seg-${blk.block_id}`}
-                      data-segment-id={segId}
-                      data-parallel-state={parallelState}
-                      className="reflow-segment-wrap"
+                      key={parallelEnabled && segId ? `seg-${blk.block_id}` : `blk-${blk.block_id}`}
+                      data-segment-id={parallelEnabled && segId ? segId : undefined}
+                      data-parallel-state={parallelEnabled && segId ? parallelState : undefined}
+                      className={
+                        parallelEnabled && segId
+                          ? "reflow-block-wrap reflow-segment-wrap"
+                          : "reflow-block-wrap"
+                      }
                     >
                       {renderedEl}
-                      {isFirstFrag ? (
-                        <button
-                          type="button"
-                          data-parallel-controls="true"
-                          data-parallel-pill={segId}
-                          aria-label={`对照 ${compareShort}`}
-                          aria-pressed={parallelState !== "collapsed"}
-                          title={
-                            parallelState === "collapsed"
-                              ? `展开 ${compareShort} 段落对照`
-                              : `收起 ${compareShort} 对照`
-                          }
-                          onMouseUp={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            updateSegmentStateWithAnchor(
-                              segId,
-                              parallelState === "collapsed" ? "expanded" : "collapsed"
-                            );
-                          }}
-                          className="reflow-parallel-pill select-none"
-                        >
-                          {compareShort}
-                        </button>
+                      {showParallelPill || showScholiaPill ? (
+                        <div className="reflow-block-gutter select-none" data-parallel-controls="true" data-scholia-controls="true">
+                          {showParallelPill && segId ? (
+                            <button
+                              type="button"
+                              data-parallel-pill={segId}
+                              aria-label={`对照 ${compareShort}`}
+                              aria-pressed={parallelState !== "collapsed"}
+                              title={
+                                parallelState === "collapsed"
+                                  ? `展开 ${compareShort} 段落对照`
+                                  : `收起 ${compareShort} 对照`
+                              }
+                              onMouseUp={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                updateSegmentStateWithAnchor(
+                                  segId,
+                                  parallelState === "collapsed" ? "expanded" : "collapsed"
+                                );
+                              }}
+                              className="reflow-parallel-pill"
+                            >
+                              {compareShort}
+                            </button>
+                          ) : null}
+                          {showScholiaPill ? (
+                            <button
+                              type="button"
+                              data-scholia-pill={blk.block_id}
+                              data-has-notes={blockScholia.length > 0 ? "true" : undefined}
+                              aria-label={
+                                blockScholia.length > 0
+                                  ? `疏注 ${blockScholia.length} 条`
+                                  : "添加段下夹批"
+                              }
+                              aria-pressed={scholiaExpanded}
+                              title={
+                                blockScholia.length > 0
+                                  ? scholiaExpanded
+                                    ? "收起本段疏注"
+                                    : `展开本段 ${blockScholia.length} 条疏注`
+                                  : "在此段下方写一条原地夹批"
+                              }
+                              onMouseUp={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (blockScholia.length === 0) {
+                                  if (composerHere) {
+                                    setActiveScholiaComposer(null);
+                                  } else {
+                                    openScholiaComposer(pg.page_num, blk.block_id, segId, null);
+                                  }
+                                } else {
+                                  toggleScholiaWithAnchor(pg.page_num, blk.block_id, !scholiaExpanded);
+                                }
+                              }}
+                              className="reflow-scholia-pill"
+                            >
+                              {blockScholia.length > 0 ? `注 ${blockScholia.length}` : "+ 注"}
+                            </button>
+                          ) : null}
+                        </div>
                       ) : null}
-                      {parallelState === "expanded" && isLastFrag ? (
+                      {parallelEnabled && segId && compareEditionId && parallelState === "expanded" && isLastFrag ? (
                         <ParallelBlockCard
                           mode="expanded"
                           bookId={bookId}
@@ -1910,6 +2150,32 @@ export function ReflowPane({
                           onPinned={bumpParallelRevision}
                           onRetry={bumpParallelRevision}
                           onOpenSourcePage={(edId, pgNum) => void handleOpenSourcePage(edId, pgNum)}
+                        />
+                      ) : null}
+                      {scholiaExpanded && (blockScholia.length > 0 || composerHere) ? (
+                        <ParagraphScholia
+                          bookId={bookId}
+                          pageNum={pg.page_num}
+                          pageLabel={pg.page_label}
+                          editionId={editionId}
+                          blockId={blk.block_id}
+                          segmentId={segId}
+                          items={blockScholia}
+                          composerOpen={composerHere}
+                          composerContext={composerHere ? activeScholiaComposer.context : null}
+                          onRequestAdd={() => openScholiaComposer(pg.page_num, blk.block_id, segId, null)}
+                          onCloseComposer={() => {
+                            captureBlockAnchor(`[data-reflow-page="${pg.page_num}"] [data-block-id="${blk.block_id}"]`);
+                            setActiveScholiaComposer((cur) => (cur?.key === blkKey ? null : cur));
+                          }}
+                          onCollapse={() => {
+                            if (composerHere) {
+                              setActiveScholiaComposer(null);
+                            }
+                            toggleScholiaWithAnchor(pg.page_num, blk.block_id, false);
+                          }}
+                          onAskScholium={(hl) => handleAskScholium(hl, blk.text, pg.page_num, blk.block_id, segId)}
+                          onExpandToModal={(sel, draft) => study.current?.("记录想法", sel, draft)}
                         />
                       ) : null}
                     </div>
@@ -2084,14 +2350,27 @@ export function ReflowPane({
               >
                 翻译
               </button>
-              {(!popover.selection.edition_id || popover.selection.edition_id === "primary") ? (
-                <button
-                  type="button"
-                  onClick={openInlineCreate}
-                  className="px-1 py-1 text-xs cursor-pointer"
-                >
-                  笔记
-                </button>
+              {!popover.fromParallelCard &&
+              (!popover.selection.edition_id ||
+                popover.selection.edition_id === "primary" ||
+                popover.selection.edition_id === editionId) ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={openScholiaFromPopover}
+                    className="px-1 py-1 text-xs cursor-pointer"
+                    title="在该段下方原地展开夹批"
+                  >
+                    夹批
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openInlineCreate}
+                    className="px-1 py-1 text-xs cursor-pointer"
+                  >
+                    笔记
+                  </button>
+                </>
               ) : null}
               {popover.selection.ocr_revision && (
                 <span className="text-[10px]">OCR 转写</span>

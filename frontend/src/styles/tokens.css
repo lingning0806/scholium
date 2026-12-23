@@ -26,6 +26,8 @@
   --accent-vermilion-soft: rgba(158, 62, 45, 0.11);
   --accent-slate: #43566d;
   --accent-slate-soft: rgba(67, 86, 109, 0.12);
+  --accent-note: #3d6352;
+  --accent-note-soft: rgba(61, 99, 82, 0.12);
 
   --border-hairline: #d6cdbb;
   --border-subtle: rgba(182, 168, 144, 0.45);
@@ -64,6 +66,8 @@
   --accent-vermilion-soft: rgba(217, 124, 105, 0.16);
   --accent-slate: #93b3d6;
   --accent-slate-soft: rgba(147, 179, 214, 0.16);
+  --accent-note: #7ab89b;
+  --accent-note-soft: rgba(122, 184, 155, 0.16);
 
   --border-hairline: #233856;
   --border-subtle: rgba(147, 179, 214, 0.16);

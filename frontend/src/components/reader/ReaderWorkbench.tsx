@@ -23,6 +23,7 @@ import { TextRepair } from "../common/TextRepair";
 import { api } from "../../api/client";
 import { getEffectivePageCount, useReaderStore } from "../../store/readerStore";
 import type { SearchHit } from "../../types/bookpack";
+import { isImeEvent } from "../../utils/ime";
 import { useOcrProgress } from "./OcrProgress";
 import type { StudyHandle } from "./StudyTools";
 import { CitationConnector } from "./CitationConnector";
@@ -144,8 +145,8 @@ export function ReaderWorkbench() {
   const [focus, setFocus] = useState(false);
   useEffect(() => {
     function toggle(e: KeyboardEvent) {
-      if ((e.key !== "F8" && e.key !== "Escape") || e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey ||
-          document.querySelector("dialog[open], :popover-open")) return;
+      if ((e.key !== "F8" && e.key !== "Escape") || e.repeat || isImeEvent(e) || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey ||
+          document.querySelector("dialog[open], :popover-open, [data-inline-note-popover='true'], [data-scholia-composer='true'], [data-selection-tools]")) return;
       if (e.key === "F8") {
         e.preventDefault();
         setFocus(v => !v);

@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
 import { useReaderStore } from "../../store/readerStore";
 import type { HighlightItem, SelectionContext, StudyNote } from "../../types/bookpack";
+import { useImeCompositionGuard } from "../../utils/ime";
+import { registerNoteFlusher } from "../../utils/noteFlushRegistry";
 import type { StudyDraftPrefill } from "./StudyTools";
 
 export interface InlineNoteAnchor {
@@ -82,6 +84,9 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const quickRef = useRef<HTMLTextAreaElement>(null);
+  const savingRef = useRef(false);
+  const ime = useImeCompositionGuard();
+  savingRef.current = saving;
 
   useEffect(() => {
     if (props.mode === "inspect" && !editing) {
@@ -140,6 +145,7 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (ime.isComposingOrRecent(e)) return;
       e.preventDefault();
       e.stopPropagation();
       attemptClose();
@@ -168,6 +174,8 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
         edition_id:
           props.selection.edition_id ??
           (activeEditionId !== "primary" ? activeEditionId : undefined),
+        block_id: props.selection.block_id ?? undefined,
+        segment_id: props.selection.segment_id ?? undefined,
         page_num: props.selection.page_num,
         text: props.selection.selected_text,
         rects: props.selection.rects,
@@ -275,8 +283,35 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
     }
   }
 
+  const flushRef = useRef<() => Promise<boolean>>(async () => false);
+  flushRef.current = async () => {
+    if (savingRef.current) return false;
+    if (props.mode === "create") {
+      if (!draft.trim()) return false;
+      await handleCreateSave();
+      return true;
+    }
+    if (editing) {
+      const cleaned = draft.trim();
+      const changed =
+        cleaned !== (props.highlight.note ?? "") ||
+        kind !== initialKind ||
+        locator.trim() !== initialLocator;
+      if (!changed || (!cleaned && !props.highlight.text.trim())) return false;
+      await handleEditSave();
+      return true;
+    }
+    if (quickNote.trim()) {
+      await handleQuickAppendSave();
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => registerNoteFlusher(() => flushRef.current()), []);
+
   const handleShortcut = (e: React.KeyboardEvent, action: () => void) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isComposingOrRecent(e)) {
       e.preventDefault();
       e.stopPropagation();
       action();
@@ -468,6 +503,8 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
               setConfirmDiscard(false);
               setError("");
             }}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => handleShortcut(e, () => void (isCreate ? handleCreateSave() : handleEditSave()))}
             className="w-full rounded-[2px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1.5 text-xs leading-relaxed resize-y focus:outline-none focus:border-[var(--accent-gold)]"
           />
@@ -519,6 +556,8 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
                 setLocator(e.target.value);
                 setConfirmDiscard(false);
               }}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               className="w-full rounded-[2px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[11.5px] focus:outline-none focus:border-[var(--accent-gold)]"
             />
           ) : null}
@@ -591,6 +630,8 @@ export function InlineNotePopover(props: InlineNotePopoverProps) {
                   setConfirmDiscard(false);
                   setError("");
                 }}
+                onCompositionStart={ime.onCompositionStart}
+                onCompositionEnd={ime.onCompositionEnd}
                 onKeyDown={(e) => handleShortcut(e, () => void handleQuickAppendSave())}
                 className="w-full rounded-[2px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1.5 text-xs leading-relaxed resize-y focus:outline-none focus:border-[var(--accent-gold)]"
               />
