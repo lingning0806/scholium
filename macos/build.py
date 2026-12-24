@@ -84,7 +84,7 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_icns(svg_path: Path, dest_icns: Path) -> bool:
+def build_icns(icon_path: Path, dest_icns: Path) -> bool:
     if sys.platform != "darwin":
         print("非 macOS 主机，跳过 .icns 图标生成。")
         return False
@@ -92,24 +92,26 @@ def build_icns(svg_path: Path, dest_icns: Path) -> bool:
         print("未找到 sips/iconutil，跳过 .icns 图标生成。")
         return False
 
-    try:
-        import fitz  # type: ignore[import-untyped]
-    except ImportError:
-        print("当前 Python 未安装 pymupdf (fitz)，跳过 .icns 图标生成。")
-        return False
-
     with tempfile.TemporaryDirectory(prefix="scholium-icon-") as tmp_raw:
         tmp = Path(tmp_raw)
         base_png = tmp / "icon_1024.png"
-        doc = fitz.open(svg_path)
-        try:
-            page = doc[0]
-            rect = page.rect
-            scale = 1024.0 / max(rect.width, rect.height, 1.0)
-            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True)
-            pix.save(str(base_png))
-        finally:
-            doc.close()
+        if icon_path.suffix.lower() == ".png":
+            shutil.copyfile(icon_path, base_png)
+        else:
+            try:
+                import fitz  # type: ignore[import-untyped]
+            except ImportError:
+                print("当前 Python 未安装 pymupdf (fitz)，跳过 .icns 图标生成。")
+                return False
+            doc = fitz.open(icon_path)
+            try:
+                page = doc[0]
+                rect = page.rect
+                scale = 1024.0 / max(rect.width, rect.height, 1.0)
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True)
+                pix.save(str(base_png))
+            finally:
+                doc.close()
 
         iconset = tmp / "Scholium.iconset"
         iconset.mkdir()
@@ -295,8 +297,9 @@ def assemble(
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(data)
 
-    icon_svg = ROOT / "docs" / "brand" / "scholium_logo_badge.svg"
-    has_icon = build_icns(local(icon_svg), resources_dir / "Scholium.icns")
+    icon_png = ROOT / "docs" / "brand" / "scholium_app_icon.png"
+    icon_src = icon_png if icon_png.is_file() else ROOT / "docs" / "brand" / "scholium_logo_badge.svg"
+    has_icon = build_icns(local(icon_src), resources_dir / "Scholium.icns")
     write_info_plist(contents_dir, version, has_icon)
 
     if not skip_codesign and sys.platform == "darwin" and shutil.which("codesign"):

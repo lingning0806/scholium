@@ -10,6 +10,9 @@ Unicode True
 !ifndef APP_VERSION
   !define APP_VERSION "v0.1.0-alpha"
 !endif
+!ifndef APP_ICON
+  !define APP_ICON "..\docs\brand\scholium_app_icon.ico"
+!endif
 
 !define APP_NAME "Konstellation · Scholium"
 !define APP_PUBLISHER "Konstellation"
@@ -25,6 +28,8 @@ ShowInstDetails show
 ShowUninstDetails show
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "${APP_ICON}"
+!define MUI_UNICON "${APP_ICON}"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Scholium.cmd"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动星注 (Scholium)"
 
@@ -43,19 +48,21 @@ Section "MainSection" SEC01
   SetOutPath "$INSTDIR"
   File /r "${SOURCE_DIR}\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  File /oname=scholium.ico "${APP_ICON}"
 
   CreateDirectory "$SMPROGRAMS\Scholium"
   SetOutPath "$INSTDIR"
-  CreateShortCut "$SMPROGRAMS\Scholium\Scholium.lnk" "$INSTDIR\Scholium.cmd"
-  CreateShortCut "$SMPROGRAMS\Scholium\Scholium (Gemini Key).lnk" "$INSTDIR\Scholium-Gemini.cmd"
+  CreateShortCut "$SMPROGRAMS\Scholium\Scholium.lnk" "$INSTDIR\Scholium.cmd" "" "$INSTDIR\scholium.ico" 0
+  CreateShortCut "$SMPROGRAMS\Scholium\Scholium (Gemini Key).lnk" "$INSTDIR\Scholium-Gemini.cmd" "" "$INSTDIR\scholium.ico" 0
   CreateShortCut "$SMPROGRAMS\Scholium\卸载 Scholium.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortCut "$DESKTOP\Scholium.lnk" "$INSTDIR\Scholium.cmd"
+  CreateShortCut "$DESKTOP\Scholium.lnk" "$INSTDIR\Scholium.cmd" "" "$INSTDIR\scholium.ico" 0
 
   WriteRegStr HKCU "Software\Scholium" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\scholium.ico"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
@@ -74,6 +81,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Scholium.cmd"
   Delete "$INSTDIR\Scholium-Gemini.cmd"
   Delete "$INSTDIR\launch.py"
+  Delete "$INSTDIR\scholium.ico"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 

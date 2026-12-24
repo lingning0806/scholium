@@ -155,7 +155,7 @@ jobs:
           if ($instProc.ExitCode -ne 0) {
             throw "Installer exited with code $($instProc.ExitCode)"
           }
-          foreach ($req in @("Scholium.cmd", "python\python.exe", "Uninstall.exe", "dist\index.html")) {
+          foreach ($req in @("Scholium.cmd", "python\python.exe", "Uninstall.exe", "dist\index.html", "scholium.ico")) {
             $full = Join-Path $installDir $req
             if (-not (Test-Path $full)) {
               throw "Missing installed file: $full"
@@ -174,13 +174,16 @@ jobs:
           }
           $deadline = (Get-Date).AddSeconds(20)
           while ((Get-Date) -lt $deadline) {
-            if (-not (Test-Path (Join-Path $installDir "Scholium.cmd")) -and -not (Test-Path $desktopLnk)) {
+            if (-not (Test-Path (Join-Path $installDir "Scholium.cmd")) -and -not (Test-Path (Join-Path $installDir "scholium.ico")) -and -not (Test-Path $desktopLnk)) {
               break
             }
             Start-Sleep -Milliseconds 500
           }
           if (Test-Path (Join-Path $installDir "Scholium.cmd")) {
             throw "Uninstall failed: Scholium.cmd still present"
+          }
+          if (Test-Path (Join-Path $installDir "scholium.ico")) {
+            throw "Uninstall failed: scholium.ico still present"
           }
           if (Test-Path $desktopLnk) {
             throw "Uninstall failed: desktop shortcut still present"
